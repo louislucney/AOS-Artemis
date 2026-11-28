@@ -89,3 +89,14 @@ test("artifact advertise: 端口缺省/空串保持 8770，显式 0 才关闭", 
   assert.equal(artifactPortFrom("-1"), 8770);
   assert.equal(artifactPortFrom("abc"), 8770);
 });
+
+test("artifact advertise: 显式绑定具体网卡时优先使用该地址", () => {
+  const result = resolveArtifactAdvertiseUrl({
+    env: {},
+    interfaces: { en0: [ipv4("10.0.0.7")] },
+    port: 8770,
+    bindHost: "192.168.1.5"
+  });
+  assert.equal(result.url, "http://192.168.1.5:8770");
+  assert.equal(result.warning, null);
+});

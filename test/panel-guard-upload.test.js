@@ -26,6 +26,11 @@ test("sameOriginAllowed: 同源/无头放行；cross-site 拒绝；自定义头�
     false,
     "cross-site 头优先拒绝"
   );
+  assert.equal(
+    sameOriginAllowed({ origin: "https://center:8443", ":authority": "center:8443" }),
+    true,
+    "HTTP/2 无 host 头时用 :authority 做同源比较"
+  );
 });
 
 test("loopbackHostAllowed: 仅 loopback 主机名", () => {

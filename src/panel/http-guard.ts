@@ -16,7 +16,7 @@ export function sameOriginAllowed(headers: Record<string, HeaderValue> | undefin
   if (site === "cross-site") return false;
   const origin = headerValue(headers, "origin");
   if (origin !== "") {
-    const host = headerValue(headers, "host");
+    const host = headerValue(headers, "host") || headerValue(headers, ":authority");
     try {
       return new URL(origin).host === host;
     } catch {

@@ -828,6 +828,7 @@ export class MemoryStore implements ProjectStore {
     offlineBefore: string;
     claimedBefore: string;
     onlineRunnerIds?: string[];
+    claimedHostId?: string;
   }): Promise<number> {
     const project = this.getProjectRecord(input.rootPath);
     if (!project) return 0;
@@ -846,6 +847,16 @@ export class MemoryStore implements ProjectStore {
       if (task.status !== "claimed" && task.status !== "running") continue;
       if (task.claimedAt === null || task.claimedAt > input.claimedBefore) continue;
       if (task.claimedBy !== null && onlineRunnerIds.has(task.claimedBy)) continue;
+      if (input.claimedHostId !== undefined) {
+        const sameHost =
+          task.claimedHostId === input.claimedHostId ||
+          (task.claimedBy !== null &&
+            this.runners.some(
+              (runner) =>
+                runner.id === task.claimedBy && runner.hostId === input.claimedHostId
+            ));
+        if (!sameHost) continue;
+      }
       task.status = "pending";
       task.claimedBy = null;
       task.claimedAt = null;

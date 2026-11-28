@@ -184,6 +184,17 @@ export async function startRunnerArtifactServer(
           sendJson(res, 400, { error: "bad path" });
           return;
         }
+        const normalizedRel = rel.split(path.sep).join("/").replace(/^\/+/, "");
+        if (
+          normalizedRel === "web/assets" ||
+          normalizedRel.startsWith("web/assets/") ||
+          normalizedRel === "ledger" ||
+          normalizedRel.startsWith("ledger/")
+        ) {
+          // 资产（含 secret materials）与台账不通过无鉴权产物服务暴露。
+          sendJson(res, 404, { error: "not found" });
+          return;
+        }
         const resolved = path.resolve(rootReal, rel);
         if (resolved !== rootReal && !resolved.startsWith(rootReal + path.sep)) {
           sendJson(res, 404, { error: "not found" });
@@ -220,7 +231,12 @@ export async function startRunnerArtifactServer(
           res.end();
           return;
         }
-        fs.createReadStream(targetReal).pipe(res);
+        const stream = fs.createReadStream(targetReal);
+        stream.on("error", () => {
+          if (!res.headersSent) sendJson(res, 500, { error: "internal error" });
+          else res.destroy();
+        });
+        stream.pipe(res);
       } catch {
         if (!res.headersSent) sendJson(res, 500, { error: "internal error" });
         else res.end();

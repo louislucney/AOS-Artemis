@@ -1738,7 +1738,8 @@ test("panel web: 产物链接（任务页/失败分析；无 runner → 纯路�
     new URL(`http://x/panel?project=${encodeURIComponent(projectDir)}&task=${task.id}`),
     deps
   );
-  assert.doesNotMatch(bareHtml.body, /\/artifact\//, "无 runner → 纯路径");
+  assert.doesNotMatch(bareHtml.body, /http:\/\/mac-1:8770/, "无 runner → 不生成 runner 产物链接");
+  assert.match(bareHtml.body, /\/panel\/artifact\?project=/, "用例集仍走中心产物路由");
   const bareReview = await handlePanelRequest(
     new URL(`http://x/panel?project=${encodeURIComponent(projectDir)}&view=review`),
     deps
@@ -1766,7 +1767,8 @@ test("panel web: 产物链接（任务页/失败分析；无 runner → 纯路�
     deps
   );
   assert.match(html.body, /href="http:\/\/mac-1:8770\/artifact\/design\/runs\/run-1\.json"/);
-  assert.match(html.body, /href="http:\/\/mac-1:8770\/artifact\/design\/case-sets\/x\.json"/);
+  assert.match(html.body, /href="\/panel\/artifact\?project=/);
+  assert.match(html.body, /case-sets\/x\.json/);
   assert.match(html.body, />xlsx<\/a>/);
 
   const review = await handlePanelRequest(

@@ -424,6 +424,7 @@ export interface PanelScheduleView {
   baseline: "latest" | "none";
   everyMinutes: number;
   enabled: boolean;
+  targetHostId: string | null;
   lastFiredAt: string | null;
   lastNote: string | null;
   lastTaskId: string | null;
@@ -506,6 +507,19 @@ async function buildFleetView(
 }
 
 /** 产物 URL（服务根＝`<rootPath>/.artemis`，与服务端一致）：越界/无基址 → null。 */
+function centerArtifactLink(rootPath: string, absPath: string | null): string | null {
+  if (absPath === null) return null;
+  const base = path.join(rootPath, ".artemis");
+  const abs = path.isAbsolute(absPath) ? absPath : path.join(base, absPath);
+  const rel = path.relative(base, abs);
+  if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  const encoded = rel
+    .split(path.sep)
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+  return `/panel/artifact?project=${encodeURIComponent(rootPath)}&path=${encoded}`;
+}
+
 export function artifactUrl(
   artifactBaseUrl: string | null,
   rootPath: string,
@@ -1481,6 +1495,7 @@ export async function buildPanelProjectDetail(
         baseline: schedule.baseline,
         everyMinutes: schedule.everyMinutes,
         enabled: schedule.enabled,
+        targetHostId: schedule.targetHostId,
         lastFiredAt: schedule.lastFiredAt,
         lastNote: schedule.lastNote,
         lastTaskId: lastTask?.id ?? null,
@@ -1740,8 +1755,8 @@ export async function buildPanelTaskDetail(
   }));
   const refViews = refs.map((ref) => ({
     ...ref,
-    jsonUrl: artifactUrl(base, rootPath, ref.jsonPath),
-    xlsxUrl: artifactUrl(base, rootPath, ref.xlsxPath)
+    jsonUrl: centerArtifactLink(rootPath, ref.jsonPath),
+    xlsxUrl: centerArtifactLink(rootPath, ref.xlsxPath)
   }));
 
   return {

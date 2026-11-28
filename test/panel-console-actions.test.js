@@ -259,6 +259,21 @@ test("console actions: 计划 CRUD（create/重复 400/enable/disable/delete）"
   );
   assert.equal(badMinutes.status, 400);
 
+  const badHost = await handlePanelActionRequest(
+    request("/panel/api/schedules", {
+      project: rootPath,
+      action: "create",
+      name: "bad-host",
+      featureKeys: ["f-1"],
+      platforms: ["android"],
+      everyMinutes: 60,
+      targetHostId: "nope"
+    }),
+    deps
+  );
+  assert.equal(badHost.status, 400);
+  assert.match(badHost.body, /未知主机/);
+
   const deleted = await handlePanelActionRequest(
     request("/panel/api/schedules", { project: rootPath, action: "delete", id: schedule.id }),
     deps

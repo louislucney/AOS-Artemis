@@ -340,6 +340,8 @@ test("suite control: 跨项目任务取消与失联回收按任务所属项目�
     hostId: HOST,
     instanceId: "inst-ghost"
   });
+  const staleRecord = store.regressionTasks.find((entry) => entry.id === stale.id);
+  staleRecord.claimedAt = new Date(Date.now() - 20 * 60_000).toISOString();
   const released = await service.releaseStale({
     input: {
       rootPath: rootA,
@@ -347,7 +349,7 @@ test("suite control: 跨项目任务取消与失联回收按任务所属项目�
       claimedBefore: new Date(Date.now() + 60_000).toISOString()
     }
   });
-  assert.equal(released, 1, "从本机项目也能回收其它项目的失联领取");
+  assert.equal(released, 1, "从本机项目也能回收其它项目的失联领取（中心时钟/主机边界）");
   assert.equal((await store.getRegressionTask(rootB, stale.id))?.status, "pending");
 });
 
@@ -1508,4 +1510,92 @@ test("materializeTaskApp: 本地缓存命中（SHA 一致）不再从中心下�
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("suite control: 项目/task bundle 不回传 figmaToken", async () => {
+  const central = await makeCentral();
+  await central.store.setFigmaToken(central.rootPath, "figd_SUPER_SECRET_CENTER_TOKEN");
+  const service = new SuiteControlService(central.store, HOST);
+  const project = await service.getProject({ rootPath: central.rootPath });
+  assert.equal(project.figmaToken, null, "getProject 只回传脱敏项目");
+  const bundle = await service.getTaskBundle({
+    rootPath: central.rootPath,
+    taskId: central.task.id
+  });
+  assert.equal(bundle.project.figmaToken, null, "task bundle 不携带中心 Figma token");
+});
+
+test("suite control: 释放/停止/失联回收按认证主机隔离，manual 租约可解析真实任务", async () => {
+  const rootA = makeTempProject({ config: baseConfig() });
+  const rootB = makeTempProject({ config: baseConfig() });
+  const store = new MemoryStore();
+  await store.upsertHost({ id: HOST, hostname: "WIN-01", kind: "pc", osPlatform: "win32", capabilities: ["android"] });
+  await store.upsertHost({ id: "other-host", hostname: "WIN-02", kind: "pc", osPlatform: "win32", capabilities: ["android"] });
+  await store.upsertProject({ rootPath: rootA, name: "a", hostId: HOST });
+  await store.upsertProject({ rootPath: rootB, name: "b", hostId: "other-host" });
+  const otherRunner = await store.upsertRunner({
+    rootPath: rootB,
+    name: "other-runner",
+    hostname: "WIN-02",
+    platforms: ["android"],
+    devices: [],
+    tools: tools(),
+    hostId: "other-host",
+    instanceId: "other-inst"
+  });
+  const task = await store.createRegressionTask({
+    rootPath: rootB,
+    refs: [],
+    platforms: ["android"],
+    baseline: "latest",
+    targetHostId: "other-host"
+  });
+  await store.claimRegressionTask({
+    rootPath: rootB,
+    runnerId: otherRunner.id,
+    platforms: ["android"],
+    capabilities: ["android"],
+    hostId: "other-host",
+    instanceId: "other-inst"
+  });
+  const service = new SuiteControlService(
+    store,
+    HOST,
+    { ...process.env, AOS_RUNNER_DEFAULT_PROJECT: rootA },
+    "inst-a"
+  );
+
+  await assert.rejects(
+    () => service.releaseTasks({ input: { rootPath: rootA, runnerId: otherRunner.id } }),
+    (error) => error.code === "forbidden"
+  );
+  await assert.rejects(
+    () =>
+      service.markStopped({
+        input: { rootPath: rootA, runnerId: otherRunner.id, instanceId: "other-inst" }
+      }),
+    (error) => error.code === "forbidden"
+  );
+  assert.equal((await store.getRegressionTask(rootB, task.id))?.status, "claimed");
+
+  const record = store.regressionTasks.find((entry) => entry.id === task.id);
+  record.claimedAt = new Date(Date.now() - 20 * 60_000).toISOString();
+  const released = await service.releaseStale({
+    input: { rootPath: rootA, offlineBefore: "", claimedBefore: "" }
+  });
+  assert.equal(released, 0, "不能回收其它主机的领取");
+  assert.equal((await store.getRegressionTask(rootB, task.id))?.status, "claimed");
+
+  const manualTask = await store.createRegressionTask({
+    rootPath: rootA,
+    refs: [],
+    platforms: ["android"],
+    baseline: "latest",
+    targetHostId: HOST
+  });
+  const leases = await service.acquireLeases({
+    input: { rootPath: rootA, taskId: `manual:${manualTask.id}`, serials: ["pixel-1"] }
+  });
+  assert.equal(leases.ok, true);
+  assert.equal(leases.leases[0].taskId, `manual:${manualTask.id}`);
 });

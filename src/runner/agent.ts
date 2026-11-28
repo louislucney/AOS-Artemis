@@ -20,7 +20,7 @@ import {
 import { collectRunnerInventory, type RunnerInventory } from "./inventory.js";
 import { selectTaskDevices } from "./device-selection.js";
 import { fireDueSchedules } from "./schedules.js";
-import { runnerTtlFrom } from "./status.js";
+import { runnerTtlFrom, staleClaimMsFromEnv } from "./status.js";
 
 export interface RunnerAgentIO {
   log: (line: string) => void;
@@ -97,9 +97,7 @@ export async function runRunnerAgent(options: RunnerAgentOptions): Promise<numbe
       };
     });
   const runnerTtlMs = runnerTtlFrom(env);
-  const staleClaimMs = staleClaimMsFromEnv(
-    env.MOBILE_TESTING_RUNNER_STALE_CLAIM_MS ?? env.AOS_RUNNER_STALE_CLAIM_MS
-  );
+  const staleClaimMs = staleClaimMsFromEnv(env);
   const partialClaim = env.AOS_RUNNER_PARTIAL_CLAIM === "1";
   const envRefreshMs = intFromEnv(env.AOS_HOST_ENV_REFRESH_MS, 600_000);
   const schedulesEnabled =
@@ -712,15 +710,6 @@ export function clampRunnerHeartbeatMs(
   const limit = Math.floor(deviceLeaseTtlMs(env) / 3);
   if (limit <= 0) return heartbeatMs;
   return Math.min(heartbeatMs, limit);
-}
-
-const STALE_CLAIM_DEFAULT_MS = 900_000;
-
-function staleClaimMsFromEnv(raw: string | undefined): number {
-  const trimmed = (raw ?? "").trim();
-  if (trimmed === "") return STALE_CLAIM_DEFAULT_MS;
-  const parsed = Number(trimmed);
-  return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : STALE_CLAIM_DEFAULT_MS;
 }
 
 const HEARTBEAT_STOP_STEP_MS = 250;

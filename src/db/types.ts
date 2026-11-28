@@ -1551,6 +1551,8 @@ export interface ProjectStore {
     claimedBefore: string;
     /** 主机级清扫时由调用方汇总的在线 runner id（跨项目）；缺省按本存储可见的 runner 判断。 */
     onlineRunnerIds?: string[];
+    /** 只回收该主机发起的领取（跨项目 runner 的失联回收边界）。 */
+    claimedHostId?: string;
   }): Promise<number>;
   /** 全局原子领取 Web 任务：只命中 pending + job_spec 非空 + target_host_id/device_serial 精确匹配，
    * 且该任务在 device_leases 有未过期租约。`nowMs` 用于租约过期判定（缺省 Date.now）。 */

@@ -480,3 +480,15 @@ test("命令层接线: suite runner 以 env AOS_RUNNER_ARTIFACT_TOKEN 启动 →
   assert.equal(output.includes(TOKEN), false, "启动日志不得含明文 token");
   assert.equal(errors.length, 0, errors.join("\n"));
 });
+
+test("artifact server: 不暴露 web/assets（secret materials）与 ledger", async () => {
+  await withServer(async (base, projectDir, artemis) => {
+    fs.mkdirSync(path.join(artemis, "web", "assets", "materials"), { recursive: true });
+    fs.writeFileSync(path.join(artemis, "web", "assets", "materials", "secret.json"), '{"card":"4111"}');
+    fs.mkdirSync(path.join(artemis, "ledger"), { recursive: true });
+    fs.writeFileSync(path.join(artemis, "ledger", "state.json"), "{}");
+    assert.equal((await fetch(`${base}/artifact/web/assets/materials/secret.json`)).status, 404);
+    assert.equal((await fetch(`${base}/artifact/ledger/state.json`)).status, 404);
+    assert.equal((await fetch(`${base}/artifact/design/note.json`)).status, 200);
+  });
+});

@@ -1261,7 +1261,8 @@ test("panel detail: 产物链接（manifestUrl/jsonUrl/xlsxUrl/evidenceUrl；无
 
   const deps = { store, serviceRepo: repo, buildStale: false, env: {} };
   const bare = await buildPanelTaskDetail(deps, dir, task.id);
-  assert.equal(bare.refs[0].jsonUrl, null, "无 runner → 无链接");
+  assert.match(bare.refs[0].jsonUrl, /^\/panel\/artifact\?project=/, "用例集走中心产物路由");
+  assert.match(bare.refs[0].xlsxUrl, /^\/panel\/artifact\?project=/);
   assert.ok(bare.refs[0].xlsxPath.endsWith("_登录.xlsx"));
   assert.equal(bare.runs[0].artifacts.manifestUrl, null);
   const bareQueue = await buildPanelReviewQueue(deps, dir);
@@ -1286,11 +1287,11 @@ test("panel detail: 产物链接（manifestUrl/jsonUrl/xlsxUrl/evidenceUrl；无
   );
   assert.equal(
     detail.refs[0].jsonUrl,
-    `http://mac-1:8770/artifact/design/case-sets/${encodeURIComponent("20261014T153000_登录.json")}`
+    `/panel/artifact?project=${encodeURIComponent(dir)}&path=design/case-sets/${encodeURIComponent("20261014T153000_登录.json")}`
   );
   assert.equal(
     detail.refs[0].xlsxUrl,
-    `http://mac-1:8770/artifact/design/case-sets/${encodeURIComponent("20261014T153000_登录.xlsx")}`
+    `/panel/artifact?project=${encodeURIComponent(dir)}&path=design/case-sets/${encodeURIComponent("20261014T153000_登录.xlsx")}`
   );
   const queue = await buildPanelReviewQueue(deps, dir);
   assert.equal(queue.items[0].evidenceUrl, "http://mac-1:8770/artifact/traces/trace-1");

@@ -3072,10 +3072,21 @@ async function manageSchedules(
     ) {
       return json(400, { error: "baseline 仅支持 latest/none" });
     }
-    const targetHostId =
-      typeof payload.targetHostId === "string" && payload.targetHostId.trim() !== ""
-        ? payload.targetHostId.trim()
-        : null;
+    let targetHostId: string | null = null;
+    const rawTargetHost =
+      typeof payload.targetHostId === "string" ? payload.targetHostId.trim() : "";
+    if (rawTargetHost !== "") {
+      const lookup = await resolveHostReference(deps.store, rawTargetHost);
+      if (!lookup.ok) {
+        return json(400, {
+          error:
+            lookup.reason === "not-found"
+              ? `未知主机 ${rawTargetHost}`
+              : `主机名不唯一：${rawTargetHost}（${lookup.candidates.map((host) => host.id).join("、")}）`
+        });
+      }
+      targetHostId = lookup.host.id;
+    }
     try {
       const schedule = await deps.store.createSchedule({
         rootPath,

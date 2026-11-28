@@ -737,6 +737,8 @@ export class FileStore implements ProjectStore {
     rootPath: string;
     offlineBefore: string;
     claimedBefore: string;
+    onlineRunnerIds?: string[];
+    claimedHostId?: string;
   }): Promise<number> {
     const bucket = await this.bucket(input.rootPath);
     const released = await this.scopedMem(bucket, this.hostId).releaseStaleClaims(input);

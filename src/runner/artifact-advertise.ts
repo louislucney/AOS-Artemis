@@ -14,7 +14,7 @@ export interface ArtifactAdvertiseResult {
   warning: string | null;
 }
 
-const VIRTUAL_INTERFACE = /^(docker|veth|br-|virbr|vmnet|vboxnet|utun|awdl|llw|bridge|hyper-v|wsl|tun|tap)/i;
+const VIRTUAL_INTERFACE = /^(docker|veth|br-|virbr|vmnet|vmware|vboxnet|utun|awdl|llw|bridge|hyper-v|wsl|tailscale|zt|anpi|ap1|tun|tap)/i;
 
 function isLinkLocal(address: string): boolean {
   return address.startsWith("169.254.");
@@ -85,6 +85,17 @@ export function resolveArtifactAdvertiseUrl(
       url: null,
       warning: `产物服务监听 ${input.bindHost}（仅本机可达），不广播产物基址；请改 --artifact-host 0.0.0.0 或设置 AOS_RUNNER_ADVERTISE_URL`
     };
+  }
+
+  const bound = input.bindHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    bound !== "" &&
+    bound !== "0.0.0.0" &&
+    bound !== "::" &&
+    !isLoopbackOrUnspecifiedHost(bound)
+  ) {
+    const hostPart = bound.includes(":") ? `[${bound}]` : bound;
+    return { url: `http://${hostPart}:${input.port}`, warning: null };
   }
 
   const address = firstLanIpv4(input.interfaces);

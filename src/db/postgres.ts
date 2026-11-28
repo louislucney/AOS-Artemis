@@ -1720,6 +1720,7 @@ export class PostgresStore implements ProjectStore {
     offlineBefore: string;
     claimedBefore: string;
     onlineRunnerIds?: string[];
+    claimedHostId?: string;
   }): Promise<number> {
     const project = await this.getProjectByPath(input.rootPath);
     if (!project) return 0;
@@ -1733,6 +1734,11 @@ export class PostgresStore implements ProjectStore {
       input.claimedBefore,
       providedOnline ?? input.offlineBefore
     ];
+    let hostClause = "";
+    if (input.claimedHostId !== undefined) {
+      params.push(input.claimedHostId);
+      hostClause = `AND (claimed_host_id = $4 OR claimed_by IN (SELECT id FROM runners WHERE host_id = $4))`;
+    }
     const released = await this.pool.query(
       `UPDATE regression_tasks
           SET status = 'pending', claimed_by = NULL, claimed_at = NULL,
@@ -1742,6 +1748,7 @@ export class PostgresStore implements ProjectStore {
           AND status IN ('claimed', 'running')
           AND claimed_at IS NOT NULL AND claimed_at <= $2
           AND (claimed_by IS NULL OR ${onlineClause})
+          ${hostClause}
       RETURNING id`,
       params
     );
