@@ -89,7 +89,7 @@ function crashRef(record: CrashSummary): EvidenceCrashRef {
 
 /** Runner 失败证据上传到 `.artemis/remote-evidence/<taskId>/<traceId>/`；
  * 中心本地没有 traces 目录时回退读取它，避免 `suite evidence` 误报 trace 缺失。 */
-function findRemoteEvidenceDir(runtime: Runtime, traceId: string): string | null {
+export function findRemoteEvidenceDir(runtime: Runtime, traceId: string): string | null {
   const base = path.join(runtime.project.rootDir, ".artemis", "remote-evidence");
   let taskDirs: string[];
   try {

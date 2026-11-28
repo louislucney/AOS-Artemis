@@ -166,3 +166,38 @@ test("jira_evidence_post: trace 不存在返回可行动说明", async () => {
   assert.match(payload.error, /未找到 trace trace-none/);
   assert.ok(payload.hints.length >= 1);
 });
+
+test("jira_evidence_post: 中心无本地 trace 时回退 remote-evidence", async () => {
+  const dir = makeTempProject({ dotenv: JIRA_DOTENV });
+  const { runtime } = await loadTestRuntime(dir, { env: {} });
+  const remote = path.join(
+    runtime.project.rootDir,
+    ".artemis",
+    "remote-evidence",
+    "task-remote",
+    "trace-remote"
+  );
+  fs.mkdirSync(remote, { recursive: true });
+  fs.writeFileSync(
+    path.join(remote, "status.json"),
+    JSON.stringify({
+      status: "failed",
+      platform: "android",
+      device_serial: "emulator-5554",
+      error: "remote failure"
+    })
+  );
+  const stub = stubFetch(async () => {
+    throw new Error("dryRun 不应触网");
+  });
+  try {
+    const payload = parseToolResult(
+      await jiraEvidencePost(runtime, { key: "AOS-1", traceId: "trace-remote", dryRun: true })
+    );
+    assert.equal(payload.ok, true);
+    assert.match(payload.commentText, /trace trace-remote/);
+    assert.equal(payload.deviceSerial, "emulator-5554");
+  } finally {
+    stub.restore();
+  }
+});

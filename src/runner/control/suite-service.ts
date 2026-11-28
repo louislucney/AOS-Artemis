@@ -671,6 +671,14 @@ export class SuiteControlService {
       rawQuery === undefined || rawQuery === null
         ? undefined
         : (asRecord(rawQuery) as Parameters<ProjectStore["listSuiteRuns"]>[1]);
+    if (query?.taskId) {
+      const found = await this.findTaskById(query.taskId);
+      if (found === null) return [];
+      await this.assertTaskHostScope(found);
+      return await this.store
+        .scopeHost(found.hostId)
+        .listSuiteRuns(found.rootPath, query);
+    }
     return await this.store.listSuiteRuns(rootPath, query);
   }
 

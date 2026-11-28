@@ -148,6 +148,8 @@ export class Runtime {
   readonly configDirAbs: string;
   /** 跨项目任务执行期间的 flows override；普通任务为 null。 */
   designFlowsOverride: string | null = null;
+  /** 跨项目任务执行期间的设计状态目录（reconciliation/screen-map/ui-contract）；null＝项目 .artemis。 */
+  designStateDir: string | null = null;
   readonly state: StateStore;
   readonly crashStore: CrashIndexStore;
   readonly crashScanner: CrashScanner;

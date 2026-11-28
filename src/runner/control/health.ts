@@ -1,3 +1,5 @@
+import { createRunnerFetch } from "./tls-fetch.js";
+
 export interface CenterHealthResult {
   ok: boolean;
   url: string;
@@ -11,9 +13,11 @@ export async function checkCenterHealth(input: {
   baseUrl: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
 }): Promise<CenterHealthResult> {
   const url = `${input.baseUrl.trim().replace(/\/+$/, "")}/healthz`;
-  const fetchImpl = input.fetchImpl ?? fetch;
+  const fetchImpl =
+    input.fetchImpl ?? createRunnerFetch(input.env ?? process.env) ?? fetch;
   let response: Awaited<ReturnType<typeof fetch>>;
   try {
     response = await fetchImpl(url, {

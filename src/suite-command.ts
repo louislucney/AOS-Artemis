@@ -1232,7 +1232,10 @@ async function suiteRunTask(
       "").trim() === "1";
   if (centerEnabled) {
     const active = await runtime.activeEntry();
-    const llmError = active === null ? "中心未配置 active LLM" : await probeCenterLlm(active);
+    const llmError =
+      active === null
+        ? "中心未配置 active LLM"
+        : await probeCenterLlm(active, { env: runtime.baseEnv });
     if (llmError !== null) {
       await progress.report("failed", 5, {
         message: `LLM 预检失败：${llmError}`,
@@ -1600,7 +1603,9 @@ async function suiteRunTask(
   }
 
   const previousFlowsOverride = runtime.designFlowsOverride;
+  const previousDesignStateDir = runtime.designStateDir;
   runtime.designFlowsOverride = crossProject ? taskFlowsPath : previousFlowsOverride;
+  runtime.designStateDir = crossProject ? taskWorkspaceDir : previousDesignStateDir;
   try {
     let markedRunning = false;
     try {
@@ -1955,6 +1960,7 @@ async function suiteRunTask(
     return exitCode;
   } finally {
     runtime.designFlowsOverride = previousFlowsOverride;
+    runtime.designStateDir = previousDesignStateDir;
     if (progressTimer !== null) clearInterval(progressTimer);
     if (leaseTimer !== null && clearLeaseTimer !== null) clearLeaseTimer(leaseTimer);
     if (leaseHeld && localHostId !== null) {
@@ -4395,6 +4401,19 @@ async function suiteSchedule(
   io: { log: (line: string) => void; errorLog: (line: string) => void }
 ): Promise<number> {
   const action = flags.positional[1];
+  const controlUrl = (
+    runtime.baseEnv.MOBILE_TESTING_RUNNER_CONTROL_URL ??
+    runtime.project.dotenvValues.MOBILE_TESTING_RUNNER_CONTROL_URL ??
+    runtime.baseEnv.AOS_RUNNER_CONTROL_URL ??
+    runtime.project.dotenvValues.AOS_RUNNER_CONTROL_URL ??
+    ""
+  ).trim();
+  if (runtime.store.kind !== "postgres" && controlUrl !== "") {
+    io.errorLog(
+      "当前 runner 使用中心控制面（本地文件台账）；定时回归请在中心 CLI/面板管理，本地创建的计划不会生效"
+    );
+    return 2;
+  }
   if (action === "add") return await suiteScheduleAdd(runtime, flags, io);
   if (action === "list") return await suiteScheduleList(runtime, flags, io);
   if (action === "show") return await suiteScheduleShow(runtime, flags, io);

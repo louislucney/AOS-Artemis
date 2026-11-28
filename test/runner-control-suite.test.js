@@ -732,7 +732,7 @@ test("suite control: suite runner 仅凭 AOS_RUNNER_CONTROL_URL 领取并执行�
       assert.equal(executed.length, 1);
       assert.ok(executed[0].includes("--task"));
       const stored = await central.store.getRegressionTask(projectDir, central.task.id);
-      assert.equal(stored.status, "running");
+      assert.equal(stored.status, "completed", "executeSuite 成功但未写终态时 runner 补写 completed");
     } finally {
       await handle.close();
     }
@@ -1274,7 +1274,7 @@ test("suite control: suite runner claims center task with a different local root
         assert.equal(executed.length, 1);
         assert.ok(executed[0].includes("--task"));
         const stored = await central.store.getRegressionTask(central.rootPath, central.task.id);
-        assert.equal(stored.status, "running");
+        assert.equal(stored.status, "completed", "executeSuite 成功但未写终态时 runner 补写 completed");
       } finally {
         await handle.close();
       }
@@ -1348,7 +1348,7 @@ test("suite runner: control URL from project .env is used (bundle scenario)", as
         assert.equal(code, 0);
         assert.equal(executed.length, 1);
         const stored = await central.store.getRegressionTask(central.rootPath, central.task.id);
-        assert.equal(stored.status, "running");
+        assert.equal(stored.status, "completed", "executeSuite 成功但未写终态时 runner 补写 completed");
       } finally {
         await handle.close();
       }
@@ -1598,4 +1598,40 @@ test("suite control: 释放/停止/失联回收按认证主机隔离，manual �
   });
   assert.equal(leases.ok, true);
   assert.equal(leases.leases[0].taskId, `manual:${manualTask.id}`);
+});
+
+test("suite control: listRuns 带 taskId 时按任务所属项目解析", async () => {
+  const rootA = makeTempProject({ config: baseConfig() });
+  const rootB = makeTempProject({ config: baseConfig() });
+  const store = new MemoryStore();
+  await store.upsertHost({ id: HOST, hostname: "WIN-01", kind: "pc", osPlatform: "win32", capabilities: ["android"] });
+  await store.upsertHost({ id: "other-host", hostname: "WIN-02", kind: "pc", osPlatform: "win32", capabilities: ["android"] });
+  await store.upsertProject({ rootPath: rootA, name: "a", hostId: HOST });
+  await store.upsertProject({ rootPath: rootB, name: "b", hostId: "other-host" });
+  const task = await store.createRegressionTask({
+    rootPath: rootB,
+    refs: [],
+    platforms: ["android"],
+    baseline: "latest",
+    targetHostId: HOST
+  });
+  const record = await runRecord(rootB, task.id);
+  await store.recordSuiteRun({
+    rootPath: rootB,
+    createdAt: record.run.finishedAt,
+    run: record.run,
+    cases: record.cases
+  });
+  const service = new SuiteControlService(
+    store,
+    HOST,
+    { ...process.env, AOS_RUNNER_DEFAULT_PROJECT: rootA },
+    "inst-runs"
+  );
+  const runs = await service.listRuns({
+    rootPath: rootA,
+    query: { taskId: task.id }
+  });
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].regressionTaskId, task.id);
 });

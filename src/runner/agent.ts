@@ -647,6 +647,38 @@ export async function runRunnerAgent(options: RunnerAgentOptions): Promise<numbe
               io.errorLog(`[runner] 释放任务失败：${errorMessage(releaseError)}`);
             }
           }
+          if (!failed && afterStatus === "running") {
+            // CLI 终态回写失败（例如中心瞬时错误）但用例已通过：补写 completed，避免任务永久停在 running。
+            try {
+              const repaired = await store.updateRegressionTask(rootPath, task.id, {
+                status: "completed",
+                expectStatuses: ["running"]
+              });
+              if (repaired) {
+                io.log(`[runner] 任务 ${task.id} 终态补写 completed`);
+              } else {
+                const fresh = await store.getRegressionTask(rootPath, task.id);
+                if (
+                  fresh === null ||
+                  (fresh.status !== "cancelled" &&
+                    fresh.status !== "stopped" &&
+                    fresh.status !== "stopping")
+                ) {
+                  await store.releaseRegressionTask({
+                    rootPath,
+                    runnerId: me.id,
+                    taskId: task.id,
+                    to: "failed"
+                  });
+                  io.errorLog(
+                    `[runner] 任务 ${task.id} 终态无法补写（当前 ${fresh?.status ?? "未知"}），已按 failed 收尾`
+                  );
+                }
+              }
+            } catch (error) {
+              io.errorLog(`[runner] 任务 ${task.id} 终态补写失败：${errorMessage(error)}`);
+            }
+          }
           if (once) return 0;
           if (failed) await sleep(pollMs);
         } finally {

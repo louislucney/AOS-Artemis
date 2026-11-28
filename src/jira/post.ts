@@ -2,8 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { readApiErrorsArtifact } from "../artemis/api-errors.js";
-import { traceEvidence } from "../artemis/evidence.js";
+import { traceEvidence, findRemoteEvidenceDir } from "../artemis/evidence.js";
 import { classifyFailure } from "../artemis/failure-taxonomy.js";
+import { taskStatusFromFile } from "../artemis/task-result.js";
 import { classifyIosSerial } from "../device/ios.js";
 import type { Runtime } from "../runtime.js";
 import { errorMessage } from "../util.js";
@@ -58,8 +59,13 @@ export async function postEvidenceToIssue(
     return { ok: false, error: "traceId 不能为空。" };
   }
   const traceDir = runtime.traceDir(traceId);
-  const status = await runtime.traceStatus(traceId);
-  if (!status && !fs.existsSync(traceDir)) {
+  const remoteDir = findRemoteEvidenceDir(runtime, traceId);
+  let status = await runtime.traceStatus(traceId);
+  const bundle = await traceEvidence(runtime, { traceId });
+  if (!status && remoteDir !== null) {
+    status = taskStatusFromFile(path.join(remoteDir, "status.json"));
+  }
+  if (!status && !fs.existsSync(traceDir) && remoteDir === null) {
     return {
       ok: false,
       error: `未找到 trace ${traceId} 的任何产物。`,
@@ -70,8 +76,7 @@ export async function postEvidenceToIssue(
     };
   }
 
-  const bundle = await traceEvidence(runtime, { traceId });
-  const apiArtifact = readApiErrorsArtifact(traceDir);
+  const apiArtifact = readApiErrorsArtifact(remoteDir ?? traceDir);
   const crashes = bundle.crashes.map((crash) => ({
     id: crash.id,
     kind: crash.kind,

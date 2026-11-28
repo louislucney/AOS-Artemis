@@ -1,6 +1,7 @@
 import type { ProviderId } from "../config/types.js";
 import { parseRunnerConfig } from "../runner/config.js";
 import { isLoopbackOrUnspecifiedHost } from "../runner/control/public-base.js";
+import { createRunnerFetch } from "../runner/control/tls-fetch.js";
 import type { LlmEntry } from "./registry.js";
 
 export interface CenterLlmEntry {
@@ -56,7 +57,7 @@ export async function fetchCenterLlm(
   const token = parsed.config.token;
   const hostId = parsed.config.hostId;
   const url = `${baseUrl}/panel/api/runners/suite/llm`;
-  const fetchImpl = options.fetchImpl ?? fetch;
+  const fetchImpl = options.fetchImpl ?? createRunnerFetch(env) ?? fetch;
   let response: Awaited<ReturnType<typeof fetch>>;
   try {
     response = await fetchImpl(url, {
@@ -148,12 +149,13 @@ export async function fetchCenterLlm(
 /** 最小中心 LLM 代理探针：真发一次 1-token chat，避免预检只看配置。 */
 export async function probeCenterLlm(
   entry: Pick<LlmEntry, "provider" | "model" | "baseUrl" | "apiKey">,
-  options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {}
+  options: { fetchImpl?: typeof fetch; timeoutMs?: number; env?: NodeJS.ProcessEnv } = {}
 ): Promise<string | null> {
   if (entry.provider === "google") return "中心 LLM 代理不支持 Google provider";
   if (!entry.baseUrl) return "LLM baseUrl 未配置";
   if (!entry.apiKey) return "LLM apiKey 未配置";
-  const fetchImpl = options.fetchImpl ?? fetch;
+  const fetchImpl =
+    options.fetchImpl ?? createRunnerFetch(options.env ?? process.env) ?? fetch;
   try {
     const response = await fetchImpl(`${entry.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
       method: "POST",

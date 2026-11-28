@@ -206,7 +206,7 @@ export async function runDoctor(argv: string[] = []): Promise<number> {
     const centerUrlRaw = (centerEnv.MOBILE_TESTING_RUNNER_CONTROL_URL ?? "").trim();
     if (centerUrlRaw !== "") {
       const { checkCenterHealth } = await import("./runner/control/health.js");
-      const health = await checkCenterHealth({ baseUrl: centerUrlRaw });
+      const health = await checkCenterHealth({ baseUrl: centerUrlRaw, env: centerEnv });
       if (health.ok) {
         lines.push({
           icon: "OK",

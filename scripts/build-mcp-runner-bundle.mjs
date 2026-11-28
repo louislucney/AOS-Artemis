@@ -155,7 +155,7 @@ function writeWindowsLaunchers(staging) {
       'if "%MOBILE_TESTING_HOST_ID%"=="" (',
       '  for /f "tokens=2 delims==" %%A in (\'findstr /b /c:"MOBILE_TESTING_HOST_ID=" "project\\.env"\') do set "MOBILE_TESTING_HOST_ID=%%A"',
       ")",
-      'if "%MOBILE_TESTING_HOST_ID%"=="" set "MOBILE_TESTING_HOST_ID=win-runner-01"',
+      'if "%MOBILE_TESTING_HOST_ID%"=="" set "MOBILE_TESTING_HOST_ID=%COMPUTERNAME%"',
       'findstr /r /c:"^MOBILE_TESTING_RUNNER_JOB_TOKEN=..*" "project\\.env" >nul',
       'if errorlevel 1 echo [提示] project\\.env 的 MOBILE_TESTING_RUNNER_JOB_TOKEN 为空；请填入中心 runner token。',
       "echo [1/2] 检查环境并安装 Artemis 依赖，首次较慢，需要网络...",
@@ -191,7 +191,7 @@ function writeWindowsLaunchers(staging) {
       'if "%MOBILE_TESTING_HOST_ID%"=="" (',
       '  for /f "tokens=2 delims==" %%A in (\'findstr /b /c:"MOBILE_TESTING_HOST_ID=" "project\\.env"\') do set "MOBILE_TESTING_HOST_ID=%%A"',
       ")",
-      'if "%MOBILE_TESTING_HOST_ID%"=="" set "MOBILE_TESTING_HOST_ID=win-runner-01"',
+      'if "%MOBILE_TESTING_HOST_ID%"=="" set "MOBILE_TESTING_HOST_ID=%COMPUTERNAME%"',
       'findstr /r /c:"^MOBILE_TESTING_RUNNER_JOB_TOKEN=..*" "project\\.env" >nul',
       'if errorlevel 1 echo [提示] project\\.env 的 MOBILE_TESTING_RUNNER_JOB_TOKEN 为空；请填入中心 runner token。',
       "node dist\\cli.js doctor",
@@ -200,7 +200,7 @@ function writeWindowsLaunchers(staging) {
     "utf8"
   );
   const defaultUrl = bundleCenterUrl.includes("<") ? "" : bundleCenterUrl;
-  const defaultHost = bundleHostId || "win-runner-01";
+  const defaultHost = bundleHostId || "%COMPUTERNAME%";
   fs.writeFileSync(
     path.join(staging, "configure.cmd"),
     [
@@ -299,7 +299,7 @@ function writeWindowsLaunchers(staging) {
       'if "%MOBILE_TESTING_HOST_ID%"=="" (',
       '  for /f "tokens=2 delims==" %%A in (\'findstr /b /c:"MOBILE_TESTING_HOST_ID=" "project\\.env"\') do set "MOBILE_TESTING_HOST_ID=%%A"',
       ")",
-      'if "%MOBILE_TESTING_HOST_ID%"=="" set "MOBILE_TESTING_HOST_ID=win-runner-01"',
+      'if "%MOBILE_TESTING_HOST_ID%"=="" set "MOBILE_TESTING_HOST_ID=%COMPUTERNAME%"',
       'findstr /r /c:"^MOBILE_TESTING_RUNNER_JOB_TOKEN=..*" "project\\.env" >nul',
       "if errorlevel 1 (",
       "  echo [runner] project\\.env 的 MOBILE_TESTING_RUNNER_JOB_TOKEN 为空；先运行 configure.cmd。",
@@ -339,7 +339,7 @@ function writeWindowsLaunchers(staging) {
 
 function writeMacLaunchers(staging) {
   const defaultUrl = bundleCenterUrl.includes("<") ? "" : bundleCenterUrl;
-  const defaultHost = bundleHostId || "mac-runner-01";
+  const defaultHost = bundleHostId || "$(hostname)";
   const configure = `#!/bin/sh
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -474,7 +474,7 @@ if [ -z "\${MOBILE_TESTING_HOST_ID:-}" ] && [ -f "$ROOT/project/.env" ]; then
   MOBILE_TESTING_HOST_ID="\${MOBILE_TESTING_HOST_ID%\\"}"
   MOBILE_TESTING_HOST_ID="\${MOBILE_TESTING_HOST_ID#\\"}"
 fi
-: "\${MOBILE_TESTING_HOST_ID:=mac-runner-01}"
+: "\${MOBILE_TESTING_HOST_ID:=$(hostname)}"
 export MOBILE_TESTING_HOST_ID
 if [ ! -f "$ROOT/project/.env" ]; then
   echo "[runner] 缺少 project/.env；先运行 configure.command。"
@@ -667,7 +667,7 @@ function writeBundleReadme(staging, target) {
       "- 中心设置 `AOS_CENTER_PUBLIC_URL=http://<中心IP>:8765`（否则 LLM 代理按请求 Host 推导，反代/隧道下可能是回环地址）",
       "- 回归任务：中心随任务下发 tests.json/flows，runner 自动落本地 `runner-workspaces/<taskId>/`；不需要手动复制项目",
       "",
-      "未配置时 runner 只使用本机文件台账，不会领取中心任务。主机名用 `MOBILE_TESTING_HOST_ID` 指定（默认 win-runner-01 / mac-runner-01）。",
+      "未配置时 runner 只使用本机文件台账，不会领取中心任务。主机名用 `MOBILE_TESTING_HOST_ID` 指定（默认取本机计算机名/主机名）。",
       "",
       "## 安装策略",
       "",

@@ -43,6 +43,10 @@ import { observedLabelsFromRunSteps, observedTapsFromRunSteps, normalizeElementL
 import { readAndroidTraceObservations } from "../artemis/android-trace.js";
 import { preflightGeneratedTests, type PreflightReport } from "./preflight.js";
 
+function runtimeDesignDir(runtime: Runtime): string {
+  return runtime.designStateDir ?? runtime.configDirAbs;
+}
+
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
 const DEFAULT_POLL_TIMEOUT_MS = 3 * 60_000;
 
@@ -314,9 +318,9 @@ function ingestRuntimeOnly(
     observations.push({ from, to, traceId });
   }
   if (observations.length === 0) return;
-  const asset = loadReconciliation(runtime.configDirAbs);
+  const asset = loadReconciliation(runtimeDesignDir(runtime));
   const result = applyRuntimeOnlyObservations(asset, observations, at);
-  if (result.applied > 0) saveReconciliation(runtime.configDirAbs, result.asset);
+  if (result.applied > 0) saveReconciliation(runtimeDesignDir(runtime), result.asset);
 }
 
 interface ElementDesignHintLike {
@@ -377,7 +381,7 @@ async function ingestAndroidObservations(
       .map((step) => step.index);
     if (hitIndexes.length > 0) {
       ingestExplorationObservations({
-        configDirAbs: runtime.configDirAbs,
+        configDirAbs: runtimeDesignDir(runtime),
         traceId,
         at,
         screens: testCase.screens,
@@ -388,7 +392,7 @@ async function ingestAndroidObservations(
   }
   if (testCase.hintScreens.length > 0) {
     recordElementObservations(
-      runtime.configDirAbs,
+      runtimeDesignDir(runtime),
       {
         designs: buildElementDesigns(testCase.hintScreens, hintMeta),
         observedLabels: observations.labels,
@@ -424,7 +428,7 @@ async function ingestTraceObservations(
       const design = loadDesignContext(runtime);
       if (testCase.exploreSteps.length > 0) {
         ingestExplorationObservations({
-          configDirAbs: runtime.configDirAbs,
+          configDirAbs: runtimeDesignDir(runtime),
           traceId,
           at,
           screens: testCase.screens,
@@ -434,7 +438,7 @@ async function ingestTraceObservations(
       }
       if (testCase.hintScreens.length > 0) {
         recordElementObservations(
-          runtime.configDirAbs,
+          runtimeDesignDir(runtime),
           {
             designs: buildElementDesigns(testCase.hintScreens, design?.meta ?? null),
             observedLabels: observedLabelsFromRunSteps(run),
@@ -466,7 +470,7 @@ async function ingestTraceObservations(
 function uiContractScreens(runtime: Runtime): UiScreenRef[] {
   try {
     const parsed = JSON.parse(
-      fs.readFileSync(path.join(designDir(runtime.configDirAbs), "ui-contract.json"), "utf-8")
+      fs.readFileSync(path.join(designDir(runtimeDesignDir(runtime)), "ui-contract.json"), "utf-8")
     ) as {
       screens?: Array<{
         id?: unknown;
@@ -563,7 +567,7 @@ export async function runGeneratedTests(
       const raw = Number((process.env.AOS_SUITE_CASE_TIMEOUT_MS ?? "").trim());
       return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : DEFAULT_POLL_TIMEOUT_MS;
     })();
-  const apiCatalog = options.apiErrors === false ? null : loadApiErrorCatalog(runtime.configDirAbs);
+  const apiCatalog = options.apiErrors === false ? null : loadApiErrorCatalog(runtimeDesignDir(runtime));
   const collectLogcat =
     options.logcatCollector ?? ((request) => new AdbLogcatCollector().collect(request));
   const collectIosLogs =
@@ -679,7 +683,7 @@ export async function runGeneratedTests(
     }
     if (!outcome.result.ui) {
       const hasContract = fs.existsSync(
-        path.join(designDir(runtime.configDirAbs), "ui-contract.json")
+        path.join(designDir(runtimeDesignDir(runtime)), "ui-contract.json")
       );
       outcome.result.ui = unverifiedUi(hasContract ? "ui-check-not-run" : "no-ui-contract");
     }
