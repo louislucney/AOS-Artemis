@@ -3585,6 +3585,13 @@ export class PostgresStore implements ProjectStore {
     const usage = count();
     const counters = count();
     const reservations = count();
+    const tokenIdMap = new Map<string, string>();
+    const priceIdMap = new Map<string, string>();
+    const projectRows = await this.pool.query("SELECT id, root_path FROM projects");
+    const projectByRoot = new Map(
+      projectRows.rows.map((row) => [String(row.root_path), String(row.id)])
+    );
+    const projectIds = new Set(projectRows.rows.map((row) => String(row.id)));
 
     const exists = async (sql: string, values: unknown[]): Promise<boolean> => {
       const result = await this.pool.query(sql, values);
@@ -3593,12 +3600,13 @@ export class PostgresStore implements ProjectStore {
 
     tokens.found = input.tokens.length;
     for (const entry of input.tokens) {
-      if (
-        await exists("SELECT 1 FROM llm_pool_tokens WHERE id = $1 OR name = $2", [
-          entry.id,
-          entry.name
-        ])
-      ) {
+      const conflict = await this.pool.query(
+        "SELECT id FROM llm_pool_tokens WHERE id = $1 OR name = $2 LIMIT 1",
+        [entry.id, entry.name]
+      );
+      if (conflict.rows.length > 0) {
+        const existingId = String(conflict.rows[0]!.id);
+        tokenIdMap.set(entry.id, existingId);
         tokens.existing += 1;
         continue;
       }
@@ -3635,16 +3643,18 @@ export class PostgresStore implements ProjectStore {
         ]
       );
       tokens.inserted += Number(inserted.rowCount ?? 0);
+      tokenIdMap.set(entry.id, entry.id);
     }
 
     prices.found = input.prices.length;
     for (const entry of input.prices) {
-      if (
-        await exists(
-          "SELECT 1 FROM llm_price_book WHERE id = $1 OR (provider = $2 AND model = $3 AND currency = $4 AND effective_from = $5)",
-          [entry.id, entry.provider, entry.model, entry.currency, entry.effectiveFrom]
-        )
-      ) {
+      const conflict = await this.pool.query(
+        "SELECT id FROM llm_price_book WHERE id = $1 OR (provider = $2 AND model = $3 AND currency = $4 AND effective_from = $5) LIMIT 1",
+        [entry.id, entry.provider, entry.model, entry.currency, entry.effectiveFrom]
+      );
+      if (conflict.rows.length > 0) {
+        const existingId = String(conflict.rows[0]!.id);
+        priceIdMap.set(entry.id, existingId);
         prices.existing += 1;
         continue;
       }
@@ -3676,14 +3686,19 @@ export class PostgresStore implements ProjectStore {
         ]
       );
       prices.inserted += Number(inserted.rowCount ?? 0);
+      priceIdMap.set(entry.id, entry.id);
     }
 
     counters.found = input.counters.length;
     for (const entry of input.counters) {
+      const tokenId = tokenIdMap.get(entry.poolTokenId) ?? entry.poolTokenId;
+      if (!dryRun && !(await exists("SELECT 1 FROM llm_pool_tokens WHERE id = $1", [tokenId]))) {
+        continue;
+      }
       if (
         await exists(
           "SELECT 1 FROM llm_budget_counters WHERE pool_token_id = $1 AND period_key = $2",
-          [entry.poolTokenId, entry.periodKey]
+          [tokenId, entry.periodKey]
         )
       ) {
         counters.existing += 1;
@@ -3696,7 +3711,7 @@ export class PostgresStore implements ProjectStore {
          VALUES ($1, $2, $3, $4, 0, 0, 0, $5)
          ON CONFLICT DO NOTHING
          RETURNING pool_token_id`,
-        [entry.poolTokenId, entry.periodKey, entry.usedTokens, entry.usedMicros, entry.updatedAt]
+        [tokenId, entry.periodKey, entry.usedTokens, entry.usedMicros, entry.updatedAt]
       );
       counters.inserted += Number(inserted.rowCount ?? 0);
     }
@@ -3704,11 +3719,19 @@ export class PostgresStore implements ProjectStore {
     reservations.found = input.reservations.length;
     for (const entry of input.reservations) {
       if (entry.status === "active") continue;
+      const tokenId = tokenIdMap.get(entry.poolTokenId) ?? entry.poolTokenId;
+      if (!dryRun && !(await exists("SELECT 1 FROM llm_pool_tokens WHERE id = $1", [tokenId]))) {
+        continue;
+      }
       if (await exists("SELECT 1 FROM llm_reservations WHERE id = $1", [entry.id])) {
         reservations.existing += 1;
         continue;
       }
       if (dryRun) continue;
+      const projectId =
+        entry.projectId !== null && projectIds.has(entry.projectId)
+          ? entry.projectId
+          : (projectByRoot.get(entry.projectRoot) ?? null);
       const inserted = await this.pool.query(
         `INSERT INTO llm_reservations
            (id, pool_token_id, period_key, project_id, project_root, provider, model, source,
@@ -3719,9 +3742,9 @@ export class PostgresStore implements ProjectStore {
          RETURNING id`,
         [
           entry.id,
-          entry.poolTokenId,
+          tokenId,
           entry.periodKey,
-          entry.projectId,
+          projectId,
           entry.projectRoot,
           entry.provider,
           entry.model,
@@ -3745,11 +3768,6 @@ export class PostgresStore implements ProjectStore {
     }
 
     usage.found = input.usage.length;
-    const projectRows = await this.pool.query("SELECT id, root_path FROM projects");
-    const projectByRoot = new Map(
-      projectRows.rows.map((row) => [String(row.root_path), String(row.id)])
-    );
-    const projectIds = new Set(projectRows.rows.map((row) => String(row.id)));
     for (const entry of input.usage) {
       if (await exists("SELECT 1 FROM llm_usage_events WHERE id = $1", [entry.id])) {
         usage.existing += 1;
@@ -3780,7 +3798,9 @@ export class PostgresStore implements ProjectStore {
           entry.sessionId,
           entry.taskId,
           entry.traceId,
-          entry.poolTokenId,
+          entry.poolTokenId === null
+            ? null
+            : (tokenIdMap.get(entry.poolTokenId) ?? entry.poolTokenId),
           entry.provider,
           entry.model,
           entry.baseInputTokens,
@@ -3798,7 +3818,9 @@ export class PostgresStore implements ProjectStore {
           entry.costMicrosBase,
           entry.baseCurrency,
           entry.fxRateToBase,
-          entry.priceBookId,
+          entry.priceBookId === null
+            ? null
+            : (priceIdMap.get(entry.priceBookId) ?? entry.priceBookId),
           entry.priceVersion,
           entry.source,
           entry.requestId,

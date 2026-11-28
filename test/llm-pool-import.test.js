@@ -253,3 +253,45 @@ test("LLM pool 回流默认 dry-run：只统计不写库", async () => {
     await store.close();
   }
 });
+
+test("LLM pool 回流：同名 token / 同键价格复用 PG 既有 id，引用不悬空", async () => {
+  const root = makeTempDir("aos-llm-pool-conflict-");
+  const { poolFile, usageFile } = writePoolFiles(root);
+  const store = await makePgStore();
+  try {
+    const existingToken = await store.upsertLlmPoolToken({
+      id: "token-pg-existing",
+      name: "legacy-pool",
+      provider: "deepseek",
+      baseUrl: "https://api.deepseek.com",
+      apiKey: "sk-pg"
+    });
+    const existingPrice = await store.upsertLlmPrice({
+      id: "price-pg-existing",
+      provider: "deepseek",
+      model: "deepseek-flash",
+      currency: "CNY",
+      inputMicrosPerMtok: 1000000,
+      outputMicrosPerMtok: 2000000,
+      effectiveFrom: "2026-10-01T00:00:00.000Z"
+    });
+
+    const result = await importLegacyLlmPool(store, root, {
+      env: { AOS_LLM_POOL_FILE: poolFile, AOS_LLM_USAGE_FILE: usageFile },
+      dryRun: false
+    });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.tokens, { found: 1, existing: 1, inserted: 0 });
+    assert.deepEqual(result.prices, { found: 1, existing: 1, inserted: 0 });
+
+    const usage = await store.listLlmUsageEvents({ limit: 10 });
+    assert.equal(usage.length, 1);
+    assert.equal(usage[0].poolTokenId, existingToken.id, "用量引用改绑到 PG 既有 token");
+    assert.equal(usage[0].priceBookId, existingPrice.id, "用量引用改绑到 PG 既有价格");
+
+    const snapshot = await store.getLlmBudgetSnapshot(existingToken.id, "2026-10-15T00:00:00.000Z");
+    assert.equal(snapshot?.usedTokens, 500, "计数器写到既有 token 名下");
+  } finally {
+    await store.close();
+  }
+});

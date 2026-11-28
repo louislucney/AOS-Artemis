@@ -502,3 +502,75 @@ test("suite task cancel --host 拒绝取消不属于该主机的任务", async (
   assert.match(errors.join("\n"), /不属于主机 h-b/);
   assert.equal((await store.getRegressionTask("/w/center", task.id)).status, "pending");
 });
+
+test("suite task list/cancel --project 汇总同路径多主机登记的全部定向任务", async () => {
+  const store = await makePgStore();
+  await store.upsertHost({ id: "h-a", hostname: "mac-a", kind: "mac", osPlatform: "darwin", capabilities: ["android"] });
+  await store.upsertHost({ id: "h-b", hostname: "mac-b", kind: "mac", osPlatform: "darwin", capabilities: ["android"] });
+  await seedHostProject(store, "h-a", "/w/shared", "f-a");
+  await seedHostProject(store, "h-b", "/w/shared", "f-b");
+  const crossTask = await store.scopeHost("h-a").createRegressionTask({
+    rootPath: "/w/shared",
+    refs: [{ caseSetId: "cs-a", featureKey: "f-a" }],
+    platforms: ["android"],
+    baseline: "latest",
+    targetHostId: "h-b"
+  });
+  const localTask = await store.scopeHost("h-b").createRegressionTask({
+    rootPath: "/w/shared",
+    refs: [{ caseSetId: "cs-b", featureKey: "f-b" }],
+    platforms: ["android"],
+    baseline: "latest",
+    targetHostId: "h-b"
+  });
+
+  const logs = [];
+  const errors = [];
+  const listed = await runSuiteCommand(
+    ["task", "list", "--host", "h-b", "--project", "/w/shared", "--json"],
+    {
+      buildRuntime: throwBuildRuntime,
+      log: (line) => logs.push(line),
+      errorLog: (line) => errors.push(line),
+      center: { store }
+    }
+  );
+  assert.equal(listed, 0, errors.join("\n"));
+  const payload = JSON.parse(logs.join("\n"));
+  const ids = new Set(payload.tasks.map((task) => task.id));
+  assert.equal(ids.has(crossTask.id), true, "另一主机登记的定向任务也要列出");
+  assert.equal(ids.has(localTask.id), true);
+
+  const cancelled = await runSuiteCommand(
+    ["task", "cancel", crossTask.id, "--host", "h-b", "--project", "/w/shared", "--json"],
+    {
+      buildRuntime: throwBuildRuntime,
+      log: () => {},
+      errorLog: (line) => errors.push(line),
+      center: { store }
+    }
+  );
+  assert.equal(cancelled, 0, errors.join("\n"));
+  assert.equal((await store.scopeHost("h-a").getRegressionTask("/w/shared", crossTask.id)).status, "cancelled");
+});
+
+test("suite task create --host 拒绝在重复登记的项目路径上猜测归属", async () => {
+  const store = await makePgStore();
+  await store.upsertHost({ id: "h-a", hostname: "mac-a", kind: "mac", osPlatform: "darwin", capabilities: ["android"] });
+  await store.upsertHost({ id: "h-b", hostname: "mac-b", kind: "mac", osPlatform: "darwin", capabilities: ["android"] });
+  await store.upsertHost({ id: "h-c", hostname: "mac-c", kind: "mac", osPlatform: "darwin", capabilities: ["android"] });
+  await seedHostProject(store, "h-a", "/w/dup", "f-dup");
+  await seedHostProject(store, "h-b", "/w/dup", "f-dup");
+  const errors = [];
+  const code = await runSuiteCommand(
+    ["task", "create", "--host", "h-c", "--project", "/w/dup", "--ref", "f-dup", "--platform", "android"],
+    {
+      buildRuntime: throwBuildRuntime,
+      log: () => {},
+      errorLog: (line) => errors.push(line),
+      center: { store }
+    }
+  );
+  assert.equal(code, 2);
+  assert.match(errors.join("\n"), /多个主机登记/);
+});

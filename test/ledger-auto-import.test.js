@@ -5,6 +5,7 @@ import test from "node:test";
 import { newDb } from "pg-mem";
 
 import { PostgresStore } from "../dist/db/postgres.js";
+import { autoImportLocalLedger } from "../dist/ledger/auto-import.js";
 import { baseConfig, loadTestRuntime, makeTempProject } from "./helpers.js";
 
 async function makePgStore() {
@@ -636,5 +637,28 @@ test("ledger auto-import: 回流阶段失败不写成功签名（下次启动会
     assert.equal((await base.listUsageEvents(dir)).length, 1, "其它阶段已写入的数据保留");
   } finally {
     await base.close();
+  }
+});
+
+test("ledger auto-import: 签名未变化时直接跳过（不重复扫描/导入）", async () => {
+  const dir = makeTempProject({ config: baseConfig() });
+  writeUsage(dir, "usage-stamp-1");
+  const store = await makePgStore();
+  const env = {
+    ...process.env,
+    AOS_LEDGER_AUTO_IMPORT: "1",
+    AOS_LLM_POOL_FILE: path.join(dir, "missing-pool.json"),
+    AOS_LLM_USAGE_FILE: path.join(dir, "missing-usage.jsonl")
+  };
+  try {
+    await store.upsertProject({ rootPath: dir, name: "stamp" });
+    const runtime = { store, project: { rootDir: dir } };
+    const first = await autoImportLocalLedger(runtime, { env });
+    assert.equal(first.status, "imported");
+    const second = await autoImportLocalLedger(runtime, { env });
+    assert.equal(second.status, "skipped");
+    assert.equal(second.reason, "up-to-date");
+  } finally {
+    await store.close();
   }
 });

@@ -305,18 +305,14 @@ async function knownRootPaths(store: ProjectStore, hostId: string): Promise<stri
   return [...new Set(projects.map((project) => project.rootPath))].sort();
 }
 
-/** 中心项目行按 rootPath 解析；同一路径多主机登记时优先目标主机，避免 scoped 查询漏掉跨项目任务。 */
-async function findCenterProjectRow(
+/** 中心项目行按 rootPath 解析；同一路径可登记在多个主机。 */
+async function centerProjectRows(
   store: ProjectStore,
-  rootPath: string,
-  preferHostId: string | null
-): Promise<{ rootPath: string; hostId: string | null } | null> {
-  const rows = (await store.listProjects()).filter((project) => project.rootPath === rootPath);
-  if (rows.length === 0) return null;
-  const hit =
-    (preferHostId === null ? undefined : rows.find((project) => project.hostId === preferHostId)) ??
-    rows[0]!;
-  return { rootPath: hit.rootPath, hostId: hit.hostId };
+  rootPath: string
+): Promise<Array<{ rootPath: string; hostId: string | null }>> {
+  return (await store.listProjects())
+    .filter((project) => project.rootPath === rootPath)
+    .map((project) => ({ rootPath: project.rootPath, hostId: project.hostId }));
 }
 
 function parseIgnoreRegions(values: string[]): Array<{ x: number; y: number; width: number; height: number }> | null {
@@ -3957,7 +3953,16 @@ async function suiteTaskCreateOnHost(
   let taskStore = scoped;
   let project = await scoped.getProjectByPath(rootPath);
   if (project === null) {
-    const ownerRow = await findCenterProjectRow(store, rootPath, hostId);
+    const ownerRows = await centerProjectRows(store, rootPath);
+    if (ownerRows.length > 1) {
+      io.errorLog(
+        `项目路径在多个主机登记：${rootPath}（${ownerRows
+          .map((row) => row.hostId ?? "legacy")
+          .join("、")}）；请先用 host adopt-legacy/清理重复登记后再定向下发`
+      );
+      return 2;
+    }
+    const ownerRow = ownerRows[0] ?? null;
     const owner =
       ownerRow === null
         ? null
@@ -4111,15 +4116,23 @@ async function suiteTaskListOnHost(
   const projectArg = rawProject === null ? null : normalizeRootPath(rawProject);
   const selected: Array<{ rootPath: string; hostId: string | null; local: boolean }> = [];
   if (projectArg !== null && projectArg !== "") {
-    const row = await findCenterProjectRow(store, projectArg, hostId);
-    if (row === null) {
+    const rows = (await store.listProjects()).filter(
+      (project) => project.rootPath === projectArg
+    );
+    if (rows.length === 0) {
       const known = await knownRootPaths(scoped, hostId);
       io.errorLog(
         `未知项目：${projectArg}（主机 ${hostId} 已登记：${known.length > 0 ? known.join("、") : "无"}）`
       );
       return 2;
     }
-    selected.push({ ...row, local: row.hostId === hostId });
+    for (const row of rows) {
+      selected.push({
+        rootPath: row.rootPath,
+        hostId: row.hostId,
+        local: row.hostId === hostId
+      });
+    }
   } else {
     for (const project of await store.listProjects()) {
       selected.push({
@@ -4250,32 +4263,46 @@ async function suiteTaskCancelOnHost(
     );
     return 2;
   }
-  const row = await findCenterProjectRow(store, rootPath, hostId);
-  if (row === null) {
+  const rows = (await store.listProjects()).filter((project) => project.rootPath === rootPath);
+  if (rows.length === 0) {
     const known = await knownRootPaths(scoped, hostId);
     io.errorLog(
       `未知项目：${rootPath}（主机 ${hostId} 已登记：${known.length > 0 ? known.join("、") : "无"}；请先在目标机接入项目）`
     );
     return 2;
   }
-  const taskStore = store.scopeHost(row.hostId);
+  let hit: ProjectStore | null = null;
+  let mismatch: { targetHostId: string | null; claimedHostId: string | null } | null = null;
+  for (const row of rows) {
+    const taskStore = store.scopeHost(row.hostId);
+    const candidate = await taskStore.getRegressionTask(rootPath, taskId);
+    if (candidate === null) continue;
+    if (
+      row.hostId === hostId ||
+      candidate.targetHostId === hostId ||
+      candidate.claimedHostId === hostId
+    ) {
+      hit = taskStore;
+      break;
+    }
+    mismatch ??= {
+      targetHostId: candidate.targetHostId,
+      claimedHostId: candidate.claimedHostId
+    };
+  }
+  if (hit === null) {
+    if (mismatch !== null) {
+      io.errorLog(
+        `任务 ${taskId} 不属于主机 ${hostId}（目标主机 ${mismatch.targetHostId ?? "未指定"} · 认领主机 ${mismatch.claimedHostId ?? "未指定"}）`
+      );
+    } else {
+      io.errorLog(`未找到回归任务 ${taskId}`);
+    }
+    return 2;
+  }
+  const taskStore = hit;
   const actor = actorFromEnv(env);
   const note = flags.get("note");
-  const existing = await taskStore.getRegressionTask(rootPath, taskId);
-  if (!existing) {
-    io.errorLog(`未找到回归任务 ${taskId}`);
-    return 2;
-  }
-  if (
-    row.hostId !== hostId &&
-    existing.targetHostId !== hostId &&
-    existing.claimedHostId !== hostId
-  ) {
-    io.errorLog(
-      `任务 ${taskId} 不属于主机 ${hostId}（目标主机 ${existing.targetHostId ?? "未指定"} · 认领主机 ${existing.claimedHostId ?? "未指定"}）`
-    );
-    return 2;
-  }
   const task = await taskStore.cancelRegressionTask({
     rootPath,
     taskId,
