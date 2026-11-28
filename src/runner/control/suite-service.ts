@@ -175,10 +175,15 @@ export class SuiteControlService {
       (project) => project.rootPath === rootPath
     );
     if (rows.length === 0) return null;
-    const hit =
-      (preferHostId === null
-        ? undefined
-        : rows.find((project) => project.hostId === preferHostId)) ?? rows[0]!;
+    const defaultProject = (this.env.AOS_RUNNER_DEFAULT_PROJECT ?? "").trim();
+    const isDefault =
+      defaultProject !== "" && path.resolve(defaultProject) === path.resolve(rootPath);
+    // 默认项目由中心登记；优先最早一行，避免 runner 自己 upsert 出的重复行抢走归属。
+    const hit = isDefault
+      ? [...rows].sort((left, right) => left.createdAt.localeCompare(right.createdAt))[0]!
+      : ((preferHostId === null
+          ? undefined
+          : rows.find((project) => project.hostId === preferHostId)) ?? rows[0]!);
     return { rootPath: hit.rootPath, hostId: hit.hostId };
   }
 
@@ -720,6 +725,17 @@ export class SuiteControlService {
 
   async upsertProject(args: Record<string, unknown>): Promise<unknown> {
     const input = requireObject<Parameters<ProjectStore["upsertProject"]>[0]>(args, "input");
+    const defaultProject = (this.env.AOS_RUNNER_DEFAULT_PROJECT ?? "").trim();
+    if (
+      defaultProject !== "" &&
+      path.resolve(defaultProject) === path.resolve(input.rootPath)
+    ) {
+      const row = await this.projectRowForRoot(input.rootPath, null);
+      if (row === null) throw new RunnerControlError("not-found", `项目未登记：${input.rootPath}`);
+      return sanitizeProject(
+        await this.store.scopeHost(row.hostId).getProjectByPath(row.rootPath)
+      );
+    }
     const rows = (await this.store.listProjects()).filter(
       (project) => project.rootPath === input.rootPath
     );
@@ -810,7 +826,11 @@ export class SuiteControlService {
   async upsertRunner(args: Record<string, unknown>): Promise<unknown> {
     const input = requireObject<Parameters<ProjectStore["upsertRunner"]>[0]>(args, "input");
     await this.assertRunnerProject(input.rootPath, this.hostId);
-    return await this.store.upsertRunner({ ...input, hostId: this.hostId });
+    const row = await this.projectRowForRoot(input.rootPath, this.hostId);
+    if (row === null) throw new RunnerControlError("not-found", `项目未登记：${input.rootPath}`);
+    return await this.store
+      .scopeHost(row.hostId)
+      .upsertRunner({ ...input, rootPath: row.rootPath, hostId: this.hostId });
   }
 
   async markStopped(args: Record<string, unknown>): Promise<unknown> {
