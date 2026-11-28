@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { resolveArtifactAdvertiseUrl } from "../dist/runner/artifact-advertise.js";
+import { artifactPortFrom, resolveArtifactAdvertiseUrl } from "../dist/runner/artifact-advertise.js";
 
 function ipv4(address, internal = false) {
   return {
@@ -78,4 +78,14 @@ test("artifact advertise: 无可用 LAN IPv4 时不广播并提示", () => {
   });
   assert.equal(result.url, null);
   assert.match(result.warning ?? "", /AOS_RUNNER_ADVERTISE_URL/);
+});
+
+test("artifact advertise: 端口缺省/空串保持 8770，显式 0 才关闭", () => {
+  assert.equal(artifactPortFrom(undefined), 8770);
+  assert.equal(artifactPortFrom(""), 8770);
+  assert.equal(artifactPortFrom("  "), 8770);
+  assert.equal(artifactPortFrom("0"), 0);
+  assert.equal(artifactPortFrom("9001"), 9001);
+  assert.equal(artifactPortFrom("-1"), 8770);
+  assert.equal(artifactPortFrom("abc"), 8770);
 });

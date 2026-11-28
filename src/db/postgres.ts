@@ -1727,9 +1727,12 @@ export class PostgresStore implements ProjectStore {
     const onlineClause =
       providedOnline === null
         ? "claimed_by NOT IN (SELECT id FROM runners WHERE last_seen_at > $3)"
-        : "NOT (claimed_by = ANY($4::text[]))";
-    const params: unknown[] = [project.id, input.claimedBefore, input.offlineBefore];
-    if (providedOnline !== null) params.push(providedOnline);
+        : "NOT (claimed_by = ANY($3::text[]))";
+    const params: unknown[] = [
+      project.id,
+      input.claimedBefore,
+      providedOnline ?? input.offlineBefore
+    ];
     const released = await this.pool.query(
       `UPDATE regression_tasks
           SET status = 'pending', claimed_by = NULL, claimed_at = NULL,

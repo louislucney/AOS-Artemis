@@ -39,6 +39,14 @@ function firstLanIpv4(
   return null;
 }
 
+/** 产物服务端口：未设置/空串→fallback（默认 8770）；显式 0＝关闭；非法→fallback。 */
+export function artifactPortFrom(raw: string | undefined, fallback = 8_770): number {
+  const value = (raw ?? "").trim();
+  if (value === "") return fallback;
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
 /** 产物服务对外广告地址：显式 env 优先；否则选真实 LAN IPv4。
  * 回环/未指定地址不广播，避免中心/浏览器拿到不可达链接。 */
 export function resolveArtifactAdvertiseUrl(

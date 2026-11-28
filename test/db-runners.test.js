@@ -918,3 +918,38 @@ test("迁移专项：runners 存量重复行去重（留 last_seen_at 最新、�
   assert.equal(up.id, "r-3", "二次 upsert 复用去重后剩余行");
   assert.equal((await store.listRunners("/w/p1")).length, 1);
 });
+
+test("releaseStaleClaims: onlineRunnerIds 分支不产生未使用/缺失的参数", async () => {
+  const mem = newDb();
+  const { Pool } = mem.adapters.createPg();
+  const base = new Pool();
+  const checked = {
+    async query(text, values) {
+      if (values !== undefined && values.length > 0) {
+        const refs = new Set([...text.matchAll(/\$(\d+)/g)].map((match) => Number(match[1])));
+        for (let index = 1; index <= values.length; index += 1) {
+          if (!refs.has(index)) throw new Error(`unused parameter $${index}`);
+        }
+        const max = refs.size === 0 ? 0 : Math.max(...refs);
+        if (max > values.length) throw new Error(`missing parameter $${max}`);
+      }
+      return base.query(text, values);
+    }
+  };
+  const store = new PostgresStore(checked);
+  await store.init();
+  await store.upsertProject({ rootPath: "/w/p1", name: "p1" });
+  const runner = await store.upsertRunner(runnerInput());
+  const taskId = await seedClaimed(store, "/w/p1", {
+    claimedBy: runner.id,
+    claimedAt: STALE_CLAIM
+  });
+  const released = await store.releaseStaleClaims({
+    rootPath: "/w/p1",
+    offlineBefore: OFFLINE_CUT,
+    claimedBefore: CLAIM_CUT,
+    onlineRunnerIds: []
+  });
+  assert.equal(released, 1);
+  assert.equal((await store.getRegressionTask("/w/p1", taskId)).status, "pending");
+});

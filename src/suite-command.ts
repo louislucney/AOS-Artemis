@@ -145,7 +145,7 @@ import {
 } from "./figma/suite-runner.js";
 import { Runtime } from "./runtime.js";
 import { probeCenterLlm } from "./llm/center.js";
-import { resolveArtifactAdvertiseUrl } from "./runner/artifact-advertise.js";
+import { artifactPortFrom, resolveArtifactAdvertiseUrl } from "./runner/artifact-advertise.js";
 import { runRunnerAgent } from "./runner/agent.js";
 import { startRunnerArtifactServer, type RunnerArtifactServer } from "./runner/artifact-server.js";
 import { listRunnersForHost } from "./runner/host-runners.js";
@@ -4653,9 +4653,7 @@ async function suiteRunnerCommand(
 
   // 产物服务配置：project .env 提供默认值，进程 env 覆盖（与 buildRemoteSuiteRuntime 同序）。
   const artifactEnv = runnerArtifactEnv(env, projectEnv);
-  let artifactPort = 8_770;
-  const envPort = Number((artifactEnv.AOS_RUNNER_ARTIFACT_PORT ?? "").trim());
-  if (Number.isInteger(envPort) && envPort >= 0) artifactPort = envPort;
+  let artifactPort = artifactPortFrom(artifactEnv.AOS_RUNNER_ARTIFACT_PORT);
   const portRaw = flags.get("artifact-port");
   if (portRaw !== null) {
     const parsed = Number(portRaw.trim());
