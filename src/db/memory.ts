@@ -688,11 +688,13 @@ export class MemoryStore implements ProjectStore {
     hostId?: string;
     instanceId?: string;
     capabilities: string[];
+    requireTargetHost?: boolean;
   }): Promise<RegressionTaskRecord | null> {
     if (hostStrictFrom(this.env) && input.hostId == null) return null;
     const project = this.getProjectRecord(input.rootPath);
     if (!project) return null;
     const hostId = input.hostId ?? null;
+    if (input.requireTargetHost === true && hostId === null) return null;
     if (hostId !== null) {
       const host = this.hosts.find((entry) => entry.id === hostId);
       if (host?.queuePaused === true) return null;
@@ -704,7 +706,9 @@ export class MemoryStore implements ProjectStore {
           task.projectId === project.id &&
           task.status === "pending" &&
           task.jobSpec === null &&
-          (task.targetHostId === null || task.targetHostId === hostId)
+          (input.requireTargetHost === true
+            ? task.targetHostId === hostId
+            : task.targetHostId === null || task.targetHostId === hostId)
       )
       .sort(
         (a, b) =>
@@ -823,16 +827,18 @@ export class MemoryStore implements ProjectStore {
     rootPath: string;
     offlineBefore: string;
     claimedBefore: string;
+    onlineRunnerIds?: string[];
   }): Promise<number> {
     const project = this.getProjectRecord(input.rootPath);
     if (!project) return 0;
-    const onlineRunnerIds = new Set(
-      this.runners
-        .filter(
-          (runner) => runner.projectId === project.id && runner.lastSeenAt > input.offlineBefore
-        )
-        .map((runner) => runner.id)
-    );
+    const onlineRunnerIds =
+      input.onlineRunnerIds !== undefined
+        ? new Set(input.onlineRunnerIds)
+        : new Set(
+            this.runners
+              .filter((runner) => runner.lastSeenAt > input.offlineBefore)
+              .map((runner) => runner.id)
+          );
     let released = 0;
     for (const task of this.regressionTasks) {
       if (task.projectId !== project.id) continue;
@@ -953,17 +959,18 @@ export class MemoryStore implements ProjectStore {
       throw new Error(`同名定时回归已存在：${input.name}（请用 --name 指定其他名称）`);
     }
     const record: ScheduleRecord = {
-      id: randomUUID(),
+      id: input.id?.trim() || randomUUID(),
       projectId: project.id,
       name: input.name,
       featureKeys: [...input.featureKeys],
       platforms: [...input.platforms],
       baseline: input.baseline,
       everyMinutes: input.everyMinutes,
-      enabled: true,
-      lastFiredAt: null,
-      lastNote: null,
-      createdAt: new Date().toISOString(),
+      enabled: input.enabled ?? true,
+      lastFiredAt: input.lastFiredAt ?? null,
+      lastNote: input.lastNote ?? null,
+      targetHostId: input.targetHostId ?? null,
+      createdAt: input.createdAt ?? new Date().toISOString(),
       createdBy: input.createdBy ?? null
     };
     this.schedules.push(record);
@@ -991,7 +998,13 @@ export class MemoryStore implements ProjectStore {
   async updateSchedule(
     rootPath: string,
     id: string,
-    patch: { enabled?: boolean; everyMinutes?: number; lastNote?: string | null }
+    patch: {
+      enabled?: boolean;
+      everyMinutes?: number;
+      lastNote?: string | null;
+      lastFiredAt?: string | null;
+      targetHostId?: string | null;
+    }
   ): Promise<boolean> {
     const project = this.getProjectRecord(rootPath);
     if (!project) return false;
@@ -1002,6 +1015,8 @@ export class MemoryStore implements ProjectStore {
     if (patch.enabled !== undefined) schedule.enabled = patch.enabled;
     if (patch.everyMinutes !== undefined) schedule.everyMinutes = patch.everyMinutes;
     if (patch.lastNote !== undefined) schedule.lastNote = patch.lastNote;
+    if (patch.lastFiredAt !== undefined) schedule.lastFiredAt = patch.lastFiredAt;
+    if (patch.targetHostId !== undefined) schedule.targetHostId = patch.targetHostId;
     return true;
   }
 
@@ -1101,7 +1116,7 @@ export class MemoryStore implements ProjectStore {
     if (!target) return false;
     target.verdict = input.verdict;
     target.verdictBy = input.verdictBy ?? null;
-    target.verdictAt = new Date().toISOString();
+    target.verdictAt = input.verdictAt ?? new Date().toISOString();
     target.verdictNote = input.verdictNote ?? null;
     return true;
   }
@@ -1988,7 +2003,7 @@ export class MemoryStore implements ProjectStore {
         .filter((asset) => asset.rootPath === input.rootPath && asset.kind === input.kind)
         .reduce((max, asset) => Math.max(max, asset.version), 0) + 1;
     const record: WebAssetRecord = {
-      id: randomUUID(),
+      id: input.id?.trim() || randomUUID(),
       projectId,
       rootPath: input.rootPath,
       kind: input.kind,
@@ -1998,7 +2013,7 @@ export class MemoryStore implements ProjectStore {
       size: input.size,
       storagePath: input.storagePath,
       uploadedBy: input.uploadedBy ?? null,
-      createdAt: new Date().toISOString(),
+      createdAt: input.createdAt ?? new Date().toISOString(),
       archivedAt: null,
       metadata: input.metadata ? cloneMetadata(input.metadata) : {}
     };

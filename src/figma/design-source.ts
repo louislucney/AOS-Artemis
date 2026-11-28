@@ -22,9 +22,13 @@ export function sharedDesignDir(
 
 /** 读取 flows 的有效路径：共享 flows 存在时用共享，否则回退项目本地。 */
 export function designFlowsPath(
-  runtime: Pick<DesignRuntimeLike, "configDirAbs" | "project">,
+  runtime: Pick<DesignRuntimeLike, "configDirAbs" | "project"> & {
+    designFlowsOverride?: string | null;
+  },
   env: NodeJS.ProcessEnv = process.env
 ): string {
+  const override = runtime.designFlowsOverride?.trim() ?? "";
+  if (override !== "") return override;
   const shared = sharedDesignDir(runtime, env);
   if (shared !== null) {
     const candidate = path.join(shared, "flows.json");

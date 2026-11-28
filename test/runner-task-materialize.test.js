@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { designFlowsPath } from "../dist/figma/design-source.js";
 import { materializeTaskDocuments } from "../dist/suite-command.js";
 
 test("runner task: center case set JSON and flows are materialized locally", (t) => {
@@ -28,6 +29,39 @@ test("runner task: center case set JSON and flows are materialized locally", (t)
   assert.equal(
     fs.readFileSync(path.join(configDir, "design", "flows.json"), "utf8"),
     bundle.flows.content
+  );
+});
+
+test("runner task: 跨项目任务写入独立 workspace，覆盖 flows 但不碰全局 design", (t) => {
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), "aos-task-workspace-"));
+  t.after(() => fs.rmSync(configDir, { recursive: true, force: true }));
+  const bundle = {
+    documents: [
+      {
+        caseSetId: "set-b",
+        featureKey: "login",
+        jsonPath: "/center/b/login.json",
+        content: '{"flows":[{"id":"TC_B"}]}\n'
+      }
+    ],
+    flows: { path: "/center/b/flows.json", content: '{"screens":[{"name":"B"}]}\n' }
+  };
+  const workspace = path.join(configDir, "runner-workspaces", "task-b");
+  const paths = materializeTaskDocuments({ configDirAbs: configDir }, bundle, {
+    workspaceDir: workspace
+  });
+  const local = paths.get("set-b\0login");
+  assert.equal(local, path.join(workspace, "case-sets", "set-b-bG9naW4.json"));
+  assert.equal(fs.readFileSync(local, "utf8"), bundle.documents[0].content);
+  assert.equal(fs.readFileSync(path.join(workspace, "flows.json"), "utf8"), bundle.flows.content);
+  assert.equal(fs.existsSync(path.join(configDir, "design", "flows.json")), false);
+  assert.equal(
+    designFlowsPath({
+      configDirAbs: configDir,
+      project: { rootDir: configDir },
+      designFlowsOverride: path.join(workspace, "flows.json")
+    }),
+    path.join(workspace, "flows.json")
   );
 });
 

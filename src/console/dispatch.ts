@@ -5,6 +5,7 @@ import type { HostRecord, ProjectStore, WebAssetRecord } from "../db/types.js";
 import { clientTtlFrom, isClientOnline } from "../host/online.js";
 import { LEGACY_HOST_REASON } from "../host/legacy.js";
 import { projectAllowed, projectExcluded } from "../project-visibility.js";
+import { listRunnersForHost, newestRunner } from "../runner/host-runners.js";
 import { isRunnerOnline, runnerTtlFrom } from "../runner/status.js";
 import { errorMessage, escapeHtml } from "../util.js";
 import { cBadge, cBanner, cCard, cStat, cTable } from "./components.js";
@@ -408,16 +409,13 @@ export async function computeDispatchPreview(
     : recentPlatforms.length > 0
       ? [...new Set(recentPlatforms)].sort()
       : dispatchPlatforms(params);
-  let executionRunnerForHost = false;
-  if (targetHost !== null && rootPath !== "") {
-    try {
-      executionRunnerForHost = (await deps.store.listRunners(rootPath)).some(
-        (runner) => (runner.hostId ?? runner.name) === targetHost.id
-      );
-    } catch {
-      executionRunnerForHost = false;
-    }
-  }
+  const hostRunners =
+    targetHost === null ? [] : await listRunnersForHost(deps.store, targetHost.id);
+  const onlineHostRunners = hostRunners.filter((runner) =>
+    isRunnerOnline(runner.lastSeenAt, now, runnerTtlMs)
+  );
+  const bestHostRunner = onlineHostRunners[0] ?? newestRunner(hostRunners);
+  const executionRunnerForHost = bestHostRunner !== null;
   let targetProjectFound = false;
   let crossRootRunner = false;
   let hostBlocked = hostParam !== "" && targetHost === null;
@@ -439,9 +437,6 @@ export async function computeDispatchPreview(
       } else if (targetProject === null) {
         if (ownerProject !== null && executionRunnerForHost) {
           crossRootRunner = true;
-          warnings.push(
-            `执行机「${targetHost.id}」使用中心项目目录执行（跨机 runner），无需在该主机重复登记项目`
-          );
         } else {
           warnings.push(
             `主机「${targetHost.id}」未登记项目「${rootPath}」：套件回归需要项目目录；请先在目标机接入项目`
@@ -776,8 +771,14 @@ export async function computeDispatchPreview(
   const baseline: "latest" | "none" =
     (params.get("baseline") ?? "latest").trim() === "none" ? "none" : "latest";
 
-  const runnerStore = crossRootRunner ? deps.store : targetStore;
-  const runners = await runnerStore.listRunners(rootPath).catch(() => []);
+  const runners =
+    targetHost !== null
+      ? onlineHostRunners.length > 0
+        ? onlineHostRunners
+        : bestHostRunner === null
+          ? []
+          : [bestHostRunner]
+      : await (crossRootRunner ? deps.store : targetStore).listRunners(rootPath).catch(() => []);
   const runnerCandidates = runners.map((runner) => ({
     id: runner.id,
     host: runner.hostname,
@@ -851,7 +852,21 @@ export function renderDispatchPage(view: DispatchView): string {
     `<code>${escapeHtml(detail.id)}</code>`,
     String(detail.caseCount)
   ]);
-  const runnerBadges = preview.runnerCandidates
+  const selectedHost =
+    preview.selectedHostId === null
+      ? null
+      : (preview.hosts.find((host) => host.id === preview.selectedHostId) ?? null);
+  const scopedRunnerCandidates =
+    preview.selectedHostId === null
+      ? preview.runnerCandidates
+      : preview.runnerCandidates.filter(
+          (runner) =>
+            runner.hostId === preview.selectedHostId ||
+            (runner.hostId === null &&
+              selectedHost !== null &&
+              runner.host === selectedHost.hostname)
+        );
+  const runnerBadges = scopedRunnerCandidates
     .map(
       (runner) =>
         `${cBadge({ label: runner.online ? "在线" : "失联", tone: runner.online ? "success" : "warning" })} <code>${escapeHtml(
@@ -888,71 +903,86 @@ export function renderDispatchPage(view: DispatchView): string {
       });
     })
     .join("");
-  const hostOptions = preview.hosts
-    .map((host) => {
-      const title =
-        host.label === null
-          ? `${host.id}（${host.hostname}）`
-          : `${host.id}（${host.hostname} · ${host.label}）`;
-      const meta = [
-        host.kind,
-        host.online ? "在线" : "离线",
-        host.queueDepth > 0 ? `队列 ${host.queueDepth}` : ""
-      ]
-        .filter((part) => part !== "")
-        .join(" · ");
-      return `<option value="${escapeHtml(host.id)}"${host.id === preview.selectedHostId ? " selected" : ""}>${escapeHtml(title)} · ${escapeHtml(meta)}</option>`;
-    })
+  const projectFixed = view.rootPath !== "";
+  const hostRows = preview.hosts.map((host) => ({
+    id: host.id,
+    title:
+      host.label === null
+        ? `${host.id}（${host.hostname}）`
+        : `${host.id}（${host.hostname} · ${host.label}）`,
+    meta: [
+      host.kind,
+      host.online ? "在线" : "离线",
+      host.queueDepth > 0 ? `队列 ${host.queueDepth}` : ""
+    ]
+      .filter((part) => part !== "")
+      .join(" · ")
+  }));
+  const hostOptions = hostRows
+    .map(
+      (host) =>
+        `<option value="${escapeHtml(host.id)}"${host.id === preview.selectedHostId ? " selected" : ""}>${escapeHtml(host.title)} · ${escapeHtml(host.meta)}</option>`
+    )
     .join("");
+  const singleHost = hostRows.length === 1 ? hostRows[0]! : null;
   const hostSelect =
     preview.hosts.length === 0
       ? `<p class="muted">单机模式（未登记中心主机）：任务将在本机执行。</p>`
-      : [
-          `<p><label>主机 <select name="host" aria-label="目标主机">`,
-          preview.hosts.some((host) => host.id === preview.selectedHostId)
-            ? ""
-            : '<option value="">（选择主机）</option>',
-          hostOptions,
-          `</select></label> <span class="muted">先选目标主机，用例集选项按该主机作用域展示。</span></p>`
-        ].join("");
+      : singleHost !== null &&
+          preview.selectedHostId !== null &&
+          preview.selectedHostId === singleHost.id
+        ? `<p>执行主机 <strong>${escapeHtml(singleHost.title)}</strong> <span class="muted">${escapeHtml(singleHost.meta)}</span></p>`
+        : [
+            `<p><label>${projectFixed ? "执行主机" : "主机"} <select name="host" aria-label="${projectFixed ? "执行主机" : "目标主机"}">`,
+            preview.hosts.some((host) => host.id === preview.selectedHostId)
+              ? ""
+              : '<option value="">（选择主机）</option>',
+            hostOptions,
+            `</select></label> <span class="muted">${
+              projectFixed
+                ? "项目保持不变；切换后按该主机的项目作用域刷新预览。"
+                : "先选目标主机，用例集选项按该主机作用域展示。"
+            }</span></p>`
+          ].join("");
 
-  const projectOptions = (() => {
-    const labels = preview.projects.map((project) => {
-      const tail = project.rootPath.split(/[\\/]/).filter((part) => part !== "").pop() ?? "";
-      return tail === "" || tail === project.name ? project.name : `${project.name}（${tail}）`;
-    });
-    const counts = new Map<string, number>();
-    for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1);
-    return preview.projects
-      .map((project, index) => {
-        const base = labels[index]!;
-        const label = (counts.get(base) ?? 0) > 1 ? `${project.name}（${project.rootPath}）` : base;
-        return `<option value="${escapeHtml(project.rootPath)}"${
-          project.rootPath === view.rootPath ? " selected" : ""
-        }>${escapeHtml(label)}</option>`;
-      })
-      .join("");
-  })();
-  const currentListed = preview.projects.some((project) => project.rootPath === view.rootPath);
   const projectMissing = view.rootPath === "";
-  const currentLabel = projectMissing ? "（选择项目）" : `${view.rootLabel}（当前项目）`;
-  const currentOption = currentListed
-    ? ""
-    : `<option value="${escapeHtml(view.rootPath)}" selected>${escapeHtml(currentLabel)}</option>`;
-  const projectOptionsHtml = currentOption + projectOptions;
   const noProjects = preview.selectedHostId !== null && preview.projects.length === 0;
   // 目标主机没登记项目，但 owner store 仍可能有用例集：此时只禁用执行（hostBlocked），
   // 不要把来源下拉一起禁用/说成“没有用例集”。
   const noSources = noProjects && preview.setOptions.length === 0;
-  const projectSelect = [
-    `<p><label>项目 <select name="project" aria-label="项目">${projectOptionsHtml}</select></label> <span class="muted">先选主机，再选该主机上的项目。</span></p>`,
-    noProjects
-      ? `<p class="muted">该主机尚未登记项目：套件回归需要项目目录。请在目标机项目根运行 <code>node dist/cli.js suite runner</code>，按 <a href="/panel?section=devices#runner-guide">执行机接入说明</a> 下载/配置；手机是否连接见 <a href="/panel?section=devices">设备页</a>。</p>`
-      : ""
-  ]
+  const projectSelect = projectFixed
+    ? ""
+    : (() => {
+        const projectOptions = (() => {
+          const labels = preview.projects.map((project) => {
+            const tail = project.rootPath.split(/[\\/]/).filter((part) => part !== "").pop() ?? "";
+            return tail === "" || tail === project.name
+              ? project.name
+              : `${project.name}（${tail}）`;
+          });
+          const counts = new Map<string, number>();
+          for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1);
+          return preview.projects
+            .map((project, index) => {
+              const base = labels[index]!;
+              const label =
+                (counts.get(base) ?? 0) > 1 ? `${project.name}（${project.rootPath}）` : base;
+              return `<option value="${escapeHtml(project.rootPath)}">${escapeHtml(label)}</option>`;
+            })
+            .join("");
+        })();
+        return [
+          `<p><label>项目 <select name="project" aria-label="项目"><option value="" selected>（选择项目）</option>${projectOptions}</select></label> <span class="muted">先选主机，再选该主机上的项目。</span></p>`,
+          noProjects
+            ? `<p class="muted">该主机尚未登记项目：套件回归需要项目目录。请在目标机项目根运行 <code>node dist/cli.js suite runner</code>，按 <a href="/panel?section=devices#runner-guide">执行机接入说明</a> 下载/配置；手机是否连接见 <a href="/panel?section=devices">设备页</a>。</p>`
+            : ""
+        ]
+          .filter((part) => part !== "")
+          .join("\n");
+      })();
+  const hostCardBody = [hostSelect, legacyNoteHtml, projectSelect]
     .filter((part) => part !== "")
     .join("\n");
-  const hostCardBody = [hostSelect, legacyNoteHtml, projectSelect].filter((part) => part !== "").join("\n");
 
   const priorityField =
     view.priorityEditable === true
@@ -1048,12 +1078,12 @@ export function renderDispatchPage(view: DispatchView): string {
     priorityField
   ].join("\n");
 
-  const runnerOnline = preview.runnerCandidates.some((runner) => runner.online);
-  const runnerOnlineCount = preview.runnerCandidates.filter((runner) => runner.online).length;
+  const runnerOnline = scopedRunnerCandidates.some((runner) => runner.online);
+  const runnerOnlineCount = scopedRunnerCandidates.filter((runner) => runner.online).length;
   const hostRunner =
-    preview.runnerCandidates.find((runner) => runner.hostId === preview.selectedHostId) ??
-    (preview.runnerCandidates.length === 1 ? preview.runnerCandidates[0] : null);
-  const eligibleDevices = (hostRunner?.devices ?? []).filter((device) =>
+    scopedRunnerCandidates.find((runner) => runner.hostId === preview.selectedHostId) ??
+    (scopedRunnerCandidates.length === 1 ? scopedRunnerCandidates[0] : null);
+  const eligibleDevices = (hostRunner?.online ? hostRunner.devices : []).filter((device) =>
     preview.platforms.includes(device.platform as "android" | "ios")
   );
   const deviceSummary =
@@ -1066,24 +1096,66 @@ export function renderDispatchPage(view: DispatchView): string {
           )
           .join("、");
   const deviceStat =
-    eligibleDevices.length === 0
-      ? cStat({
-          label: "设备",
-          value: preview.devices.length > 0 ? preview.devices.join("、") : deviceSummary
-        })
-      : eligibleDevices.length === 1
+    hostRunner !== null && !hostRunner.online
+      ? cStat({ label: "设备", value: "执行机离线", hint: "上线后自动选择" })
+      : hostRunner === null
         ? cStat({
             label: "设备",
-            value: eligibleDevices[0]!.serial,
-            hint: `${eligibleDevices[0]!.platform}${
-              eligibleDevices[0]!.model === null ? "" : ` · ${eligibleDevices[0]!.model}`
-            }`
+            value: preview.devices.length > 0 ? preview.devices.join("、") : "待执行机接入"
           })
-        : cStat({
-            label: "设备",
-            value: `${eligibleDevices.length} 台`,
-            hint: eligibleDevices.map((device) => device.serial).join("、")
-          });
+        : eligibleDevices.length === 0
+          ? cStat({
+              label: "设备",
+              value: preview.devices.length > 0 ? preview.devices.join("、") : deviceSummary
+            })
+          : eligibleDevices.length === 1
+            ? cStat({
+                label: "设备",
+                value: eligibleDevices[0]!.serial,
+                hint: `${eligibleDevices[0]!.platform}${
+                  eligibleDevices[0]!.model === null ? "" : ` · ${eligibleDevices[0]!.model}`
+                }`
+              })
+            : cStat({
+                label: "设备",
+                value: `${eligibleDevices.length} 台`,
+                hint: eligibleDevices.map((device) => device.serial).join("、")
+              });
+  const singleRunner = scopedRunnerCandidates.length === 1 ? scopedRunnerCandidates[0]! : null;
+  const runnerSummary =
+    preview.selectedHostId !== null
+      ? scopedRunnerCandidates.length === 0
+        ? `<p class="muted">执行机：该主机尚未上报执行机 · <a href="${runnerHref}">下载/接入执行机 →</a></p>`
+        : singleRunner !== null
+          ? `<p>执行机：${cBadge({
+              label: singleRunner.online ? "在线" : "失联",
+              tone: singleRunner.online ? "success" : "warning"
+            })}${
+              singleRunner.online
+                ? ""
+                : ' <span class="muted">派发后任务将排队，等待上线后领取；可手动执行。</span>'
+            }</p>`
+          : `<p>执行机：${runnerBadges}${
+              runnerOnline
+                ? ""
+                : ' <span class="muted">失联：派发后任务将排队，等待上线后领取；可手动执行。</span>'
+            }</p>`
+      : `<p>执行机候选：${
+          runnerBadges ||
+          `<span class="muted">暂无注册执行机 · <a href="${runnerHref}">下载/接入执行机 →</a></span>`
+        }</p>`;
+  const deviceLine =
+    preview.selectedHostId === null
+      ? `<p class="muted">设备：选定执行主机后显示。</p>`
+      : hostRunner !== null && !hostRunner.online
+        ? `<p class="muted">设备：执行机离线，设备信息以执行机上线后为准。 <a href="${devicesHref}">查看设备</a></p>`
+        : hostRunner === null
+          ? `<p class="muted">设备：等待执行机接入后上报。 <a href="${devicesHref}">查看设备</a></p>`
+          : eligibleDevices.length === 0
+            ? `<p class="muted">设备：执行机在线但未上报匹配设备；领取时将自动选择，最终设备见任务页。 <a href="${devicesHref}">查看设备</a></p>`
+            : `<p class="muted">设备：执行机当前可用 ${eligibleDevices
+                .map((device) => `<code>${escapeHtml(device.serial)}</code>`)
+                .join("、")}；任务按端自动选择。</p>`;
   const previewBody = [
     `<p id="dispatch-stale" role="status" class="c-banner c-banner-warn" hidden>表单已变更：预览已过期，请重新核对后再派发。 <button class="c-button" type="submit">刷新预览</button></p>`,
     `<p id="dispatch-empty" role="status" class="c-banner c-banner-warn" hidden>预览为空：所选来源尚未应用到预览。 <button class="c-button" type="submit">刷新预览</button> 还没有用例集可 <a href="${escapeHtml(libraryHref)}">先去用例库导入 Excel</a>。</p>`,
@@ -1137,20 +1209,8 @@ export function renderDispatchPage(view: DispatchView): string {
       caption: "引用用例集明细",
       emptyHtml: `无引用（待选择来源）· <a href="${escapeHtml(libraryHref)}">去用例库</a>`
     }),
-    `<p>执行机候选：${
-      runnerBadges ||
-      `<span class="muted">暂无注册执行机 · <a href="${runnerHref}">下载/接入执行机 →</a></span>`
-    }</p>`,
-    runnerOnline
-      ? ""
-      : `<p class="muted">执行机：无在线（派发后任务将排队，等待执行机上线后领取；可手动执行）。<a href="${runnerHref}">下载/接入执行机 →</a></p>`,
-    `<p class="muted">设备：${
-      eligibleDevices.length === 0
-        ? `执行机未上报匹配设备；领取时将自动选择，最终设备见任务页。 <a href="${devicesHref}">查看设备</a>`
-        : `执行机当前可用 ${eligibleDevices
-            .map((device) => `<code>${escapeHtml(device.serial)}</code>`)
-            .join("、")}；任务按端自动选择。`
-    }</p>`,
+    runnerSummary,
+    deviceLine,
     warnings,
     `<p><button class="c-button" type="submit">刷新预览</button></p>`
   ].join("\n");
@@ -1363,8 +1423,10 @@ go.addEventListener('click',function(){
       )}">MCP 原生接入</a></nav>`
     : `<nav class="c-flow-switch" aria-label="下发类型"><span class="c-flow-option is-active" aria-current="page">套件回归</span><a class="c-flow-option" href="${escapeHtml(webJobsHref)}">MCP 原生接入</a></nav>`;
   const installCallout = `<div class="c-flow-callout"><div><strong>要下发安装包（APK/IPA）？</strong><p>在「② 参数」选择安装包即可：执行机领取任务后先安装再跑用例，不要求设备预装。iOS 也可以勾选「不下发 iOS 安装包」，改用设备上通过 TestFlight 安装的版本，并在确认后下发；此时可填期望版本做运行前校验。</p></div></div>`;
-  const hostNavScript = `<script id="dispatch-host-nav">(function(){var form=document.getElementById('dispatch-form');if(!form)return;var select=form.querySelector('select[name="host"]');if(!select)return;select.addEventListener('change',function(){var project=form.querySelector('select[name="project"]');var params=new URLSearchParams(new FormData(form));params.set('section','create');params.set('type','suite');if(select.value)params.set('host',select.value);else params.delete('host');if(project&&project.value)params.set('project',project.value);location.href='/panel?'+params.toString();});})();</script>`;
-  const projectNavScript = `<script id="dispatch-project-nav">(function(){var form=document.getElementById('dispatch-form');if(!form)return;var select=form.querySelector('select[name="project"]');if(!select)return;select.addEventListener('change',function(){var host=form.querySelector('select[name="host"]');var params=new URLSearchParams(new FormData(form));params.set('section','create');params.set('type','suite');if(select.value)params.set('project',select.value);if(host&&host.value)params.set('host',host.value);else params.delete('host');location.href='/panel?'+params.toString();});})();</script>`;
+  const hostNavScript = `<script id="dispatch-host-nav">(function(){var form=document.getElementById('dispatch-form');if(!form)return;var select=form.querySelector('select[name="host"]');if(!select)return;var fixedProject=${JSON.stringify(view.rootPath).replace(/</g, "\\u003c")};select.addEventListener('change',function(){var project=form.querySelector('select[name="project"]');var params=new URLSearchParams(new FormData(form));params.set('section','create');params.set('type','suite');if(select.value)params.set('host',select.value);else params.delete('host');if(project&&project.value)params.set('project',project.value);else if(fixedProject)params.set('project',fixedProject);location.href='/panel?'+params.toString();});})();</script>`;
+  const projectNavScript = projectFixed
+    ? ""
+    : `<script id="dispatch-project-nav">(function(){var form=document.getElementById('dispatch-form');if(!form)return;var select=form.querySelector('select[name="project"]');if(!select)return;select.addEventListener('change',function(){var host=form.querySelector('select[name="host"]');var params=new URLSearchParams(new FormData(form));params.set('section','create');params.set('type','suite');if(select.value)params.set('project',select.value);if(host&&host.value)params.set('host',host.value);else params.delete('host');location.href='/panel?'+params.toString();});})();</script>`;
 
   return renderConsoleShell({
     title: view.embeddedCreate ? "新建测试 · 套件回归" : "套件回归",
@@ -1381,7 +1443,12 @@ go.addEventListener('click',function(){
       `<p class="muted"><code>${escapeHtml(view.rootPath === "" ? "未选择项目" : view.rootPath)}</code> · 套件回归：来源 → 参数 → 预览回显 → 确认派发。</p>`,
       `<form id="dispatch-form" method="get" action="/panel">`,
       `<input type="hidden" name="section" value="dispatch">`,
-      cCard({ title: "⓪ 主机与项目", body: hostCardBody }),
+      projectFixed
+        ? `<input type="hidden" name="project" value="${escapeHtml(view.rootPath)}">`
+        : "",
+      ...(hostCardBody === ""
+        ? []
+        : [cCard({ title: projectFixed ? "⓪ 执行主机" : "⓪ 主机与项目", body: hostCardBody })]),
       cCard({ title: "① 来源", body: sourceBody }),
       cCard({ title: "② 参数", body: paramsBody }),
       cCard({ title: "③ 预览回显", tone: "accent", body: previewBody }),

@@ -1,4 +1,4 @@
-import type { ProjectStore, TaskEvidenceUpload } from "../../db/types.js";
+import type { ProjectStore, SuiteRunCaseRecord, TaskEvidenceUpload } from "../../db/types.js";
 import {
   DataLeaseError,
   type DataLeaseRecord,
@@ -149,6 +149,26 @@ export class SuiteStoreClient {
     return await this.request(
       "GET",
       `/tasks/${encodeURIComponent(args[1])}/bundle?rootPath=${encodeURIComponent(this.root(args[0]))}`
+    );
+  }
+
+  async getTaskBaseline(input: {
+    taskId: string;
+    caseSetId: string | null;
+    featureKey: string | null;
+    platform: string;
+    limit?: number;
+  }): Promise<SuiteRunCaseRecord[] | null> {
+    const query = new URLSearchParams();
+    const root = this.root("");
+    if (root !== "") query.set("rootPath", root);
+    if (input.caseSetId !== null) query.set("caseSetId", input.caseSetId);
+    if (input.featureKey !== null) query.set("featureKey", input.featureKey);
+    query.set("platform", input.platform);
+    if (input.limit !== undefined) query.set("limit", String(input.limit));
+    return await this.request(
+      "GET",
+      `/tasks/${encodeURIComponent(input.taskId)}/baseline?${query.toString()}`
     );
   }
 
@@ -517,6 +537,18 @@ export class SuiteStoreClient {
       rootPath: this.root(args[0]),
       input: args[1]
     });
+  }
+
+  async recordAuditForTask(input: {
+    rootPath: string;
+    taskId: string;
+    input: Parameters<ProjectStore["recordAudit"]>[1];
+  }): Promise<Awaited<ReturnType<ProjectStore["recordAudit"]>>> {
+    return await this.request(
+      "POST",
+      `/tasks/${encodeURIComponent(input.taskId)}/audit`,
+      { rootPath: this.root(input.rootPath), input: input.input }
+    );
   }
 
   async releaseDeviceLeases(

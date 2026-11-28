@@ -433,7 +433,11 @@ test("命令层接线: suite runner 以 env AOS_RUNNER_ARTIFACT_TOKEN 启动 →
       buildRuntime: async () => ({ runtime, dispose: async () => {} }),
       log: (line) => logs.push(line),
       errorLog: (line) => errors.push(line),
-      env: { AOS_RUNNER_ARTIFACT_TOKEN: TOKEN, AOS_RUNNER_SCHEDULES: "0" },
+      env: {
+        AOS_RUNNER_ARTIFACT_TOKEN: TOKEN,
+        AOS_RUNNER_ADVERTISE_URL: `http://127.0.0.1:${port}`,
+        AOS_RUNNER_SCHEDULES: "0"
+      },
       runner: {
         collectInventory: async () => androidInventory(),
         executeSuite: async () => 0,

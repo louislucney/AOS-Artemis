@@ -10,6 +10,7 @@ import {
 import { postEvidenceToIssue, type JiraEvidencePostArgs } from "../jira/post.js";
 import { jiraMissingConfigPayload, resolveJiraClient } from "../jira/resolve.js";
 import type { Runtime } from "../runtime.js";
+import { listAllRunners } from "../runner/host-runners.js";
 import { errorMessage, log } from "../util.js";
 import { artifactUrl } from "./overview.js";
 
@@ -109,11 +110,14 @@ async function artifactBaseByTaskId(
 ): Promise<Map<string, string | null>> {
   const baseByTaskId = new Map<string, string | null>();
   try {
-    const runnerById = new Map(
-      (await store.listRunners(rootPath)).map((runner) => [runner.id, runner])
-    );
+    const allRunners = await listAllRunners(store);
+    const runnerById = new Map(allRunners.map((runner) => [runner.id, runner]));
+    const runnerByName = new Map(allRunners.map((runner) => [runner.name, runner]));
     for (const task of await store.listRegressionTasks(rootPath, 50)) {
-      const runner = task.claimedBy === null ? undefined : runnerById.get(task.claimedBy);
+      const runner =
+        task.claimedBy === null
+          ? undefined
+          : (runnerById.get(task.claimedBy) ?? runnerByName.get(task.claimedBy));
       baseByTaskId.set(task.id, runner?.artifactBaseUrl ?? null);
     }
   } catch (error) {

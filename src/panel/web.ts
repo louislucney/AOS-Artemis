@@ -45,7 +45,7 @@ import {
 import { listArtifacts, type ArtifactRecord } from "../artifacts/index.js";
 import type { AuditEventRecord, CaseSetRecord, ExcelMappingRecord, ProjectEventRecord, WebAssetRecord } from "../db/types.js";
 import { cBadge, cCard, cEmpty, cStat, cTable } from "../console/components.js";
-import { relativeTime, relativeTimeText } from "../console/time.js";
+import { relativeTime } from "../console/time.js";
 import {
   confidenceLabel,
   failureDomainHtml,
@@ -78,6 +78,7 @@ import {
   type PanelBatchSummary,
   type PanelDeps,
   type PanelImprovementItem,
+  type PanelLlmChoice,
   type PanelMachineRow,
   type PanelOverview,
   type PanelProjectDetail,
@@ -1595,6 +1596,10 @@ function projectHref(rootPath: string, hostId?: string | null): string {
   return `/panel?project=${encodeURIComponent(rootPath)}${hostSuffix(hostId)}`;
 }
 
+function stackPlatformLabel(label: string): string {
+  return label.replace(/\s*\([^)]*\)\s*$/, "").trim() || label;
+}
+
 function dispatchHref(rootPath: string, hostId?: string | null): string {
   return `/panel?project=${encodeURIComponent(rootPath)}&section=create&type=suite${hostSuffix(hostId)}`;
 }
@@ -1886,7 +1891,7 @@ function renderMachinesSection(view: PanelOverview): string {
   ].join("\n");
 }
 
-function renderCreateProjectCard(): string {
+function renderCreateProjectDialog(llmChoices: PanelLlmChoice[]): string {
   const capabilities = currentShell.capabilities;
   if (capabilities?.role !== "admin") return "";
   const actionsOff = capabilities.actions === false;
@@ -1894,35 +1899,68 @@ function renderCreateProjectCard(): string {
   const reason = actionsOff
     ? '<p class="muted">写动作未启用：独立进程需 <code>AOS_PANEL_ACTIONS=1</code> 且仅 loopback；或使用 HTTP 模式。</p>'
     : "";
+  const llmOptions =
+    llmChoices.length === 0
+      ? '<option value="">暂无可用 LLM 配置</option>'
+      : [
+          '<option value="">暂不配置</option>',
+          ...llmChoices.map((choice, index) => {
+            const value = JSON.stringify({
+              name: choice.name,
+              provider: choice.provider,
+              model: choice.model
+            });
+            const label =
+              choice.name === choice.model ? choice.model : `${choice.model} · ${choice.name}`;
+            return `<option value="${escapeHtml(value)}"${index === 0 ? " selected" : ""}>${escapeHtml(
+              label
+            )}</option>`;
+          })
+        ].join("");
+  const llmDisabledAttr = actionsOff || llmChoices.length === 0 ? " disabled" : "";
   const form = [
-    `<form id="create-project-form" class="c-form">`,
-    `<p><label>项目名称 <input type="text" name="name" placeholder="例如：星巴克咖啡" aria-label="项目名称"${disabledAttr}></label>`,
-    ` <span class="muted">平台</span>`,
-    ` <label class="c-form-check"><input type="checkbox" name="platform" value="android"${disabledAttr}> Android</label>`,
-    ` <label class="c-form-check"><input type="checkbox" name="platform" value="ios"${disabledAttr}> iOS</label>`,
-    ` <label>应用包名 <input type="text" name="appPackage" placeholder="com.example.app" aria-label="应用包名"${disabledAttr}></label>`,
-    ` <label>客户名称（可选） <input type="text" name="customerName" placeholder="客户" aria-label="客户名称（可选）"${disabledAttr}></label>`,
-    ` <button class="c-button c-button-primary" type="submit"${disabledAttr}>创建项目</button> <span id="create-project-status" role="status" class="muted"></span></p>`,
+    `<form id="create-project-form" class="c-modal-form">`,
+    `<label class="c-modal-field"><span>项目名称</span><input type="text" name="name" placeholder="例如：星巴克咖啡" aria-label="项目名称"${disabledAttr}></label>`,
+    `<fieldset class="c-modal-fieldset"><legend>平台</legend><div class="c-modal-checks">`,
+    `<label class="c-modal-check"><input type="checkbox" name="platform" value="android"${disabledAttr}><span>Android</span></label>`,
+    `<label class="c-modal-check"><input type="checkbox" name="platform" value="ios"${disabledAttr}><span>iOS</span></label>`,
+    `</div></fieldset>`,
+    `<div class="c-modal-grid">`,
+    `<label class="c-modal-field"><span>应用包名（可选）</span><input type="text" name="appPackage" placeholder="com.example.app" aria-label="应用包名（可选）"${disabledAttr}></label>`,
+    `<label class="c-modal-field"><span>客户名称（可选）</span><input type="text" name="customerName" placeholder="客户" aria-label="客户名称（可选）"${disabledAttr}></label>`,
+    `</div>`,
+    `<label class="c-modal-field"><span>默认大模型</span><select name="llm" aria-label="默认大模型"${llmDisabledAttr}>${llmOptions}</select><span class="c-modal-hint">来自全局模型池；创建后可在项目中切换。</span></label>`,
+    `<p id="create-project-status" role="status" class="c-modal-status"></p>`,
     reason,
+    `<div class="c-modal-actions"><button class="c-button" type="button" data-close-new-project>取消</button><button class="c-button c-button-primary" type="submit"${disabledAttr}>创建项目</button></div>`,
     `</form>`
   ].join("\n");
   const script = actionsOff
     ? ""
-    : `<script>(function(){function aosBindCreateProjectForm(){var form=document.getElementById('create-project-form');if(!form||form.getAttribute('data-aos-bound')==='1')return;form.setAttribute('data-aos-bound','1');var status=document.getElementById('create-project-status');form.addEventListener('submit',function(e){e.preventDefault();var f=new FormData(form);var platforms=f.getAll('platform');if(!(f.get('name')||'').trim()){status.textContent='请填写项目名称';return;}if(platforms.length===0){status.textContent='请至少选择一个平台';return;}if(!(f.get('appPackage')||'').trim()){status.textContent='请填写应用包名';return;}var customer=(f.get('customerName')||'').trim();var body={name:(f.get('name')||'').trim(),platforms:platforms,appPackage:(f.get('appPackage')||'').trim(),customerName:customer||null};fetch('/panel/api/projects',{method:'POST',headers:{'Content-Type':'application/json','X-AOS-Console':'1'},body:JSON.stringify(body)}).then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j};});}).then(function(res){if(res.ok&&res.j.ok&&res.j.project){window.aosFlash&&aosFlash('项目已创建');location.href='/panel?project='+encodeURIComponent(res.j.project.rootPath);}else{status.textContent='创建失败：'+((res.j&&res.j.error)||res.status);}}).catch(function(err){status.textContent='创建失败：'+err;});});}window.aosBindCreateProjectForm=aosBindCreateProjectForm;var prevHook=window.aosOnRefresh;window.aosOnRefresh=function(){aosBindCreateProjectForm();if(typeof prevHook==='function')prevHook();};aosBindCreateProjectForm();})();</script>`;
-  return `<details class="c-details" id="new-project"><summary>新增项目</summary>${cCard({
-    title: "新增项目",
-    body: `${form}${script}`
-  })}</details>`;
+    : `<script>(function(){function aosBindCreateProjectForm(){var form=document.getElementById('create-project-form');if(!form||form.getAttribute('data-aos-bound')==='1')return;form.setAttribute('data-aos-bound','1');var status=document.getElementById('create-project-status');var submit=form.querySelector('button[type="submit"]');var busy=false;var inflight=null;function say(message){if(status)status.textContent=message;}function setBusy(value){busy=value;if(!submit)return;submit.disabled=value;submit.textContent=value?'创建中…':'创建项目';}var dialog=document.getElementById('new-project');if(dialog)dialog.addEventListener('close',function(){if(inflight){inflight.abort();inflight=null;}setBusy(false);});form.addEventListener('submit',function(e){e.preventDefault();if(busy)return;var f=new FormData(form);var platforms=f.getAll('platform');var name=String(f.get('name')||'').trim();if(name===''){say('请填写项目名称');var nameInput=form.querySelector('input[name="name"]');if(nameInput)nameInput.focus();return;}if(platforms.length===0){say('请至少选择一个平台');var firstPlatform=form.querySelector('input[name="platform"]');if(firstPlatform)firstPlatform.focus();return;}var customer=String(f.get('customerName')||'').trim();var llm=String(f.get('llm')||'').trim();var body={name:name,platforms:platforms,appPackage:String(f.get('appPackage')||'').trim(),customerName:customer||null};if(llm!=='')body.llm=llm;say('正在创建…');setBusy(true);inflight=new AbortController();fetch('/panel/api/projects',{method:'POST',headers:{'Content-Type':'application/json','X-AOS-Console':'1'},signal:inflight.signal,body:JSON.stringify(body)}).then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j};});}).then(function(res){inflight=null;if(res.ok&&res.j.ok&&res.j.project){window.aosFlash&&aosFlash('项目已创建');location.href='/panel?project='+encodeURIComponent(res.j.project.rootPath);return;}setBusy(false);say('创建失败：'+((res.j&&res.j.error)||res.status));}).catch(function(err){inflight=null;setBusy(false);if(err&&err.name==='AbortError')return;say('创建失败：'+err);});});}window.aosBindCreateProjectForm=aosBindCreateProjectForm;var prevHook=window.aosOnRefresh;window.aosOnRefresh=function(){aosBindCreateProjectForm();if(typeof prevHook==='function')prevHook();};aosBindCreateProjectForm();})();</script>`;
+  return `<dialog class="c-modal" id="new-project" aria-labelledby="new-project-title">
+    <div class="c-modal-head">
+      <h2 id="new-project-title">新增项目</h2>
+    </div>
+    <div class="c-modal-body">${form}${script}</div>
+  </dialog>
+  <script>(function(){var d=document.getElementById('new-project');if(!d)return;function resetStatus(){var s=document.getElementById('create-project-status');if(s)s.textContent='';}function open(){if(d.open)return;resetStatus();if(typeof d.showModal==='function')d.showModal();else d.setAttribute('open','');}function close(){if(d.open)d.close();else d.removeAttribute('open');resetStatus();var u=new URL(location.href);if(u.searchParams.get('new')==='1'){u.searchParams.delete('new');u.hash='';history.replaceState(null,'',u.toString());}}if(new URLSearchParams(location.search).get('new')==='1')open();d.addEventListener('click',function(e){if(e.target===d)close();});d.addEventListener('cancel',function(e){e.preventDefault();close();});d.querySelectorAll('[data-close-new-project]').forEach(function(b){b.addEventListener('click',close);});})();</script>`;
 }
 
-function renderOverviewPage(view: PanelOverview, cacheNote: string): string {
-  const store = view.store.degraded
-    ? cBadge({ label: "存储：会话内存", tone: "warning" })
-    : view.store.kind === "file"
-      ? cBadge({ label: "存储：文件台账", tone: "neutral" })
-      : cBadge({ label: "存储：PostgreSQL", tone: "neutral" });
-  const excludedNote =
-    view.excludedProjects > 0 ? ` · 已隐藏 ${view.excludedProjects} 个排除项目` : "";
+function renderOverviewPage(view: PanelOverview): string {
+  const healthBadges: string[] = [];
+  if (view.store.degraded) {
+    healthBadges.push(cBadge({ label: "存储：会话内存", tone: "warning" }));
+  }
+  if (view.host.deps !== "ready") {
+    healthBadges.push(
+      cBadge({ label: `服务依赖：${hostDepsLabel(view.host.deps)}`, tone: "warning" })
+    );
+  }
+  if (view.host.buildStale === true) {
+    healthBadges.push(cBadge({ label: "构建：陈旧（需重启）", tone: "warning" }));
+  }
+  const healthLine = healthBadges.length > 0 ? `<p>${healthBadges.join(" ")}</p>` : "";
   const overviewScript =
     view.projects.length === 0
       ? ""
@@ -1943,7 +1981,7 @@ try{
         hostDisplayLabel(row.hostId, view.machines)
       )}</span>`,
       renderProjectCell(row),
-      escapeHtml(row.stacks.join("、") || "—"),
+      escapeHtml(row.stacks.map(stackPlatformLabel).join("、") || "—"),
       `<span class="c-nowrap">${relativeTime(row.lastSeenAt)}</span>`,
       renderLatestBatchCell(row),
       escapeHtml(row.warnings.join("；") || "—")
@@ -1952,7 +1990,7 @@ try{
   return renderConsoleShell({
     title: "多项目总览",
     active: "overview",
-    meta: `项目 ${view.projects.length} 个${escapeHtml(excludedNote)} · ${escapeHtml(cacheNote)}`,
+    meta: `项目 ${view.projects.length} 个`,
     autoRefreshSeconds: 15,
     project: currentShell.project,
     capabilities: currentShell.capabilities,
@@ -1960,14 +1998,8 @@ try{
       "<header>",
       "<h1>多项目总览</h1>",
       '<p><a href="/panel?view=compare">多项目对比</a></p>',
-      `<p>${store}${cBadge({ label: `服务依赖：${hostDepsLabel(view.host.deps)}`, tone: "neutral" })} ${cBadge({
-        label: `构建：${view.host.buildStale === null ? "未知" : view.host.buildStale ? "陈旧（需重启）" : "最新"}`,
-        tone: view.host.buildStale === null ? "neutral" : view.host.buildStale ? "warning" : "success"
-      })}</p>`,
+      healthLine,
       "</header>",
-      view.excludedProjects > 0
-        ? `<p class="muted">已隐藏 ${view.excludedProjects} 个项目（服务仓库默认隐藏，或由 <code>AOS_PANEL_EXCLUDE_PROJECTS</code> / <code>AOS_PANEL_PROJECTS</code> 指定）；直接项目 URL 仍可访问。</p>`
-        : "",
       view.projects.length === 0
         ? cEmpty({
             title: "还没有接入项目",
@@ -1978,7 +2010,6 @@ try{
             `<p><a class="c-button c-button-primary" href="${escapeHtml(projectHref(view.projects[0].rootPath, view.projects[0].hostId))}">进入最近活跃项目：${escapeHtml(view.projects[0].name)} →</a></p>`,
             cCard({
               title: "项目",
-              subtitle: `生成时间 ${relativeTimeText(view.generatedAt)} · ${cacheNote}`,
               body: cTable({
                 columns: ["项目", "主机", "接入健康", "栈", "最后活跃", "最新批次", "备注"],
                 columnWidths: ["18%", "12%", "25%", "10%", "10%", "20%", "5%"],
@@ -1988,7 +2019,7 @@ try{
             }).toString()
           ].join("\n"),
       renderMachinesSection(view),
-      renderCreateProjectCard(),
+      renderCreateProjectDialog(view.llmChoices),
       view.projects.length === 0 ? "" : '<p id="aos-resume" hidden></p>',
       overviewScript
     ].join("\n")
@@ -2794,13 +2825,19 @@ function renderTaskPage(view: { rootPath: string; hostId: string | null; detail:
     const links: string[] = [];
     const remoteEvidence =
       run.manifestPath !== null &&
-      (/^[A-Za-z]:[\\/]/.test(run.manifestPath) || run.manifestPath.startsWith("\\\\"));
+      (/^[A-Za-z]:[\\/]/.test(run.manifestPath) ||
+        run.manifestPath.startsWith("\\\\") ||
+        !path.isAbsolute(run.manifestPath));
     if (run.manifestPath !== null) {
       links.push(
         remoteEvidence
-          ? `<span class="muted" title="${escapeHtml(
-              run.manifestPath
-            )}">执行机本地清单</span>`
+          ? run.artifacts.manifestUrl !== null
+            ? `<a class="c-button" href="${escapeHtml(
+                run.artifacts.manifestUrl
+              )}" target="_blank" rel="noreferrer">执行机清单</a>`
+            : `<span class="muted" title="${escapeHtml(
+                run.manifestPath
+              )}">执行机本地清单</span>`
           : `<a class="c-button" href="${escapeHtml(
               batchHref(view.rootPath, path.basename(run.manifestPath), view.hostId)
             )}">批次</a>`
@@ -3207,7 +3244,9 @@ function renderTaskPage(view: { rootPath: string; hostId: string | null; detail:
       detail.runs.some(
         (run) =>
           run.manifestPath !== null &&
-          (/^[A-Za-z]:[\\/]/.test(run.manifestPath) || run.manifestPath.startsWith("\\\\"))
+          (/^[A-Za-z]:[\\/]/.test(run.manifestPath) ||
+            run.manifestPath.startsWith("\\\\") ||
+            !path.isAbsolute(run.manifestPath))
       )
         ? '<p class="note">本次产物在远端 runner 本地，中心无法打开本地清单/trace。配置 runner 的 <code>AOS_RUNNER_ADVERTISE_URL</code>（优先中心可解析的主机名，如 <code>http://&lt;主机名&gt;:8770</code>；固定 IP 仅兜底）、放行防火墙 8770 并重启后，批次与证据链接才可用。</p>'
         : "",
@@ -3737,7 +3776,7 @@ function renderStatsPage(view: { rootPath: string; hostId: string | null; detail
   );
 }
 
-function renderProjectPage(view: { rootPath: string; hostId: string | null; detail: PanelProjectDetail }, cacheNote: string): string {
+function renderProjectPage(view: { rootPath: string; hostId: string | null; detail: PanelProjectDetail }): string {
   const { detail } = view;
   const row = detail.project;
   const reasons =
@@ -3758,24 +3797,19 @@ function renderProjectPage(view: { rootPath: string; hostId: string | null; deta
     [
       "<header>",
       '<p><a href="/panel">← 多项目总览</a></p>',
-      `<h1>${escapeHtml(row.name)}${
-        row.stacks.length > 0
-          ? ` ${row.stacks.map((stack) => cBadge({ label: stack, tone: "neutral" })).join(" ")}`
-          : ""
-      }</h1>`,
+      `<h1>${escapeHtml(row.name)}</h1>`,
       (() => {
         const axis = runnableAxis(detail);
         return `<p>运行：${lampSpan(axis.lamp)}${escapeHtml(axis.note)}</p>`;
       })(),
       reasons,
       warnings,
-      `<p class="muted">生成时间 ${relativeTime(detail.generatedAt)} · ${escapeHtml(cacheNote)}</p>`,
       '<p class="muted">页内：<a href="#tasks">任务</a> · <a href="#runners">执行机</a> · <a href="#schedules">计划</a></p>',
-      `<p class="muted">测试资产：<a href="${escapeHtml(
+      `<p class="muted"><a href="${escapeHtml(
         `/panel?project=${encodeURIComponent(view.rootPath)}&section=assets${hostSuffix(view.hostId)}`
-      )}">测试资产</a>（Excel 原件版本与列映射） · <a href="${escapeHtml(
+      )}">测试资产</a> · <a href="${escapeHtml(
         `/panel?project=${encodeURIComponent(view.rootPath)}&section=create&type=suite${hostSuffix(view.hostId)}`
-      )}">下发测试</a>（套件回归）</p>`,
+      )}">下发测试</a></p>`,
       "</header>",
       "<main>",
       ...(emptyProject ? [renderOnboarding(view.rootPath, view.hostId)] : []),
@@ -4013,7 +4047,7 @@ function renderFeatureAlignmentSection(view: PanelCompareView): string {
   ].join("\n");
 }
 
-function renderComparePage(view: PanelCompareView, cacheNote: string): string {
+function renderComparePage(view: PanelCompareView): string {
   const rows = view.projects.map((project) => renderCompareRow(project));
   const warnings = view.warnings.map((warning) => `<p class="note">${escapeHtml(warning)}</p>`).join("");
   const scope = [
@@ -4030,9 +4064,7 @@ function renderComparePage(view: PanelCompareView, cacheNote: string): string {
       "<header>",
       '<p><a href="/panel">← 多项目总览</a></p>',
       "<h1>多项目对比</h1>",
-      `<p class="muted">生成时间 ${relativeTime(view.generatedAt)} · 项目 ${view.projects.length} 个${
-        view.truncated ? "（已截断）" : ""
-      }${view.excludedProjects > 0 ? ` · 已隐藏 ${view.excludedProjects} 个排除项目` : ""} · ${escapeHtml(cacheNote)}</p>`,
+      `<p class="muted">项目 ${view.projects.length} 个${view.truncated ? "（已截断）" : ""}</p>`,
       `<details class="c-details"><summary>口径说明</summary><p class="muted">${escapeHtml(
         scope
       )}</p></details>`,
@@ -4450,22 +4482,11 @@ async function loadProjectSwitcher(
   const projects = (await deps.store.listProjects().catch(() => [])).filter(
     (project) => !panelProjectExcluded(project, excludeRaw) && projectAllowed(project, allowRaw)
   );
-  const hosts = await deps.store.listHosts().catch(() => []);
-  const hostById = new Map(hosts.map((host) => [host.id, host]));
   const visible = projects.slice(0, 20);
   const sectionSuffix = view.kind === "devices" ? "&section=devices" : "";
   const options: Array<{ label: string; href: string; current?: boolean }> = visible.map((project) => {
-    const host = project.hostId === null ? null : (hostById.get(project.hostId) ?? null);
-    const hostLabel =
-      project.hostId === null
-        ? ""
-        : host !== null && host.label !== null && host.label !== ""
-          ? host.label
-          : host !== null && host.hostname !== ""
-            ? host.hostname
-            : project.hostId.slice(0, 8);
     return {
-      label: hostLabel === "" ? project.name : `${project.name} · ${hostLabel}`,
+      label: project.name,
       href: `${projectHref(project.rootPath, project.hostId)}${sectionSuffix}`
     };
   });
@@ -4525,13 +4546,10 @@ function renderPanelHtml(
       return Boolean(env.JIRA_BASE_URL && env.JIRA_EMAIL && env.JIRA_API_TOKEN);
     })()
   };
-  const cacheTtlMs = panelCacheTtlFrom(deps.env ?? process.env);
-  const cacheNote =
-    cacheTtlMs <= 0
-      ? "页面缓存已关闭"
-      : `页面缓存 ${Math.max(1, Math.round(cacheTtlMs / 1000))} 秒内数据可能滞后`;
-  if (view.kind === "overview") return renderOverviewPage(view.overview, cacheNote);
-  if (view.kind === "compare") return renderComparePage(view.compare, cacheNote);
+  if (view.kind === "overview") {
+    return renderOverviewPage(view.overview);
+  }
+  if (view.kind === "compare") return renderComparePage(view.compare);
   if (view.kind === "devices") {
     return renderDevicesPage({
       devices: view.devices,
@@ -4673,7 +4691,7 @@ function renderPanelHtml(
       storeHealth: currentShell.storeHealth
     });
   }
-  if (view.kind === "project") return renderProjectPage(view, cacheNote);
+  if (view.kind === "project") return renderProjectPage(view);
   if (view.kind === "search") return renderSearchPage(view.data);
   if (view.kind === "task") return renderTaskPage(view);
   if (view.kind === "review") return renderReviewPage(view);

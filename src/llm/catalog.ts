@@ -22,6 +22,11 @@ export interface CatalogEntryLike {
   provider: string;
 }
 
+/** 项目 LLM 池的稳定条目键：同一 provider/model 视为同一模型，name 只用于展示。 */
+export function llmEntryKey(entry: { name: string; provider: string; model: string }): string {
+  return `${entry.provider}\u0000${entry.model}`;
+}
+
 export interface ModelCacheSnapshot {
   cacheKey: string;
   baseUrl: string;

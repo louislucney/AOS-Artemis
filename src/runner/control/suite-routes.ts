@@ -47,6 +47,19 @@ export function resolveSuiteResource(
     if (parts[0] === "tasks" && parts.length === 3 && parts[2] === "materials" && root) {
       return { op: "getTaskMaterials", args: { rootPath: root, taskId: parts[1] } };
     }
+    if (parts[0] === "tasks" && parts.length === 3 && parts[2] === "baseline") {
+      return {
+        op: "getTaskBaseline",
+        args: {
+          taskId: parts[1],
+          ...(root ? { rootPath: root } : {}),
+          ...(q(url, "caseSetId") ? { caseSetId: q(url, "caseSetId") } : {}),
+          ...(q(url, "featureKey") ? { featureKey: q(url, "featureKey") } : {}),
+          ...(q(url, "platform") ? { platform: q(url, "platform") } : {}),
+          ...(limit(url) ? { limit: limit(url) } : {})
+        }
+      };
+    }
     if (parts[0] === "tasks" && parts.length === 2 && parts[1] !== "stopping" && root) {
       return { op: "getTask", args: { rootPath: root, taskId: parts[1] } };
     }
@@ -148,6 +161,16 @@ export function resolveSuiteResource(
     if (action === "cancel") return { op: "cancelTask", args: { input } };
     if (action === "evidence") return { op: "uploadEvidence", args: { input } };
     if (action === "system-dialog") return { op: "recordSystemDialog", args: { input } };
+    if (action === "audit") {
+      return {
+        op: "recordAuditForTask",
+        args: {
+          taskId: parts[1],
+          ...(root ? { rootPath: root } : {}),
+          input: input.input ?? {}
+        }
+      };
+    }
     return null;
   }
   if (parts[0] === "runs" && parts.length === 1) return { op: "recordRun", args: { input } };

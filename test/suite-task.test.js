@@ -1013,3 +1013,31 @@ test("suite run --task: iOS 真机缺 XCUITest 驱动 → 环境预检失败 exi
   assert.equal(after.progress?.errorCode, "appium-driver-missing");
   assert.equal((await store.listSuiteRuns(runtime.project.rootDir, { taskId: task.id })).length, 0);
 });
+
+test("suite run --task: 声明的安装包资产缺失时拒绝执行（不静默跑设备现有版本）", async () => {
+  const { runtime, store } = await setupTaskProject();
+  const sets = await store.listCaseSets(runtime.project.rootDir);
+  const task = await store.createRegressionTask({
+    rootPath: runtime.project.rootDir,
+    refs: [{ caseSetId: sets[0].id, featureKey: sets[0].features[0].key }],
+    platforms: ["android"],
+    baseline: "latest",
+    appAssetId: "missing-asset"
+  });
+  store.getTaskBundle = async (rootPath, id) => {
+    const record = await store.getRegressionTask(rootPath, id);
+    return {
+      task: record,
+      project: await store.getProjectByPath(rootPath),
+      caseSets: await store.listCaseSets(rootPath),
+      documents: [],
+      flows: null,
+      taskPlan: null,
+      appAsset: null,
+      materialsAsset: null
+    };
+  };
+  const run = await runCli(runtime, ["run", "--task", task.id, "--device", "emulator-5554"]);
+  assert.equal(run.code, 2);
+  assert.match(run.errors.join("\n"), /安装包资产/);
+});

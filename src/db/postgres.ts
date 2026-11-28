@@ -84,7 +84,11 @@ import type {
   UpsertLlmPriceInput,
   UpsertRunnerInput,
   UpsertWebRunnerInput,
+  LegacyLedgerImportInput,
+  LegacyLedgerImportCounts,
   LegacyLedgerImportResult,
+  LegacyLlmPoolImportInput,
+  LegacyLlmPoolImportResult,
   UsageEventQuery,
   UsageEventRecord,
   UsagePrunePolicy,
@@ -375,6 +379,7 @@ const SCHEMA = [
      enabled BOOLEAN NOT NULL DEFAULT TRUE,
      last_fired_at TEXT,
      last_note TEXT,
+     target_host_id TEXT,
      created_at TEXT NOT NULL,
      created_by TEXT,
      UNIQUE (project_id, name)
@@ -676,6 +681,7 @@ const MIGRATIONS = [
   `ALTER TABLE regression_tasks ADD COLUMN IF NOT EXISTS app_version_check TEXT`,
   `ALTER TABLE regression_tasks ADD COLUMN IF NOT EXISTS app_version_checked_at TEXT`,
   `ALTER TABLE regression_tasks ADD COLUMN IF NOT EXISTS reset_policy TEXT`,
+  `ALTER TABLE schedules ADD COLUMN IF NOT EXISTS target_host_id TEXT`,
   `ALTER TABLE regression_tasks ADD COLUMN IF NOT EXISTS finished_at TEXT`,
   `ALTER TABLE regression_tasks ADD COLUMN IF NOT EXISTS materials_asset_id TEXT`,
   `ALTER TABLE regression_tasks ADD COLUMN IF NOT EXISTS case_ids TEXT NOT NULL DEFAULT '[]'`,
@@ -1577,21 +1583,27 @@ export class PostgresStore implements ProjectStore {
     hostId?: string;
     instanceId?: string;
     capabilities: string[];
+    requireTargetHost?: boolean;
   }): Promise<RegressionTaskRecord | null> {
     if (hostStrictFrom(this.env) && input.hostId == null) return null;
     const project = await this.getProjectByPath(input.rootPath);
     if (!project) return null;
     const hostId = input.hostId ?? null;
+    if (input.requireTargetHost === true && hostId === null) return null;
     if (hostId !== null) {
       const host = await this.pool.query("SELECT queue_paused FROM hosts WHERE id = $1", [hostId]);
       if (host.rows.length > 0 && Boolean(host.rows[0]!.queue_paused)) return null;
     }
     const capabilities = input.capabilities ?? [];
+    const targetClause =
+      input.requireTargetHost === true
+        ? "target_host_id = $2"
+        : "(target_host_id IS NULL OR target_host_id = $2)";
     const candidates = await this.pool.query(
       `SELECT id, platforms FROM regression_tasks
         WHERE project_id = $1 AND status = 'pending'
           AND job_spec IS NULL
-          AND (target_host_id IS NULL OR target_host_id = $2)
+          AND ${targetClause}
         ORDER BY priority DESC, created_at ASC`,
       [project.id, hostId]
     );
@@ -1707,9 +1719,17 @@ export class PostgresStore implements ProjectStore {
     rootPath: string;
     offlineBefore: string;
     claimedBefore: string;
+    onlineRunnerIds?: string[];
   }): Promise<number> {
     const project = await this.getProjectByPath(input.rootPath);
     if (!project) return 0;
+    const providedOnline = input.onlineRunnerIds ?? null;
+    const onlineClause =
+      providedOnline === null
+        ? "claimed_by NOT IN (SELECT id FROM runners WHERE last_seen_at > $3)"
+        : "NOT (claimed_by = ANY($4::text[]))";
+    const params: unknown[] = [project.id, input.claimedBefore, input.offlineBefore];
+    if (providedOnline !== null) params.push(providedOnline);
     const released = await this.pool.query(
       `UPDATE regression_tasks
           SET status = 'pending', claimed_by = NULL, claimed_at = NULL,
@@ -1718,10 +1738,9 @@ export class PostgresStore implements ProjectStore {
           AND job_spec IS NULL
           AND status IN ('claimed', 'running')
           AND claimed_at IS NOT NULL AND claimed_at <= $2
-          AND (claimed_by IS NULL OR claimed_by NOT IN (
-                SELECT id FROM runners WHERE project_id = $1 AND last_seen_at > $3))
+          AND (claimed_by IS NULL OR ${onlineClause})
       RETURNING id`,
-      [project.id, input.claimedBefore, input.offlineBefore]
+      params
     );
     return released.rows.length;
   }
@@ -2004,7 +2023,7 @@ export class PostgresStore implements ProjectStore {
         input.caseId,
         input.verdict,
         input.verdictBy ?? null,
-        new Date().toISOString(),
+        input.verdictAt ?? new Date().toISOString(),
         input.verdictNote ?? null,
         project.id
       ]
@@ -2804,14 +2823,14 @@ export class PostgresStore implements ProjectStore {
     if (existing.rows.length > 0) {
       throw new Error(`同名定时回归已存在：${input.name}（请用 --name 指定其他名称）`);
     }
-    const id = randomUUID();
-    const createdAt = new Date().toISOString();
+    const id = input.id?.trim() || randomUUID();
+    const createdAt = input.createdAt ?? new Date().toISOString();
     try {
       await this.pool.query(
         `INSERT INTO schedules
            (id, project_id, name, feature_keys, platforms, baseline, every_minutes, enabled,
-            last_fired_at, last_note, created_at, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE, NULL, NULL, $8, $9)`,
+            last_fired_at, last_note, target_host_id, created_at, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
         [
           id,
           project.id,
@@ -2820,6 +2839,10 @@ export class PostgresStore implements ProjectStore {
           JSON.stringify(input.platforms),
           input.baseline,
           input.everyMinutes,
+          input.enabled ?? true,
+          input.lastFiredAt ?? null,
+          input.lastNote ?? null,
+          input.targetHostId ?? null,
           createdAt,
           input.createdBy ?? null
         ]
@@ -2838,9 +2861,10 @@ export class PostgresStore implements ProjectStore {
       platforms: [...input.platforms],
       baseline: input.baseline,
       everyMinutes: input.everyMinutes,
-      enabled: true,
-      lastFiredAt: null,
-      lastNote: null,
+      enabled: input.enabled ?? true,
+      lastFiredAt: input.lastFiredAt ?? null,
+      lastNote: input.lastNote ?? null,
+      targetHostId: input.targetHostId ?? null,
       createdAt,
       createdBy: input.createdBy ?? null
     };
@@ -2875,7 +2899,13 @@ export class PostgresStore implements ProjectStore {
   async updateSchedule(
     rootPath: string,
     id: string,
-    patch: { enabled?: boolean; everyMinutes?: number; lastNote?: string | null }
+    patch: {
+      enabled?: boolean;
+      everyMinutes?: number;
+      lastNote?: string | null;
+      lastFiredAt?: string | null;
+      targetHostId?: string | null;
+    }
   ): Promise<boolean> {
     const project = await this.getProjectByPath(rootPath);
     if (!project) return false;
@@ -2888,6 +2918,8 @@ export class PostgresStore implements ProjectStore {
     if (patch.enabled !== undefined) add("enabled", patch.enabled);
     if (patch.everyMinutes !== undefined) add("every_minutes", patch.everyMinutes);
     if (patch.lastNote !== undefined) add("last_note", patch.lastNote);
+    if (patch.lastFiredAt !== undefined) add("last_fired_at", patch.lastFiredAt);
+    if (patch.targetHostId !== undefined) add("target_host_id", patch.targetHostId);
     if (sets.length === 0) {
       return (await this.getSchedule(rootPath, id)) !== null;
     }
@@ -2961,16 +2993,41 @@ export class PostgresStore implements ProjectStore {
 
   async importLegacyLedger(
     rootPath: string,
-    input: { usage: UsageEventRecord[]; regressionTasks: RegressionTaskRecord[] },
+    input: LegacyLedgerImportInput,
     dryRun = true
   ): Promise<LegacyLedgerImportResult> {
     const project = await this.getProjectByPath(rootPath);
     if (!project) throw new Error(`PostgresStore: project not registered: ${rootPath}`);
 
-    const usage = { found: input.usage.length, existing: 0, inserted: 0 };
+    const count = (): LegacyLedgerImportCounts => ({ found: 0, existing: 0, inserted: 0 });
+    const usage = count();
+    const regressionTasks = count();
+    const tasks = count();
+    const auditEvents = count();
+    const projectEvents = count();
+    const webProjects = count();
+    const hosts = count();
+    const hostAddresses = count();
+    const hostSessions = count();
+    const deviceLeases = count();
+    const excelMappings = count();
+    const excelWritebacks = count();
+    const llms = count();
+    const nowIso = new Date().toISOString();
+
+    const exists = async (sql: string, values: unknown[]): Promise<boolean> => {
+      const result = await this.pool.query(sql, values);
+      return (result.rowCount ?? result.rows.length) > 0;
+    };
+    const insertedRow = async (sql: string, values: unknown[]): Promise<boolean> => {
+      if (dryRun) return false;
+      const result = await this.pool.query(sql, values);
+      return (result.rowCount ?? result.rows.length) > 0;
+    };
+
+    usage.found = input.usage.length;
     for (const entry of input.usage) {
-      const existing = await this.pool.query("SELECT 1 FROM usage_events WHERE id = $1", [entry.id]);
-      if ((existing.rowCount ?? 0) > 0) {
+      if (await exists("SELECT 1 FROM usage_events WHERE id = $1", [entry.id])) {
         usage.existing += 1;
         continue;
       }
@@ -3001,12 +3058,9 @@ export class PostgresStore implements ProjectStore {
       usage.inserted += Number(inserted.rowCount ?? 0);
     }
 
-    const regressionTasks = { found: input.regressionTasks.length, existing: 0, inserted: 0 };
+    regressionTasks.found = input.regressionTasks.length;
     for (const entry of input.regressionTasks) {
-      const existing = await this.pool.query("SELECT 1 FROM regression_tasks WHERE id = $1", [
-        entry.id
-      ]);
-      if ((existing.rowCount ?? 0) > 0) {
+      if (await exists("SELECT 1 FROM regression_tasks WHERE id = $1", [entry.id])) {
         regressionTasks.existing += 1;
         continue;
       }
@@ -3017,8 +3071,10 @@ export class PostgresStore implements ProjectStore {
             run_ids, attempts, cancel_source, cancelled_by, cancelled_host_id, cancelled_at, cancel_note,
             cancel_requested_at, job_spec, device_serial, device_lease_id, app_asset_id, app_package,
             app_install_mode, app_version_expected, app_version_actual, app_version_check,
-            app_version_checked_at, finished_at, materials_asset_id, case_ids, progress_json, reset_policy)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33)
+            app_version_checked_at, finished_at, materials_asset_id, case_ids, progress_json, reset_policy,
+            target_host_id, created_host_id, claimed_host_id, claimed_instance_id, priority,
+            last_progress_at, started_at, execution_mode)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41)
          ON CONFLICT (id) DO NOTHING
          RETURNING id`,
         [
@@ -3054,13 +3110,706 @@ export class PostgresStore implements ProjectStore {
           entry.materialsAssetId ?? null,
           JSON.stringify(entry.caseIds ?? []),
           entry.progress === null || entry.progress === undefined ? null : JSON.stringify(entry.progress),
-          entry.resetPolicy ?? null
+          entry.resetPolicy ?? null,
+          entry.targetHostId ?? null,
+          entry.createdHostId ?? null,
+          entry.claimedHostId ?? null,
+          entry.claimedInstanceId ?? null,
+          typeof entry.priority === "number" ? entry.priority : 0,
+          entry.lastProgressAt ?? null,
+          entry.startedAt ?? null,
+          entry.executionMode === "llm" ? "llm" : "maestro"
         ]
       );
       regressionTasks.inserted += Number(inserted.rowCount ?? 0);
     }
 
-    return { usage, regressionTasks };
+    tasks.found = input.tasks?.length ?? 0;
+    for (const entry of input.tasks ?? []) {
+      if (await exists("SELECT 1 FROM task_stats WHERE id = $1", [entry.id])) {
+        tasks.existing += 1;
+        continue;
+      }
+      if (dryRun) continue;
+      const inserted = await this.pool.query(
+        `INSERT INTO task_stats
+           (id, project_id, trace_id, case_id, model, profile, status, task_desc, submitted_at, finished_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id`,
+        [
+          entry.id,
+          project.id,
+          entry.traceId,
+          entry.caseId,
+          entry.model,
+          entry.profile,
+          entry.status,
+          entry.taskDesc,
+          entry.submittedAt,
+          entry.finishedAt
+        ]
+      );
+      tasks.inserted += Number(inserted.rowCount ?? 0);
+    }
+
+    auditEvents.found = input.auditEvents?.length ?? 0;
+    for (const entry of input.auditEvents ?? []) {
+      if (await exists("SELECT 1 FROM audit_events WHERE id = $1", [entry.id])) {
+        auditEvents.existing += 1;
+        continue;
+      }
+      if (dryRun) continue;
+      const inserted = await this.pool.query(
+        `INSERT INTO audit_events
+           (id, root_path, at, domain, action, result, summary, refs, actor, actor_host_id, channel)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id`,
+        [
+          entry.id,
+          entry.rootPath || rootPath,
+          entry.at,
+          entry.domain,
+          entry.action,
+          entry.result,
+          entry.summary,
+          JSON.stringify(entry.refs ?? {}),
+          entry.actor ?? null,
+          entry.actorHostId ?? null,
+          entry.channel ?? null
+        ]
+      );
+      auditEvents.inserted += Number(inserted.rowCount ?? 0);
+    }
+
+    projectEvents.found = input.projectEvents?.length ?? 0;
+    for (const entry of input.projectEvents ?? []) {
+      if (
+        await exists("SELECT 1 FROM project_events WHERE id = $1 OR (project_id = $2 AND event_id = $3)", [
+          entry.id,
+          project.id,
+          entry.eventId
+        ])
+      ) {
+        projectEvents.existing += 1;
+        continue;
+      }
+      if (dryRun) continue;
+      const inserted = await this.pool.query(
+        `INSERT INTO project_events
+           (id, project_id, host_id, event_id, type, source, run_id, case_id, step, status, at, received_at, payload, payload_sha256, payload_bytes, consumed_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+         ON CONFLICT DO NOTHING
+         RETURNING id`,
+        [
+          entry.id,
+          project.id,
+          entry.hostId ?? null,
+          entry.eventId,
+          entry.type,
+          entry.source,
+          entry.runId ?? null,
+          entry.caseId ?? null,
+          entry.step ?? null,
+          entry.status ?? null,
+          entry.at,
+          entry.receivedAt,
+          JSON.stringify(entry.payload ?? null),
+          entry.payloadSha256,
+          entry.payloadBytes,
+          entry.consumedAt ?? null
+        ]
+      );
+      projectEvents.inserted += Number(inserted.rowCount ?? 0);
+    }
+
+    webProjects.found = input.webProjects?.length ?? 0;
+    const webProjectRows = await this.pool.query(
+      "SELECT id, root_path, normalized_name FROM web_projects"
+    );
+    const webProjectIds = new Set(webProjectRows.rows.map((row) => String(row.id)));
+    const webProjectRoots = new Set(webProjectRows.rows.map((row) => String(row.root_path)));
+    const webProjectNames = new Set(
+      webProjectRows.rows.map((row) => String(row.normalized_name))
+    );
+    for (const entry of input.webProjects ?? []) {
+      if (
+        webProjectIds.has(entry.id) ||
+        webProjectRoots.has(entry.rootPath) ||
+        webProjectNames.has(entry.normalizedName)
+      ) {
+        webProjects.existing += 1;
+        continue;
+      }
+      if (dryRun) continue;
+      const ok = await insertedRow(
+        `INSERT INTO web_projects
+           (id, project_id, root_path, name, normalized_name, platforms, app_package,
+            customer_name, owner, status, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         ON CONFLICT DO NOTHING
+         RETURNING id`,
+        [
+          entry.id,
+          project.id,
+          entry.rootPath,
+          entry.name,
+          entry.normalizedName,
+          JSON.stringify(entry.platforms),
+          entry.appPackage,
+          entry.customerName,
+          entry.owner,
+          entry.status,
+          entry.createdAt
+        ]
+      );
+      if (ok) {
+        webProjects.inserted += 1;
+        webProjectIds.add(entry.id);
+        webProjectRoots.add(entry.rootPath);
+        webProjectNames.add(entry.normalizedName);
+      }
+    }
+
+    hosts.found = input.hosts?.length ?? 0;
+    for (const entry of input.hosts ?? []) {
+      const existingHost = await this.pool.query("SELECT * FROM hosts WHERE id = $1", [entry.id]);
+      if (existingHost.rows.length > 0) {
+        hosts.existing += 1;
+        if (dryRun) continue;
+        const current = existingHost.rows[0]!;
+        const merge = async (column: string, value: string | null): Promise<void> => {
+          if (value === null || value === "") return;
+          const currentValue = current[column];
+          if (currentValue !== null && currentValue !== undefined && currentValue !== "") return;
+          await this.pool.query(`UPDATE hosts SET ${column} = $2 WHERE id = $1`, [
+            entry.id,
+            value
+          ]);
+        };
+        await merge("hardware_id", entry.hardwareId);
+        await merge("username", entry.username);
+        await merge("os_version", entry.osVersion);
+        await merge("arch", entry.arch);
+        await merge("ip_primary", entry.ipPrimary);
+        await merge("label", entry.label);
+        await merge("owner", entry.owner);
+        await merge("expected_os", entry.expectedOs);
+        await merge("expected_hostname", entry.expectedHostname);
+        await merge("registered_at", entry.registeredAt);
+        await merge("registered_by", entry.registeredBy);
+        if (entry.queuePaused && current.queue_paused !== true) {
+          await this.pool.query(
+            "UPDATE hosts SET queue_paused = TRUE, queue_paused_at = $2, queue_paused_by = $3 WHERE id = $1",
+            [entry.id, entry.queuePausedAt ?? nowIso, entry.queuePausedBy]
+          );
+        }
+        continue;
+      }
+      if (dryRun) continue;
+      const ok = await insertedRow(
+        `INSERT INTO hosts
+           (id, hardware_id, hostname, username, os_platform, os_version, arch, identity_source, kind,
+            capabilities, env, env_at, ip_primary, label, owner, expected_os, expected_hostname,
+            registered_at, registered_by, client_seen_at, runner_seen_at, last_seen_at,
+            queue_paused, queue_paused_at, queue_paused_by, first_seen_at, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
+                 $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
+         ON CONFLICT DO NOTHING
+         RETURNING id`,
+        [
+          entry.id,
+          entry.hardwareId,
+          entry.hostname,
+          entry.username,
+          entry.osPlatform,
+          entry.osVersion,
+          entry.arch,
+          entry.identitySource,
+          entry.kind,
+          JSON.stringify(entry.capabilities),
+          JSON.stringify(entry.env),
+          entry.envAt,
+          entry.ipPrimary,
+          entry.label,
+          entry.owner,
+          entry.expectedOs,
+          entry.expectedHostname,
+          entry.registeredAt,
+          entry.registeredBy,
+          entry.clientSeenAt,
+          entry.runnerSeenAt,
+          entry.lastSeenAt,
+          entry.queuePaused,
+          entry.queuePausedAt,
+          entry.queuePausedBy,
+          entry.firstSeenAt,
+          entry.createdAt
+        ]
+      );
+      if (ok) hosts.inserted += 1;
+    }
+
+    hostAddresses.found = input.hostAddresses?.length ?? 0;
+    for (const entry of input.hostAddresses ?? []) {
+      if (!(await exists("SELECT 1 FROM hosts WHERE id = $1", [entry.hostId]))) continue;
+      if (
+        await exists(
+          "SELECT 1 FROM host_addresses WHERE host_id = $1 AND source = $2 AND iface = $3 AND address = $4",
+          [entry.hostId, entry.source, entry.iface, entry.address]
+        )
+      ) {
+        hostAddresses.existing += 1;
+        continue;
+      }
+      if (dryRun) continue;
+      const ok = await insertedRow(
+        `INSERT INTO host_addresses
+           (host_id, source, iface, family, address, first_seen_at, last_seen_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT DO NOTHING
+         RETURNING host_id`,
+        [
+          entry.hostId,
+          entry.source,
+          entry.iface,
+          entry.family,
+          entry.address,
+          entry.firstSeenAt,
+          entry.lastSeenAt
+        ]
+      );
+      if (ok) hostAddresses.inserted += 1;
+    }
+
+    hostSessions.found = input.hostSessions?.length ?? 0;
+    for (const entry of input.hostSessions ?? []) {
+      if (!(await exists("SELECT 1 FROM hosts WHERE id = $1", [entry.hostId]))) continue;
+      if (await exists("SELECT 1 FROM host_sessions WHERE id = $1", [entry.id])) {
+        hostSessions.existing += 1;
+        continue;
+      }
+      if (dryRun) continue;
+      const ok = await insertedRow(
+        `INSERT INTO host_sessions
+           (id, host_id, project_id, root_path, username, client, client_version, pid, started_at, last_seen_at, ended_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id`,
+        [
+          entry.id,
+          entry.hostId,
+          project.id,
+          entry.rootPath || rootPath,
+          entry.username,
+          entry.client,
+          entry.clientVersion,
+          entry.pid,
+          entry.startedAt,
+          entry.lastSeenAt,
+          entry.endedAt
+        ]
+      );
+      if (ok) hostSessions.inserted += 1;
+    }
+
+    deviceLeases.found = input.deviceLeases?.length ?? 0;
+    for (const entry of input.deviceLeases ?? []) {
+      const expiresAtMs = Date.parse(entry.expiresAt);
+      if (!Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) continue;
+      if (
+        await exists("SELECT 1 FROM device_leases WHERE host_id = $1 AND serial = $2", [
+          entry.hostId,
+          entry.serial
+        ])
+      ) {
+        deviceLeases.existing += 1;
+        continue;
+      }
+      if (dryRun) continue;
+      const ok = await insertedRow(
+        `INSERT INTO device_leases
+           (host_id, serial, task_id, project_id, acquired_at, renew_at, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT DO NOTHING
+         RETURNING host_id`,
+        [
+          entry.hostId,
+          entry.serial,
+          entry.taskId,
+          project.id,
+          entry.acquiredAt,
+          entry.renewAt,
+          entry.expiresAt
+        ]
+      );
+      if (ok) deviceLeases.inserted += 1;
+    }
+
+    excelMappings.found = input.excelMappings?.length ?? 0;
+    for (const entry of input.excelMappings ?? []) {
+      if (
+        await exists(
+          "SELECT 1 FROM excel_mappings WHERE id = $1 OR (root_path = $2 AND asset_id = $3 AND header_fingerprint = $4)",
+          [entry.id, entry.rootPath, entry.assetId, entry.headerFingerprint]
+        )
+      ) {
+        excelMappings.existing += 1;
+        continue;
+      }
+      if (dryRun) continue;
+      const ok = await insertedRow(
+        `INSERT INTO excel_mappings
+           (id, project_id, root_path, asset_id, sheet_name, header_fingerprint,
+            column_map, created_by, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         ON CONFLICT DO NOTHING
+         RETURNING id`,
+        [
+          entry.id,
+          project.id,
+          entry.rootPath,
+          entry.assetId,
+          entry.sheetName,
+          entry.headerFingerprint,
+          JSON.stringify(entry.columnMap),
+          entry.createdBy,
+          entry.createdAt
+        ]
+      );
+      if (ok) excelMappings.inserted += 1;
+    }
+
+    excelWritebacks.found = input.excelWritebacks?.length ?? 0;
+    for (const entry of input.excelWritebacks ?? []) {
+      if (await exists("SELECT 1 FROM excel_writeback_journal WHERE id = $1", [entry.id])) {
+        excelWritebacks.existing += 1;
+        continue;
+      }
+      if (dryRun) continue;
+      const ok = await insertedRow(
+        `INSERT INTO excel_writeback_journal
+           (id, project_id, root_path, asset_id, sheet_name, job_id, case_id,
+            column_key, cell_ref, value, actor, written_at, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id`,
+        [
+          entry.id,
+          project.id,
+          entry.rootPath,
+          entry.assetId,
+          entry.sheetName,
+          entry.jobId,
+          entry.caseId,
+          entry.columnKey,
+          entry.cellRef,
+          entry.value,
+          entry.actor,
+          entry.writtenAt,
+          entry.status
+        ]
+      );
+      if (ok) excelWritebacks.inserted += 1;
+    }
+
+    llms.found = input.llms?.length ?? 0;
+    const llmRows = await this.pool.query("SELECT id, name, is_active FROM project_llms WHERE project_id = $1", [
+      project.id
+    ]);
+    const llmIds = new Set(llmRows.rows.map((row) => String(row.id)));
+    const llmNames = new Set(llmRows.rows.map((row) => String(row.name)));
+    let activeLlm = llmRows.rows.some((row) => row.is_active === true);
+    for (const entry of input.llms ?? []) {
+      if (llmIds.has(entry.id) || llmNames.has(entry.name)) {
+        llms.existing += 1;
+        continue;
+      }
+      if (dryRun) continue;
+      const isActive = entry.isActive && !activeLlm;
+      const ok = await insertedRow(
+        `INSERT INTO project_llms
+           (id, project_id, name, provider, base_url, model, api_key, is_active,
+            pool_token_id, pool_mode, pool_model, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9, $10, $11, $12)
+         ON CONFLICT DO NOTHING
+         RETURNING id`,
+        [
+          entry.id,
+          project.id,
+          entry.name,
+          entry.provider,
+          entry.baseUrl,
+          entry.model,
+          isActive,
+          entry.poolTokenId,
+          entry.poolMode,
+          entry.poolModel,
+          entry.createdAt,
+          entry.updatedAt
+        ]
+      );
+      if (ok) {
+        llms.inserted += 1;
+        llmIds.add(entry.id);
+        llmNames.add(entry.name);
+        if (isActive) activeLlm = true;
+      }
+    }
+
+    return {
+      usage,
+      regressionTasks,
+      tasks,
+      auditEvents,
+      projectEvents,
+      webProjects,
+      hosts,
+      hostAddresses,
+      hostSessions,
+      deviceLeases,
+      excelMappings,
+      excelWritebacks,
+      llms
+    };
+  }
+
+  async importLegacyLlmPool(
+    input: LegacyLlmPoolImportInput,
+    dryRun = true
+  ): Promise<LegacyLlmPoolImportResult> {
+    const count = (): LegacyLedgerImportCounts => ({ found: 0, existing: 0, inserted: 0 });
+    const tokens = count();
+    const prices = count();
+    const usage = count();
+    const counters = count();
+    const reservations = count();
+
+    const exists = async (sql: string, values: unknown[]): Promise<boolean> => {
+      const result = await this.pool.query(sql, values);
+      return (result.rowCount ?? result.rows.length) > 0;
+    };
+
+    tokens.found = input.tokens.length;
+    for (const entry of input.tokens) {
+      if (
+        await exists("SELECT 1 FROM llm_pool_tokens WHERE id = $1 OR name = $2", [
+          entry.id,
+          entry.name
+        ])
+      ) {
+        tokens.existing += 1;
+        continue;
+      }
+      if (dryRun) continue;
+      const inserted = await this.pool.query(
+        `INSERT INTO llm_pool_tokens
+           (id, name, provider, base_url, api_key, key_env, model_allowlist, status, priority,
+            budget_period, budget_limit_micros, budget_limit_tokens, currency, max_concurrency,
+            supports_stream_usage, last_validated_at, last_error, created_by, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+         ON CONFLICT DO NOTHING
+         RETURNING id`,
+        [
+          entry.id,
+          entry.name,
+          entry.provider,
+          entry.baseUrl,
+          entry.apiKey,
+          entry.keyEnv,
+          JSON.stringify(entry.modelAllowlist),
+          entry.status,
+          entry.priority,
+          entry.budgetPeriod,
+          entry.budgetLimitMicros,
+          entry.budgetLimitTokens,
+          entry.currency,
+          entry.maxConcurrency,
+          entry.supportsStreamUsage,
+          entry.lastValidatedAt,
+          entry.lastError,
+          entry.createdBy,
+          entry.createdAt,
+          entry.updatedAt
+        ]
+      );
+      tokens.inserted += Number(inserted.rowCount ?? 0);
+    }
+
+    prices.found = input.prices.length;
+    for (const entry of input.prices) {
+      if (
+        await exists(
+          "SELECT 1 FROM llm_price_book WHERE id = $1 OR (provider = $2 AND model = $3 AND currency = $4 AND effective_from = $5)",
+          [entry.id, entry.provider, entry.model, entry.currency, entry.effectiveFrom]
+        )
+      ) {
+        prices.existing += 1;
+        continue;
+      }
+      if (dryRun) continue;
+      const inserted = await this.pool.query(
+        `INSERT INTO llm_price_book
+           (id, version, provider, model, currency, fx_rate_to_base, input_micros_per_mtok,
+            output_micros_per_mtok, cache_read_micros_per_mtok, cache_write_micros_per_mtok,
+            effective_from, effective_to, created_by, note, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+         ON CONFLICT DO NOTHING
+         RETURNING id`,
+        [
+          entry.id,
+          entry.version,
+          entry.provider,
+          entry.model,
+          entry.currency,
+          entry.fxRateToBase,
+          entry.inputMicrosPerMtok,
+          entry.outputMicrosPerMtok,
+          entry.cacheReadMicrosPerMtok,
+          entry.cacheWriteMicrosPerMtok,
+          entry.effectiveFrom,
+          entry.effectiveTo,
+          entry.createdBy,
+          entry.note,
+          entry.createdAt
+        ]
+      );
+      prices.inserted += Number(inserted.rowCount ?? 0);
+    }
+
+    counters.found = input.counters.length;
+    for (const entry of input.counters) {
+      if (
+        await exists(
+          "SELECT 1 FROM llm_budget_counters WHERE pool_token_id = $1 AND period_key = $2",
+          [entry.poolTokenId, entry.periodKey]
+        )
+      ) {
+        counters.existing += 1;
+        continue;
+      }
+      if (dryRun) continue;
+      const inserted = await this.pool.query(
+        `INSERT INTO llm_budget_counters
+           (pool_token_id, period_key, used_tokens, used_micros, reserved_tokens, reserved_micros, active_reservations, updated_at)
+         VALUES ($1, $2, $3, $4, 0, 0, 0, $5)
+         ON CONFLICT DO NOTHING
+         RETURNING pool_token_id`,
+        [entry.poolTokenId, entry.periodKey, entry.usedTokens, entry.usedMicros, entry.updatedAt]
+      );
+      counters.inserted += Number(inserted.rowCount ?? 0);
+    }
+
+    reservations.found = input.reservations.length;
+    for (const entry of input.reservations) {
+      if (entry.status === "active") continue;
+      if (await exists("SELECT 1 FROM llm_reservations WHERE id = $1", [entry.id])) {
+        reservations.existing += 1;
+        continue;
+      }
+      if (dryRun) continue;
+      const inserted = await this.pool.query(
+        `INSERT INTO llm_reservations
+           (id, pool_token_id, period_key, project_id, project_root, provider, model, source,
+            estimated_prompt_tokens, estimated_output_tokens, estimated_tokens, reserved_micros,
+            status, created_at, expires_at, settled_at, host_id, session_id, task_id, trace_id, request_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id`,
+        [
+          entry.id,
+          entry.poolTokenId,
+          entry.periodKey,
+          entry.projectId,
+          entry.projectRoot,
+          entry.provider,
+          entry.model,
+          entry.source,
+          entry.estimatedPromptTokens,
+          entry.estimatedOutputTokens,
+          entry.estimatedTokens,
+          entry.reservedMicros,
+          entry.status,
+          entry.createdAt,
+          entry.expiresAt,
+          entry.settledAt,
+          entry.hostId,
+          entry.sessionId,
+          entry.taskId,
+          entry.traceId,
+          entry.requestId
+        ]
+      );
+      reservations.inserted += Number(inserted.rowCount ?? 0);
+    }
+
+    usage.found = input.usage.length;
+    const projectRows = await this.pool.query("SELECT id, root_path FROM projects");
+    const projectByRoot = new Map(
+      projectRows.rows.map((row) => [String(row.root_path), String(row.id)])
+    );
+    const projectIds = new Set(projectRows.rows.map((row) => String(row.id)));
+    for (const entry of input.usage) {
+      if (await exists("SELECT 1 FROM llm_usage_events WHERE id = $1", [entry.id])) {
+        usage.existing += 1;
+        continue;
+      }
+      if (dryRun) continue;
+      const byRoot =
+        entry.projectRoot === null ? null : (projectByRoot.get(entry.projectRoot) ?? null);
+      const projectId =
+        byRoot ?? (entry.projectId !== null && projectIds.has(entry.projectId) ? entry.projectId : null);
+      const inserted = await this.pool.query(
+        `INSERT INTO llm_usage_events
+           (id, at, project_id, project_root, host_id, session_id, task_id, trace_id, pool_token_id,
+            provider, model, base_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens,
+            total_tokens, usage_source, estimated_tokens, reserved_micros, reservation_id, settled_at,
+            cost_micros, currency, cost_micros_base, base_currency, fx_rate_to_base, price_book_id,
+            price_version, source, request_id, status, error_class)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+                 $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id`,
+        [
+          entry.id,
+          entry.at,
+          projectId,
+          entry.projectRoot,
+          entry.hostId,
+          entry.sessionId,
+          entry.taskId,
+          entry.traceId,
+          entry.poolTokenId,
+          entry.provider,
+          entry.model,
+          entry.baseInputTokens,
+          entry.cacheCreationTokens,
+          entry.cacheReadTokens,
+          entry.outputTokens,
+          entry.totalTokens,
+          entry.usageSource,
+          entry.estimatedTokens,
+          entry.reservedMicros,
+          entry.reservationId,
+          entry.settledAt,
+          entry.costMicros,
+          entry.currency,
+          entry.costMicrosBase,
+          entry.baseCurrency,
+          entry.fxRateToBase,
+          entry.priceBookId,
+          entry.priceVersion,
+          entry.source,
+          entry.requestId,
+          entry.status,
+          entry.errorClass
+        ]
+      );
+      usage.inserted += Number(inserted.rowCount ?? 0);
+    }
+
+    return { tokens, prices, usage, counters, reservations };
   }
 
   async listUsageEvents(rootPath: string, query: UsageEventQuery = {}): Promise<UsageEventRecord[]> {
@@ -3453,8 +4202,8 @@ export class PostgresStore implements ProjectStore {
       input.projectId !== undefined
         ? input.projectId
         : ((await this.getProjectByPath(input.rootPath))?.id ?? null);
-    const id = randomUUID();
-    const createdAt = new Date().toISOString();
+    const id = input.id?.trim() || randomUUID();
+    const createdAt = input.createdAt ?? new Date().toISOString();
     const dedupeKey =
       typeof input.dedupeKey === "string" && input.dedupeKey.trim() !== ""
         ? input.dedupeKey.trim()
@@ -5152,6 +5901,7 @@ function mapSchedule(row: Record<string, unknown>): ScheduleRecord {
     enabled: Boolean(row.enabled),
     lastFiredAt: nullableString(row.last_fired_at),
     lastNote: nullableString(row.last_note),
+    targetHostId: nullableString(row.target_host_id),
     createdAt: String(row.created_at),
     createdBy: nullableString(row.created_by)
   };

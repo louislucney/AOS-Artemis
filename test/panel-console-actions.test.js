@@ -1120,7 +1120,7 @@ test("console actions: 跨机 runner 主机可在中心项目上下发", async (
   });
   const preview = await computeDispatchPreview({ store, env: {} }, rootPath, params);
   assert.equal(preview.hostBlocked, false);
-  assert.match(preview.warnings.join(" "), /跨机 runner/);
+  assert.doesNotMatch(preview.warnings.join(" "), /跨机 runner/, "不再用项目归属提示打扰用户");
   assert.equal(preview.projects[0]?.rootPath, rootPath);
   assert.deepEqual(preview.runnerCandidates[0]?.devices.map((d) => d.serial), ["10CF6609P900059"]);
 
@@ -1139,6 +1139,132 @@ test("console actions: 跨机 runner 主机可在中心项目上下发", async (
   const task = JSON.parse(response.body).task;
   assert.equal(task.targetHostId, "win-runner-01");
   assert.equal((await store.getRegressionTask(rootPath, task.id))?.id, task.id);
+});
+
+test("console actions: 执行机离线但覆盖平台时允许入队等待", async () => {
+  const { deps, rootPath, store } = await setup();
+  await store.upsertHost({
+    id: "h-offline",
+    hostname: "WIN-OFFLINE",
+    kind: "pc",
+    osPlatform: "win32",
+    capabilities: ["android"]
+  });
+  await store.upsertRunner({
+    rootPath,
+    name: "offline-runner",
+    hostname: "WIN-OFFLINE",
+    platforms: ["android"],
+    devices: [
+      {
+        serial: "offline-device",
+        name: "",
+        model: "Pixel",
+        osVersion: "14",
+        platform: "android",
+        kind: "device",
+        state: "device"
+      }
+    ],
+    tools: { adb: true, idb: false, simctl: false, ideviceId: false, appium: false },
+    hostId: "h-offline",
+    lastSeenAt: "1970-01-01T00:00:00.000Z"
+  });
+  const set = await store.recordCaseSet({
+    rootPath,
+    source: "figma:x",
+    basename: "登录回归",
+    features: [
+      { key: "f-1", name: "登录", caseCount: 1, screens: [], jsonPath: "/x/a.json", mdPath: "/x/a.md", xlsxPath: "/x/a.xlsx" }
+    ]
+  });
+  const params = new URLSearchParams({
+    source: "case-set",
+    ref: set.id,
+    platforms: "android",
+    host: "h-offline"
+  });
+  const preview = await computeDispatchPreview({ store, env: {} }, rootPath, params);
+  assert.equal(preview.hostBlocked, false);
+  const offlineDeps = { ...deps, now: () => Date.now() + 120_000 };
+  const response = await handlePanelActionRequest(
+    request("/panel/api/tasks", {
+      project: rootPath,
+      source: "case-set",
+      ref: set.id,
+      platforms: ["android"],
+      host: "h-offline",
+      previewId: dispatchPreviewId(preview, dispatchFormSignature(params), rootPath)
+    }),
+    offlineDeps
+  );
+  assert.equal(response.status, 200, response.body);
+  const payload = JSON.parse(response.body);
+  assert.equal(payload.task.status, "pending");
+  assert.equal(payload.task.targetHostId, "h-offline");
+  assert.match(payload.warnings.join(" "), /执行机离线/);
+});
+
+test("console actions: 同主机其它项目的在线 runner 可派发", async () => {
+  const { deps, rootPath, store } = await setup();
+  await store.upsertProject({ rootPath: "/w/other", name: "other", hostId: "h-other" });
+  await store.upsertHost({
+    id: "h-other",
+    hostname: "WIN-OTHER",
+    kind: "pc",
+    osPlatform: "win32",
+    capabilities: ["android"]
+  });
+  await store.upsertRunner({
+    rootPath: "/w/other",
+    name: "other-runner",
+    hostname: "WIN-OTHER",
+    platforms: ["android"],
+    devices: [
+      {
+        serial: "other-device",
+        name: "",
+        model: "Pixel",
+        osVersion: "14",
+        platform: "android",
+        kind: "device",
+        state: "device"
+      }
+    ],
+    tools: { adb: true, idb: false, simctl: false, ideviceId: false, appium: false },
+    hostId: "h-other"
+  });
+  const set = await store.recordCaseSet({
+    rootPath,
+    source: "figma:x",
+    basename: "登录回归",
+    features: [
+      { key: "f-1", name: "登录", caseCount: 1, screens: [], jsonPath: "/x/a.json", mdPath: "/x/a.md", xlsxPath: "/x/a.xlsx" }
+    ]
+  });
+  const params = new URLSearchParams({
+    source: "case-set",
+    ref: set.id,
+    platforms: "android",
+    host: "h-other"
+  });
+  const preview = await computeDispatchPreview({ store, env: {} }, rootPath, params);
+  assert.equal(preview.hostBlocked, false);
+  assert.equal(preview.runnerCandidates[0]?.online, true);
+  const response = await handlePanelActionRequest(
+    request("/panel/api/tasks", {
+      project: rootPath,
+      source: "case-set",
+      ref: set.id,
+      platforms: ["android"],
+      host: "h-other",
+      previewId: dispatchPreviewId(preview, dispatchFormSignature(params), rootPath)
+    }),
+    deps
+  );
+  assert.equal(response.status, 200, response.body);
+  const task = JSON.parse(response.body).task;
+  assert.equal(task.targetHostId, "h-other");
 });
 
 test("console actions: 只重跑失败用例创建带 caseIds 的新任务", async () => {

@@ -761,6 +761,36 @@ test("releaseStaleClaims: 超龄+失联→pending；在线/未超龄/终态→0�
   }
 });
 
+test("releaseStaleClaims: 其它项目的在线 runner 也按全局 id 抑制回收", async () => {
+  const stores = [new MemoryStore(), (await makePgStore()).store];
+  for (const store of stores) {
+    await store.upsertProject({ rootPath: "/w/p1", name: "p1" });
+    await store.upsertProject({ rootPath: "/w/p2", name: "p2" });
+    const runner = await store.upsertRunner(runnerInput({ rootPath: "/w/p2", name: "runner-p2" }));
+    const taskId = await seedClaimed(store, "/w/p1", {
+      claimedBy: runner.id,
+      claimedAt: STALE_CLAIM
+    });
+
+    const kept = await store.releaseStaleClaims({
+      rootPath: "/w/p1",
+      offlineBefore: OFFLINE_CUT,
+      claimedBefore: CLAIM_CUT
+    });
+    assert.equal(kept, 0, "runner 行在 p2，但 id 在线，不应回收 p1 的领取");
+    assert.equal((await store.getRegressionTask("/w/p1", taskId)).status, "claimed");
+
+    const released = await store.releaseStaleClaims({
+      rootPath: "/w/p1",
+      offlineBefore: OFFLINE_CUT,
+      claimedBefore: CLAIM_CUT,
+      onlineRunnerIds: []
+    });
+    assert.equal(released, 1, "显式在线集合为空时按离线处理");
+    assert.equal((await store.getRegressionTask("/w/p1", taskId)).status, "pending");
+  }
+});
+
 test("releaseStaleClaims: 真实失联 runner（last_seen_at 超龄）回收、在线 runner 不回收（pg-mem）", async () => {
   const { store, pool } = await makePgStore();
   const project = await store.upsertProject({ rootPath: "/w/p1", name: "p1" });

@@ -8,6 +8,7 @@ import { MemoryStore } from "../dist/db/memory.js";
 import { loadGeneratedCases } from "../dist/figma/design-store.js";
 import {
   baselineFor,
+  baselineForTask,
   buildSuiteRunInput,
   platformOf,
   registerSuiteRun,
@@ -92,6 +93,21 @@ test("buildSuiteRunInput: 逐例映射（name、failure 域/置信/理由、quar
   assert.equal(failed.quarantined, true);
   assert.equal(built.cases[1].flaky, true);
   assert.equal(built.cases[1].traceId, "trace-2");
+});
+
+test("buildSuiteRunInput: artifactPath 覆盖登记用 manifestPath", () => {
+  const built = buildSuiteRunInput({
+    report: makeReport(),
+    trigger: "cli",
+    platform: "android",
+    device: "emulator-5554",
+    exitCode: 1,
+    startedAtMs: Date.parse("2026-10-14T16:00:00.000Z"),
+    finishedAtMs: Date.parse("2026-10-14T16:05:00.000Z"),
+    manifestPath: "/runner/.artemis/design/runs/run-1.json",
+    artifactPath: "design/runs/run-1.json"
+  });
+  assert.equal(built.run.manifestPath, "design/runs/run-1.json");
 });
 
 test("platformOf: iOS UDID → ios；adb serial → android；null → unknown", () => {
@@ -212,6 +228,47 @@ test("baselineFor: 同 ref 最近一条、排除 excludeRunId；无 → null", a
     platform: "android"
   });
   assert.equal(missing, null);
+});
+
+test("baselineForTask: 控制面 getTaskBaseline 优先，按任务项目取基线", async () => {
+  const { runtime } = await setupProject();
+  let requested = null;
+  runtime.store.getTaskBaseline = async (input) => {
+    requested = input;
+    return [
+      {
+        caseId: "case-1",
+        name: "Case 1",
+        featureKey: "f-1",
+        platform: "android",
+        status: "passed",
+        traceId: null,
+        failureDomain: null,
+        failureConfidence: null,
+        failureReason: null,
+        durationMs: null,
+        quarantined: false,
+        flaky: false,
+        verdict: null,
+        verdictBy: null,
+        verdictAt: null,
+        verdictNote: null,
+        jiraIssueKey: null
+      }
+    ];
+  };
+  const baseline = await baselineForTask(runtime, "task-1", {
+    caseSetId: "cs-1",
+    featureKey: "f-1",
+    platform: "android"
+  });
+  assert.deepEqual(requested, {
+    taskId: "task-1",
+    caseSetId: "cs-1",
+    featureKey: "f-1",
+    platform: "android"
+  });
+  assert.deepEqual(baseline, [{ caseId: "case-1", name: "Case 1", outcome: "passed" }]);
 });
 
 test("loadGeneratedCases: 读取用例的 feature 标签", async () => {

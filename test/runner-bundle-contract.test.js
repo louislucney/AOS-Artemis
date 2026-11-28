@@ -120,6 +120,26 @@ test("runner bundle contract: configure must not ask for a center project path",
   assert.ok(result.errors.some((error) => error.includes("中心项目路径")));
 });
 
+test("runner bundle contract: configure 不能默认 127.0.0.1/localhost/0.0.0.0", () => {
+  for (const url of [
+    "http://127.0.0.1:8765",
+    "http://localhost:8765",
+    "http://0.0.0.0:8765"
+  ]) {
+    const files = validWinFiles();
+    files.set(
+      "configure.cmd",
+      `${files.get("configure.cmd")}\r\nset "DEFAULT_URL=${url}"\r\n`
+    );
+    const result = checkBundleFiles(files, "win32");
+    assert.equal(result.ok, false, url);
+    assert.ok(
+      result.errors.some((error) => error.includes("回环")),
+      result.errors.join("\n")
+    );
+  }
+});
+
 test("runner bundle contract: setup must set center LLM and pen skip flags", () => {
   const files = validWinFiles();
   files.set("setup.cmd", "node dist\\cli.js doctor --install-deps\r\n");

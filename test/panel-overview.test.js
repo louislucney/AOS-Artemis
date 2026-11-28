@@ -663,6 +663,107 @@ test("panel detail: buildPanelTaskDetail（引用解析/设备运行/对比/跨�
   assert.equal(await buildPanelTaskDetail(deps, dir, "task-nope"), null);
 });
 
+test("panel detail: 跨项目任务按 claimedBy 找到其它项目的 runner 与证据基址", async () => {
+  const store = await makePgStore();
+  const repo = makeReadyRepo();
+  const dirA = makeTempProject({ config: baseConfig(), dotenv: COMPLETE_DOTENV });
+  const dirB = makeTempProject({ config: baseConfig(), dotenv: COMPLETE_DOTENV });
+  await store.upsertProject({ rootPath: dirA, name: "runner-a", hostId: "other-host" });
+  await store.upsertProject({ rootPath: dirB, name: "task-b", hostId: "other-host" });
+  const runner = await store.upsertRunner({
+    rootPath: dirA,
+    name: "win-runner-01",
+    hostname: "WIN-01",
+    hostId: "host-win",
+    platforms: ["android"],
+    devices: [],
+    tools: { adb: true, idb: false, simctl: false, ideviceId: false, appium: false },
+    artifactBaseUrl: "http://win-01:8770"
+  });
+  const task = await store.createRegressionTask({
+    rootPath: dirB,
+    refs: [],
+    platforms: ["android"],
+    baseline: "latest",
+    targetHostId: "host-win"
+  });
+  await store.claimRegressionTask({
+    rootPath: dirB,
+    runnerId: runner.id,
+    platforms: ["android"],
+    capabilities: ["android"],
+    hostId: "host-win",
+    instanceId: "inst-win"
+  });
+  const manifestPath = "design/runs/run-cross.json";
+  await store.recordSuiteRun({
+    rootPath: dirB,
+    createdAt: "2026-11-25T10:05:00.000Z",
+    run: {
+      trigger: "task",
+      regressionTaskId: task.id,
+      caseSetId: null,
+      featureKey: null,
+      featureName: null,
+      platform: "android",
+      device: "emulator-5554",
+      appVersion: null,
+      status: "failed",
+      startedAt: "2026-11-25T10:00:00.000Z",
+      finishedAt: "2026-11-25T10:05:00.000Z",
+      total: 1,
+      passed: 0,
+      failed: 1,
+      flaky: 0,
+      quarantined: 0,
+      failureDomains: { "应用缺陷": 1 },
+      gateResult: "fail",
+      exitCode: 1,
+      manifestPath,
+      comparison: null
+    },
+    cases: [
+      {
+        caseId: "case-cross",
+        name: "Case Cross",
+        featureKey: null,
+        platform: "android",
+        status: "failed",
+        traceId: "trace-cross",
+        failureDomain: "应用缺陷",
+        failureConfidence: "high",
+        failureReason: "crash",
+        durationMs: null,
+        quarantined: false,
+        flaky: false,
+        verdict: null,
+        verdictBy: null,
+        verdictAt: null,
+        verdictNote: null
+      }
+    ]
+  });
+
+  const deps = { store, serviceRepo: repo, buildStale: false, env: {} };
+  const detail = await buildPanelTaskDetail(deps, dirB, task.id);
+  assert.equal(detail?.runner?.id, runner.id, "跨项目 runner 仍能解析为领取方");
+  assert.equal(detail?.runner?.name, "win-runner-01");
+  assert.equal(detail?.runtime.runnerName, "win-runner-01");
+  assert.equal(
+    detail?.runs[0].artifacts.manifestUrl,
+    "http://win-01:8770/artifact/design/runs/run-cross.json",
+    "清单链接使用跨项目 runner 的产物基址"
+  );
+
+  const queue = await buildPanelReviewQueue(deps, dirB);
+  assert.equal(queue.items.length, 1);
+  assert.equal(
+    queue.items[0].evidenceUrl,
+    "http://win-01:8770/artifact/traces/trace-cross",
+    "复核证据链接同样使用跨项目 runner 基址"
+  );
+});
+
 test("panel detail: 运行资料（应用/安装包版本、执行机版本、设备 OS）", async () => {
   const store = await makePgStore();
   const repo = makeReadyRepo();
@@ -1060,6 +1161,16 @@ test("artifactUrl: 相对 .artemis 分段编码；越界/无基址/null → null
     `http://mac:8770/artifact/design/${encodeURIComponent("中文")}/1.png`
   );
   assert.equal(artifactUrl("http://mac:8770", "/proj", "/proj/.artemis"), "http://mac:8770/artifact/");
+  assert.equal(
+    artifactUrl("http://mac:8770", "/task", "design/runs/run-1.json"),
+    "http://mac:8770/artifact/design/runs/run-1.json",
+    "跨项目 runner 的 .artemis 相对路径"
+  );
+  assert.equal(
+    artifactUrl("http://mac:8770", "/task", "../escape.json"),
+    null,
+    "相对路径越界拒绝"
+  );
   assert.equal(artifactUrl("http://mac:8770", "/proj", "/proj/secret.txt"), null, "越界拒绝");
   assert.equal(
     artifactUrl("http://mac:8770", "/proj", "/proj/.artemis-old/x"),

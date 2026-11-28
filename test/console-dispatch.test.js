@@ -103,6 +103,127 @@ test("computeDispatchPreview: runner 在线按 TTL（默认 90s）而非固定 5
   assert.equal(relaxed.runnerCandidates[0].online, true, "TTL 可配后仍在线");
 });
 
+test("renderDispatchPage: 选中主机的执行机失联时不再声称设备可用", async () => {
+  const store = new MemoryStore();
+  await store.upsertProject({ rootPath: ROOT, name: "p", hostId: "h-mac" });
+  await store.upsertHost({ id: "h-mac", hostname: "Mac.lan" });
+  await store.upsertHost({ id: "h-win", hostname: "WIN-Runner" });
+  await store.upsertRunner({
+    rootPath: ROOT,
+    name: "win-runner-01",
+    hostname: "WIN-Runner",
+    platforms: ["android"],
+    devices: [
+      {
+        serial: "10CF6609P900059",
+        name: "",
+        model: "V2453A",
+        osVersion: "14",
+        platform: "android",
+        kind: "device",
+        state: "device"
+      }
+    ],
+    tools: { adb: true, idb: false, simctl: false, ideviceId: false, appium: false },
+    hostId: "h-win"
+  });
+  const params = new URLSearchParams({ host: "h-win", platforms: "android" });
+  const preview = await computeDispatchPreview(
+    { store, env: {}, now: () => Date.now() + 120_000 },
+    ROOT,
+    params
+  );
+  assert.equal(preview.runnerCandidates[0]?.online, false, "执行机已失联");
+  const signature = dispatchFormSignature(params);
+  const html = renderDispatchPage({
+    rootPath: ROOT,
+    rootLabel: "p",
+    preview,
+    previewId: dispatchPreviewId(preview, signature, ROOT),
+    formSignature: signature,
+    query: Object.fromEntries(params)
+  });
+  assert.doesNotMatch(html, /执行机候选/, "已选主机后不再展示候选列表");
+  assert.match(html, /执行机：[\s\S]{0,120}失联/);
+  assert.doesNotMatch(html, /执行机当前可用/, "失联执行机不展示可用设备");
+  assert.doesNotMatch(html, /10CF6609P900059/, "失联设备的序列号不出现在可用设备文案");
+  assert.match(html, /设备：执行机离线/);
+});
+
+test("renderDispatchPage: 选中主机无执行机时不展示其他主机的执行机", async () => {
+  const store = new MemoryStore();
+  await store.upsertProject({ rootPath: ROOT, name: "p", hostId: "h-mac" });
+  await store.upsertHost({ id: "h-mac", hostname: "Mac.lan" });
+  await store.upsertHost({ id: "h-win", hostname: "WIN-Runner" });
+  await store.upsertRunner({
+    rootPath: ROOT,
+    name: "win-runner-01",
+    hostname: "WIN-Runner",
+    platforms: ["android"],
+    devices: [],
+    tools: { adb: true, idb: false, simctl: false, ideviceId: false, appium: false },
+    hostId: "h-win"
+  });
+  const params = new URLSearchParams({ host: "h-mac", platforms: "android" });
+  const preview = await computeDispatchPreview({ store, env: {} }, ROOT, params);
+  const signature = dispatchFormSignature(params);
+  const html = renderDispatchPage({
+    rootPath: ROOT,
+    rootLabel: "p",
+    preview,
+    previewId: dispatchPreviewId(preview, signature, ROOT),
+    formSignature: signature,
+    query: Object.fromEntries(params)
+  });
+  assert.match(html, /执行机：该主机尚未上报执行机/);
+  assert.doesNotMatch(html, /win-runner-01/, "不把其他主机的执行机挂到当前主机");
+  assert.match(html, /设备：等待执行机接入后上报/);
+});
+
+test("renderDispatchPage: 同主机其它项目的在线 runner 仍视为在线", async () => {
+  const store = new MemoryStore();
+  await store.upsertProject({ rootPath: ROOT, name: "p", hostId: "h-mac" });
+  await store.upsertProject({ rootPath: "/w/other", name: "other", hostId: "h-win" });
+  await store.upsertHost({ id: "h-mac", hostname: "Mac.lan" });
+  await store.upsertHost({ id: "h-win", hostname: "WIN-Runner" });
+  await store.upsertRunner({
+    rootPath: "/w/other",
+    name: "win-runner-01",
+    hostname: "WIN-Runner",
+    platforms: ["android"],
+    devices: [
+      {
+        serial: "10CF6609P900059",
+        name: "",
+        model: "V2453A",
+        osVersion: "14",
+        platform: "android",
+        kind: "device",
+        state: "device"
+      }
+    ],
+    tools: { adb: true, idb: false, simctl: false, ideviceId: false, appium: false },
+    hostId: "h-win"
+  });
+  const params = new URLSearchParams({ host: "h-win", platforms: "android" });
+  const preview = await computeDispatchPreview({ store, env: {} }, ROOT, params);
+  assert.equal(preview.runnerCandidates.length, 1);
+  assert.equal(preview.runnerCandidates[0]?.online, true);
+  const signature = dispatchFormSignature(params);
+  const html = renderDispatchPage({
+    rootPath: ROOT,
+    rootLabel: "p",
+    preview,
+    previewId: dispatchPreviewId(preview, signature, ROOT),
+    formSignature: signature,
+    query: Object.fromEntries(params)
+  });
+  assert.match(html, /执行机：[\s\S]{0,120}在线/);
+  assert.doesNotMatch(html, /执行机：[\s\S]{0,120}失联/);
+  assert.doesNotMatch(html, /设备：执行机离线/);
+  assert.match(html, /10CF6609P900059/);
+});
+
 test("precheckTask: iOS 仅 darwin，不靠 kind=mac 放行", () => {
   const bad = precheckTask(
     {

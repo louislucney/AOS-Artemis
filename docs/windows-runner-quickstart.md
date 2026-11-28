@@ -66,7 +66,7 @@ AOS_APP_INSTALL_POLICY=always
 启动脚本已固定 `UV_PYTHON=3.12`、`UV_SYSTEM_CERTS=1`。如果 `uv` 仍选 3.13，先 `uv python find 3.12`。如果访问 `pypi.org` 超时，或报 `invalid peer certificate: UnknownIssuer`（公司 TLS 拦截/Zscaler）：
 
 ```powershell
-cd C:\RUNNER\aos-artemis-runner-0.3.34-win32-x64
+cd C:\RUNNER\aos-artemis-runner-0.3.36-win32-x64
 Remove-Item -Recurse -Force .\artemis\.venv
 $env:UV_PYTHON="3.12"
 $env:UV_SYSTEM_CERTS="1"
@@ -82,7 +82,7 @@ $env:UV_INDEX_URL="https://pypi.tuna.tsinghua.edu.cn/simple"
 `依赖已就绪` 只代表 lock 匹配，不代表 venv 能导入。常见原因是旧 `.venv` 不是 Python 3.12（离线依赖按 3.12 打包）或上次安装半途中断：
 
 ```powershell
-cd C:\RUNNER\aos-artemis-runner-0.3.34-win32-x64-offline
+cd C:\RUNNER\aos-artemis-runner-0.3.36-win32-x64-offline
 Remove-Item -Recurse -Force .\artemis\.venv
 .\setup-offline.cmd
 ```
@@ -117,8 +117,9 @@ runner 连不上中心 HTTP，不是设备/LLM 问题。先检查 `project\.env`
 type .\project\.env
 ```
 
-- `MOBILE_TESTING_RUNNER_CONTROL_URL` 不能是 `http://127.0.0.1:8765`（那是 runner 本机）
+- `MOBILE_TESTING_RUNNER_CONTROL_URL` 不能是 `http://127.0.0.1:8765`（那是 runner 本机）；新版 `configure` 已不提供该默认值并会拒绝回环
 - 填中心局域网地址，例如 `http://192.168.1.10:8765`
+- 中心进程需设 `AOS_CENTER_PUBLIC_URL=http://<中心IP>:8765`（反代/隧道/跨机 LLM 代理必需；否则 `/llm` 可能返回回环地址）
 - 在 Windows 上验证：`curl.exe http://<中心IP>:8765/healthz`，返回 `{"ok":true,...}` 才算通
 - 不通时检查同一局域网/VPN、中心以 `--host 0.0.0.0` 启动、中心防火墙放行 8765
 

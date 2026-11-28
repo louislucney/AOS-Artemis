@@ -21,7 +21,7 @@ import {
   writeTaskExecutionPlanForTask
 } from "../../figma/task-execution-plan.js";
 import { leaseTokenMatches } from "./lease-token.js";
-import { writeFileAtomic } from "../../util.js";
+import { errorMessage, logWarn, writeFileAtomic } from "../../util.js";
 import { RunnerControlError } from "./errors.js";
 import { assertLlmProject, resolveCenterLlm } from "./llm-resolver.js";
 
@@ -43,22 +43,6 @@ async function assertProject(
   if (project === null) throw new RunnerControlError("not-found", `项目未登记：${rootPath}`);
   if (project.hostId !== null && project.hostId !== hostId) {
     throw new RunnerControlError("forbidden", `项目不属于主机 ${hostId}`);
-  }
-}
-
-async function assertTaskVisible(
-  store: ProjectStore,
-  rootPath: string,
-  taskId: string,
-  hostId: string
-): Promise<void> {
-  const task = await store.getRegressionTask(rootPath, taskId);
-  if (task === null) throw new RunnerControlError("not-found", `未知任务 ${taskId}`);
-  if (task.targetHostId !== null && task.targetHostId !== hostId) {
-    throw new RunnerControlError("forbidden", `任务 ${taskId} 不属于主机 ${hostId}`);
-  }
-  if (task.claimedHostId !== null && task.claimedHostId !== hostId) {
-    throw new RunnerControlError("forbidden", `任务 ${taskId} 已被其他主机领取`);
   }
 }
 
@@ -106,22 +90,113 @@ export class SuiteControlService {
   private async assertTaskInstance(rootPath: string, taskId: string): Promise<void> {
     const task = await this.store.getRegressionTask(rootPath, taskId);
     if (task === null) throw new RunnerControlError("not-found", `未知任务 ${taskId}`);
+    this.assertTaskInstanceRecord(task);
+  }
+
+  private assertTaskInstanceRecord(task: {
+    id: string;
+    claimedInstanceId: string | null;
+  }): void {
     const claimed = (task.claimedInstanceId ?? "").trim();
     if (claimed !== "" && claimed !== this.instanceId) {
       throw new RunnerControlError(
         "instance-mismatch",
-        `任务 ${taskId} 已绑定执行实例 ${claimed}，当前实例 ${this.instanceId || "（缺失）"} 不能写入`
+        `任务 ${task.id} 已绑定执行实例 ${claimed}，当前实例 ${this.instanceId || "（缺失）"} 不能写入`
       );
     }
   }
 
+  private async listProjectsSafe(): Promise<Awaited<ReturnType<ProjectStore["listProjects"]>>> {
+    try {
+      return await this.store.listProjects();
+    } catch (error) {
+      logWarn(`读取项目列表失败：${errorMessage(error)}`);
+      return [];
+    }
+  }
+
+  /** 主机级清扫：runner 行可能注册在别的项目，按全局 id + 心跳汇总在线集合。 */
+  private async collectOnlineRunnerIds(offlineBefore: string): Promise<string[]> {
+    const ids = new Set<string>();
+    const projects = await this.listProjectsSafe();
+    for (const project of projects) {
+      try {
+        const runners = await this.store.listRunners(project.rootPath, 1000);
+        for (const runner of runners) {
+          if (runner.lastSeenAt > offlineBefore) ids.add(runner.id);
+        }
+      } catch (error) {
+        logWarn(`读取执行机失败（${project.rootPath}）：${errorMessage(error)}`);
+      }
+    }
+    return [...ids];
+  }
+
+  private async getTaskSafe(
+    rootPath: string,
+    taskId: string
+  ): Promise<Awaited<ReturnType<ProjectStore["getRegressionTask"]>>> {
+    try {
+      return await this.store.getRegressionTask(rootPath, taskId);
+    } catch (error) {
+      logWarn(`读取任务失败（${rootPath}/${taskId}）：${errorMessage(error)}`);
+      return null;
+    }
+  }
+
+  /** 主机级任务解析：runner 的本地 rootPath 可能属于别的项目；任务以 ID 为准。 */
+  private async findTaskAnywhere(
+    rootPath: string,
+    taskId: string
+  ): Promise<{ rootPath: string; task: Awaited<ReturnType<ProjectStore["getRegressionTask"]>> } | null> {
+    const direct = await this.getTaskSafe(rootPath, taskId);
+    if (direct !== null) return { rootPath, task: direct };
+    const projects = await this.listProjectsSafe();
+    for (const project of projects) {
+      if (path.resolve(project.rootPath) === path.resolve(rootPath)) continue;
+      const task = await this.getTaskSafe(project.rootPath, taskId);
+      if (task !== null) return { rootPath: project.rootPath, task };
+    }
+    return null;
+  }
+
+  private async findTaskById(
+    taskId: string
+  ): Promise<{ rootPath: string; task: NonNullable<Awaited<ReturnType<ProjectStore["getRegressionTask"]>>> } | null> {
+    const projects = await this.listProjectsSafe();
+    for (const project of projects) {
+      const task = await this.getTaskSafe(project.rootPath, taskId);
+      if (task !== null) return { rootPath: project.rootPath, task };
+    }
+    return null;
+  }
+
+  private async resolveTaskForRunner(
+    rootPath: string,
+    taskId: string
+  ): Promise<{ rootPath: string; task: NonNullable<Awaited<ReturnType<ProjectStore["getRegressionTask"]>>> }> {
+    const found = await this.findTaskAnywhere(rootPath, taskId);
+    if (found === null || found.task === null) {
+      throw new RunnerControlError("not-found", `未知任务 ${taskId}`);
+    }
+    const task = found.task;
+    const foreign = path.resolve(found.rootPath) !== path.resolve(rootPath);
+    if (
+      (task.targetHostId !== null && task.targetHostId !== this.hostId) ||
+      (task.claimedHostId !== null && task.claimedHostId !== this.hostId) ||
+      (foreign && task.targetHostId !== this.hostId)
+    ) {
+      throw new RunnerControlError("forbidden", `任务 ${taskId} 不属于主机 ${this.hostId}`);
+    }
+    return { rootPath: found.rootPath, task };
+  }
+
   async getTaskBundle(args: Record<string, unknown>): Promise<unknown> {
-    const rootPath = requireString(args, "rootPath");
+    const requestedRoot = requireString(args, "rootPath");
     const taskId = requireString(args, "taskId");
-    await this.assertRunnerProject(rootPath, this.hostId);
-    const task = await this.store.getRegressionTask(rootPath, taskId);
-    if (task === null) return null;
-    await assertTaskVisible(this.store, rootPath, taskId, this.hostId);
+    const resolved = await this.resolveTaskForRunner(requestedRoot, taskId);
+    const rootPath = resolved.rootPath;
+    const task = resolved.task;
     const [project, caseSets] = await Promise.all([
       this.store.getProjectByPath(rootPath),
       this.store.listCaseSets(rootPath)
@@ -218,9 +293,7 @@ export class SuiteControlService {
   async getTask(args: Record<string, unknown>): Promise<unknown> {
     const rootPath = requireString(args, "rootPath");
     const taskId = requireString(args, "taskId");
-    await this.assertRunnerProject(rootPath, this.hostId);
-    await assertTaskVisible(this.store, rootPath, taskId, this.hostId);
-    return await this.store.getRegressionTask(rootPath, taskId);
+    return (await this.resolveTaskForRunner(rootPath, taskId)).task;
   }
 
   async getTaskApp(args: Record<string, unknown>): Promise<{
@@ -245,13 +318,13 @@ export class SuiteControlService {
     args: Record<string, unknown>,
     kind: "package" | "materials"
   ): Promise<{ filename: string; sha256: string; size: number; filePath: string }> {
-    const rootPath = requireString(args, "rootPath");
+    const requestedRoot = requireString(args, "rootPath");
     const taskId = requireString(args, "taskId");
-    await this.assertRunnerProject(rootPath, this.hostId);
-    await assertTaskVisible(this.store, rootPath, taskId, this.hostId);
-    const task = await this.store.getRegressionTask(rootPath, taskId);
-    const assetId = kind === "package" ? task?.appAssetId : task?.materialsAssetId;
-    if (task === null || assetId === null || assetId === undefined) {
+    const resolved = await this.resolveTaskForRunner(requestedRoot, taskId);
+    const rootPath = resolved.rootPath;
+    const task = resolved.task;
+    const assetId = kind === "package" ? task.appAssetId : task.materialsAssetId;
+    if (assetId === null || assetId === undefined) {
       throw new RunnerControlError(
         "not-found",
         `任务 ${taskId} 未选择${kind === "package" ? "安装包" : "测试资料"}`
@@ -281,21 +354,19 @@ export class SuiteControlService {
   }
 
   async updateTask(args: Record<string, unknown>): Promise<unknown> {
-    const rootPath = requireString(args, "rootPath");
+    const requestedRoot = requireString(args, "rootPath");
     const taskId = requireString(args, "taskId");
-    await this.assertRunnerProject(rootPath, this.hostId);
-    await assertTaskVisible(this.store, rootPath, taskId, this.hostId);
-    await this.assertTaskInstance(rootPath, taskId);
+    const resolved = await this.resolveTaskForRunner(requestedRoot, taskId);
+    this.assertTaskInstanceRecord(resolved.task);
     const patch = requireObject<Parameters<ProjectStore["updateRegressionTask"]>[2]>(args, "patch");
-    return await this.store.updateRegressionTask(rootPath, taskId, patch);
+    return await this.store.updateRegressionTask(resolved.rootPath, taskId, patch);
   }
 
   async uploadEvidence(
     args: Record<string, unknown>
   ): Promise<{ saved: string[]; skipped: string[] }> {
     const input = requireObject<TaskEvidenceUpload>(args, "input");
-    await this.assertRunnerProject(input.rootPath, this.hostId);
-    await assertTaskVisible(this.store, input.rootPath, input.taskId, this.hostId);
+    const resolved = await this.resolveTaskForRunner(input.rootPath, input.taskId);
     if (!/^[A-Za-z0-9._-]+$/.test(input.taskId)) {
       throw new RunnerControlError("invalid-state", "taskId 含非法字符");
     }
@@ -314,7 +385,13 @@ export class SuiteControlService {
       "ax-final.json"
     ]);
     const screenshotName = /^evidence-shot-\d+\.(png|jpe?g)$/i;
-    const dir = path.join(input.rootPath, ".artemis", "remote-evidence", input.taskId, input.traceId);
+    const dir = path.join(
+      resolved.rootPath,
+      ".artemis",
+      "remote-evidence",
+      input.taskId,
+      input.traceId
+    );
     fs.mkdirSync(dir, { recursive: true });
     const priority = (name: string): number =>
       name === "execution-evidence.json"
@@ -343,7 +420,7 @@ export class SuiteControlService {
       total += buffer.length;
       const target = path.join(dir, file.name);
       writeFileAtomic(target, buffer);
-      saved.push(path.relative(input.rootPath, target));
+      saved.push(path.relative(resolved.rootPath, target));
     }
     return { saved, skipped };
   }
@@ -387,9 +464,8 @@ export class SuiteControlService {
       riskLevel?: string;
       cooldownMs?: number;
     }>(args, "input");
-    await this.assertRunnerProject(input.rootPath, this.hostId);
-    await assertTaskVisible(this.store, input.rootPath, input.taskId, this.hostId);
-    await this.assertTaskInstance(input.rootPath, input.taskId);
+    const resolved = await this.resolveTaskForRunner(input.rootPath, input.taskId);
+    this.assertTaskInstanceRecord(resolved.task);
     const resources: DataResource[] = ["email", "phone", "otp", "card", "account"];
     if (!resources.includes(input.resource as DataResource)) {
       throw new RunnerControlError("invalid-state", `未知数据资源：${input.resource}`);
@@ -402,7 +478,7 @@ export class SuiteControlService {
       ? (input.riskLevel as DataRiskLevel)
       : undefined;
     const registry = new DataLeaseRegistry({
-      file: this.dataLeaseFile(input.rootPath),
+      file: this.dataLeaseFile(resolved.rootPath),
       lockTimeoutMs: this.dataLeaseLockTimeout(),
       ...(this.dataLeaseTtl() === undefined ? {} : { leaseTtlMs: this.dataLeaseTtl() })
     });
@@ -427,11 +503,10 @@ export class SuiteControlService {
       taskId: string;
       leaseId: string;
     }>(args, "input");
-    await this.assertRunnerProject(input.rootPath, this.hostId);
-    await assertTaskVisible(this.store, input.rootPath, input.taskId, this.hostId);
-    await this.assertTaskInstance(input.rootPath, input.taskId);
+    const resolved = await this.resolveTaskForRunner(input.rootPath, input.taskId);
+    this.assertTaskInstanceRecord(resolved.task);
     const registry = new DataLeaseRegistry({
-      file: this.dataLeaseFile(input.rootPath),
+      file: this.dataLeaseFile(resolved.rootPath),
       lockTimeoutMs: this.dataLeaseLockTimeout(),
       ...(this.dataLeaseTtl() === undefined ? {} : { leaseTtlMs: this.dataLeaseTtl() })
     });
@@ -456,13 +531,9 @@ export class SuiteControlService {
       taskId: string;
       dialog: unknown;
     }>(args, "input");
-    await this.assertRunnerProject(input.rootPath, this.hostId);
-    const task = await this.store.getRegressionTask(input.rootPath, input.taskId);
-    if (task === null) {
-      throw new RunnerControlError("not-found", `未知任务 ${input.taskId}`);
-    }
-    await assertTaskVisible(this.store, input.rootPath, input.taskId, this.hostId);
-    await this.assertTaskInstance(input.rootPath, input.taskId);
+    const resolved = await this.resolveTaskForRunner(input.rootPath, input.taskId);
+    const task = resolved.task;
+    this.assertTaskInstanceRecord(task);
     const dialog = normalizeStoredSystemDialog(input.dialog);
     if (dialog === null) {
       throw new RunnerControlError("invalid-state", "系统弹窗记录格式非法");
@@ -473,7 +544,7 @@ export class SuiteControlService {
         `系统弹窗平台 ${dialog.platform} 不在任务目标端`
       );
     }
-    return { saved: writeSystemDialog(input.rootPath, input.taskId, dialog) };
+    return { saved: writeSystemDialog(resolved.rootPath, input.taskId, dialog) };
   }
 
   async listCaseSets(args: Record<string, unknown>): Promise<unknown> {
@@ -485,10 +556,13 @@ export class SuiteControlService {
 
   async recordRun(args: Record<string, unknown>): Promise<unknown> {
     const input = requireObject<Parameters<ProjectStore["recordSuiteRun"]>[0]>(args, "input");
-    await this.assertRunnerProject(input.rootPath, this.hostId);
-    if (input.run.regressionTaskId !== null && input.run.regressionTaskId !== "") {
-      await this.assertTaskInstance(input.rootPath, input.run.regressionTaskId);
+    const taskId = input.run.regressionTaskId;
+    if (taskId !== null && taskId !== "") {
+      const resolved = await this.resolveTaskForRunner(input.rootPath, taskId);
+      this.assertTaskInstanceRecord(resolved.task);
+      return await this.store.recordSuiteRun({ ...input, rootPath: resolved.rootPath });
     }
+    await this.assertRunnerProject(input.rootPath, this.hostId);
     return await this.store.recordSuiteRun(input);
   }
 
@@ -508,6 +582,58 @@ export class SuiteControlService {
     const runId = requireString(args, "runId");
     await this.assertRunnerProject(rootPath, this.hostId);
     return await this.store.getSuiteRun(rootPath, runId);
+  }
+
+  /** 跨项目任务的基线：按 taskId 解析任务所属项目，返回最近一条同 ref 运行的 cases。 */
+  async getTaskBaseline(args: Record<string, unknown>): Promise<unknown> {
+    const taskId = requireString(args, "taskId");
+    const found = await this.findTaskById(taskId);
+    if (found === null) throw new RunnerControlError("not-found", `未知任务 ${taskId}`);
+    if (
+      (found.task.targetHostId !== null && found.task.targetHostId !== this.hostId) ||
+      (found.task.claimedHostId !== null && found.task.claimedHostId !== this.hostId)
+    ) {
+      throw new RunnerControlError("forbidden", `任务 ${taskId} 不属于主机 ${this.hostId}`);
+    }
+    const caseSetId =
+      typeof args.caseSetId === "string" && args.caseSetId.trim() !== ""
+        ? args.caseSetId.trim()
+        : null;
+    const featureKey =
+      typeof args.featureKey === "string" && args.featureKey.trim() !== ""
+        ? args.featureKey.trim()
+        : null;
+    const platform = requireString(args, "platform");
+    const limit = typeof args.limit === "number" ? Math.max(1, Math.trunc(args.limit)) : 20;
+    const runs = await this.store.listSuiteRuns(found.rootPath, {
+      ...(caseSetId === null ? {} : { caseSetId }),
+      ...(featureKey === null ? {} : { featureKey }),
+      platform,
+      limit
+    });
+    const prior = runs.find((run) => run.cases.length > 0);
+    return prior === null || prior === undefined ? null : prior.cases;
+  }
+
+  /** 跨项目任务的审计：写到任务所属项目，而不是 runner 本地项目。 */
+  async recordAuditForTask(args: Record<string, unknown>): Promise<unknown> {
+    const taskId = requireString(args, "taskId");
+    const rootPath = typeof args.rootPath === "string" ? args.rootPath.trim() : "";
+    const found =
+      rootPath === ""
+        ? await this.findTaskById(taskId)
+        : await this.findTaskAnywhere(rootPath, taskId);
+    if (found === null || found.task === null) {
+      throw new RunnerControlError("not-found", `未知任务 ${taskId}`);
+    }
+    if (
+      (found.task.targetHostId !== null && found.task.targetHostId !== this.hostId) ||
+      (found.task.claimedHostId !== null && found.task.claimedHostId !== this.hostId)
+    ) {
+      throw new RunnerControlError("forbidden", `任务 ${taskId} 不属于主机 ${this.hostId}`);
+    }
+    const input = requireObject<Parameters<ProjectStore["recordAudit"]>[1]>(args, "input");
+    return await this.store.recordAudit(found.rootPath, input);
   }
 
   async upsertProject(args: Record<string, unknown>): Promise<unknown> {
@@ -601,15 +727,32 @@ export class SuiteControlService {
   async claimTask(args: Record<string, unknown>): Promise<unknown> {
     const input = requireObject<Parameters<ProjectStore["claimRegressionTask"]>[0]>(args, "input");
     await this.assertRunnerProject(input.rootPath, this.hostId);
-    return await this.store.claimRegressionTask({ ...input, hostId: this.hostId });
+    const own = await this.store.claimRegressionTask({ ...input, hostId: this.hostId });
+    if (own !== null) return own;
+    // 主机级队列：同一台电脑可以领取其它项目里定向到该主机的任务。
+    const projects = await this.listProjectsSafe();
+    for (const project of projects) {
+      if (path.resolve(project.rootPath) === path.resolve(input.rootPath)) continue;
+      try {
+        const task = await this.store.claimRegressionTask({
+          ...input,
+          rootPath: project.rootPath,
+          hostId: this.hostId,
+          requireTargetHost: true
+        });
+        if (task !== null) return task;
+      } catch (error) {
+        logWarn(`跨项目领取失败（${project.rootPath}）：${errorMessage(error)}`);
+      }
+    }
+    return null;
   }
 
   async beginTask(args: Record<string, unknown>): Promise<unknown> {
     const input = requireObject<Parameters<ProjectStore["beginExecution"]>[0]>(args, "input");
-    await this.assertRunnerProject(input.rootPath, this.hostId);
-    await assertTaskVisible(this.store, input.rootPath, input.taskId, this.hostId);
-    await this.assertTaskInstance(input.rootPath, input.taskId);
-    return await this.store.beginExecution(input);
+    const resolved = await this.resolveTaskForRunner(input.rootPath, input.taskId);
+    this.assertTaskInstanceRecord(resolved.task);
+    return await this.store.beginExecution({ ...input, rootPath: resolved.rootPath });
   }
 
   async releaseTasks(args: Record<string, unknown>): Promise<unknown> {
@@ -618,20 +761,49 @@ export class SuiteControlService {
       "input"
     );
     await this.assertRunnerProject(input.rootPath, this.hostId);
-    return await this.store.releaseRegressionTasks(input);
+    let released = await this.store.releaseRegressionTasks(input);
+    const projects = await this.listProjectsSafe();
+    for (const project of projects) {
+      if (path.resolve(project.rootPath) === path.resolve(input.rootPath)) continue;
+      try {
+        released += await this.store.releaseRegressionTasks({
+          ...input,
+          rootPath: project.rootPath
+        });
+      } catch (error) {
+        logWarn(`跨项目释放任务失败（${project.rootPath}）：${errorMessage(error)}`);
+      }
+    }
+    return released;
   }
 
   async releaseTask(args: Record<string, unknown>): Promise<unknown> {
     const input = requireObject<Parameters<ProjectStore["releaseRegressionTask"]>[0]>(args, "input");
-    await this.assertRunnerProject(input.rootPath, this.hostId);
-    await assertTaskVisible(this.store, input.rootPath, input.taskId, this.hostId);
-    return await this.store.releaseRegressionTask(input);
+    const resolved = await this.resolveTaskForRunner(input.rootPath, input.taskId);
+    return await this.store.releaseRegressionTask({
+      ...input,
+      rootPath: resolved.rootPath
+    });
   }
 
   async listStopping(args: Record<string, unknown>): Promise<unknown> {
     const input = requireObject<Parameters<ProjectStore["listStoppingTasks"]>[0]>(args, "input");
     await this.assertRunnerProject(input.rootPath, this.hostId);
-    return await this.store.listStoppingTasks(input);
+    const tasks = await this.store.listStoppingTasks(input);
+    const projects = await this.listProjectsSafe();
+    for (const project of projects) {
+      if (path.resolve(project.rootPath) === path.resolve(input.rootPath)) continue;
+      try {
+        const more = await this.store.listStoppingTasks({
+          ...input,
+          rootPath: project.rootPath
+        });
+        tasks.push(...more);
+      } catch (error) {
+        logWarn(`跨项目读取取消任务失败（${project.rootPath}）：${errorMessage(error)}`);
+      }
+    }
+    return tasks;
   }
 
   async finalizeCancellation(args: Record<string, unknown>): Promise<unknown> {
@@ -639,14 +811,14 @@ export class SuiteControlService {
       args,
       "input"
     );
-    await this.assertRunnerProject(input.rootPath, this.hostId);
-    return await this.store.finalizeCancellation(input);
+    const resolved = await this.resolveTaskForRunner(input.rootPath, input.taskId);
+    return await this.store.finalizeCancellation({ ...input, rootPath: resolved.rootPath });
   }
 
   async ackCancellation(args: Record<string, unknown>): Promise<unknown> {
     const input = requireObject<Parameters<ProjectStore["ackCancellation"]>[0]>(args, "input");
-    await this.assertRunnerProject(input.rootPath, this.hostId);
-    return await this.store.ackCancellation(input);
+    const resolved = await this.resolveTaskForRunner(input.rootPath, input.taskId);
+    return await this.store.ackCancellation({ ...input, rootPath: resolved.rootPath });
   }
 
   async cancelTask(args: Record<string, unknown>): Promise<unknown> {
@@ -654,8 +826,12 @@ export class SuiteControlService {
       args,
       "input"
     );
-    await this.assertRunnerProject(input.rootPath, this.hostId);
-    return await this.store.cancelRegressionTask({ ...input, actorHostId: this.hostId });
+    const resolved = await this.resolveTaskForRunner(input.rootPath, input.taskId);
+    return await this.store.cancelRegressionTask({
+      ...input,
+      rootPath: resolved.rootPath,
+      actorHostId: this.hostId
+    });
   }
 
   async releaseStale(args: Record<string, unknown>): Promise<unknown> {
@@ -664,7 +840,22 @@ export class SuiteControlService {
       "input"
     );
     await this.assertRunnerProject(input.rootPath, this.hostId);
-    return await this.store.releaseStaleClaims(input);
+    const onlineRunnerIds = await this.collectOnlineRunnerIds(input.offlineBefore);
+    let released = await this.store.releaseStaleClaims({ ...input, onlineRunnerIds });
+    const projects = await this.listProjectsSafe();
+    for (const project of projects) {
+      if (path.resolve(project.rootPath) === path.resolve(input.rootPath)) continue;
+      try {
+        released += await this.store.releaseStaleClaims({
+          ...input,
+          rootPath: project.rootPath,
+          onlineRunnerIds
+        });
+      } catch (error) {
+        logWarn(`跨项目回收失联领取失败（${project.rootPath}）：${errorMessage(error)}`);
+      }
+    }
+    return released;
   }
 
   async acquireLeases(args: Record<string, unknown>): Promise<unknown> {
@@ -672,7 +863,19 @@ export class SuiteControlService {
       args,
       "input"
     );
-    return await this.store.acquireDeviceLeases({ ...input, hostId: this.hostId });
+    const found = await this.findTaskById(input.taskId);
+    if (found === null) throw new RunnerControlError("not-found", `未知任务 ${input.taskId}`);
+    if (
+      (found.task.targetHostId !== null && found.task.targetHostId !== this.hostId) ||
+      (found.task.claimedHostId !== null && found.task.claimedHostId !== this.hostId)
+    ) {
+      throw new RunnerControlError("forbidden", `任务 ${input.taskId} 不属于主机 ${this.hostId}`);
+    }
+    return await this.store.acquireDeviceLeases({
+      ...input,
+      hostId: this.hostId,
+      projectId: found.task.projectId
+    });
   }
 
   async renewLeases(args: Record<string, unknown>): Promise<unknown> {
@@ -786,6 +989,10 @@ export class SuiteControlService {
         return await this.listRuns(args);
       case "getRun":
         return await this.getRun(args);
+      case "getTaskBaseline":
+        return await this.getTaskBaseline(args);
+      case "recordAuditForTask":
+        return await this.recordAuditForTask(args);
       case "upsertProject":
         return await this.upsertProject(args);
       case "getProject":

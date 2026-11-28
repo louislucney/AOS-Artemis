@@ -137,6 +137,11 @@ export function checkBundleFiles(files, platform) {
   if (/AOS_CENTER_PROJECT_ROOT|Center project root|CENTER_ROOT/.test(configure)) {
     errors.push(`${configureName} 不应要求中心项目路径`);
   }
+  if (
+    /DEFAULT_URL\s*[:=]\s*"?https?:\/\/(127\.|localhost\b|0\.0\.0\.0\b|\[::1\])/i.test(configure)
+  ) {
+    errors.push(`${configureName} 默认中心地址不能是回环/0.0.0.0（runner 会指向自己）`);
+  }
   const preservesEnv =
     platform === "win32" ? configure.includes("findstr /v") : configure.includes("grep -vE");
   if (!preservesEnv) {

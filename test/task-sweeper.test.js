@@ -151,6 +151,33 @@ test("清扫按 claimedBy 精确取 runner（getRunner，不再全量扫描）",
   }
 });
 
+test("中心清扫：跨项目 runner 在线时不误取消", async () => {
+  for (const store of await stores()) {
+    const scoped = store.scopeHost("h-a");
+    await scoped.upsertProject({ rootPath: "/w/a", name: "a", hostId: "h-a" });
+    await scoped.upsertProject({ rootPath: "/w/b", name: "b", hostId: "h-a" });
+    const runner = await seedRunner(scoped, "/w/a", { hostId: "h-a", instanceId: "inst-1" });
+    const nowMs = Date.now();
+    const task = await seedTask(scoped, "/w/b", {
+      claim: runner.id,
+      hostId: "h-a",
+      instanceId: "inst-1",
+      stop: true,
+      at: new Date(nowMs - 120_000).toISOString()
+    });
+
+    const result = await sweepStaleTasks({
+      store: scoped,
+      allHosts: true,
+      now: () => nowMs,
+      graceMs: 90_000,
+      runnerTtlMs: 90_000
+    });
+    assert.equal(result.cancelled, 0, "runner 在其它项目注册，不能在 B 项目被判离线");
+    assert.equal((await scoped.getRegressionTask("/w/b", task.id)).status, "stopping");
+  }
+});
+
 test("FileStore getRunner 精确取行且按 host 作用域隔离", async () => {
   const dir = makeTempDir("aos-file-runner-");
   const store = await FileStore.create({ homeDir: dir, env: {} });

@@ -97,7 +97,7 @@ ssh -L 5037:127.0.0.1:5037 <用户>@<宿主IP>
 
 Mac 侧配置 `ADB_SERVER_SOCKET=tcp:127.0.0.1:5037`。
 
-**实验 LAN**（仅可信网络）：宿主执行 `adb -a -P 5037 server nodaemon`，防火墙只放行 MCP 服务 IP；Windows/macOS 都可用 adb-host 小包（面板「设备 → 接入设备」下载，Windows 约 8MB / macOS 约 16MB）。确认监听 `0.0.0.0:5037`，不是 `127.0.0.1:5037`。
+**实验 LAN**（仅可信网络）：宿主执行 `adb -a -P 5037 server nodaemon`，防火墙只放行 MCP 服务 IP；Windows 可用 adb-host 小包（面板不再单列，需本地构建或直连下载），macOS 用系统 adb 或 MCP runner 包内 adb。确认监听 `0.0.0.0:5037`，不是 `127.0.0.1:5037`。
 
 ### 4.2 项目配置（二选一）
 
@@ -160,10 +160,10 @@ sudo appium driver run xcuitest tunnel-creation
 - **中心只下发任务**，runner 在宿主本机领取并用本机设备执行，结果/证据回传；不需要中心反向连宿主 adb，也不需要 5037/SSH 隧道。
 - **Windows x64**：跑 Android（本机 USB adb）。
 - **macOS arm64**：跑 iOS 模拟器/真机与 Android；iOS 真机必须连接 Mac，Windows 不能执行 iOS。
-- **LLM**：runner 从中心取 active LLM（`AOS_LLM_FROM_CENTER=1`，包内脚本已设置）；中心返回 **LLM 代理 URL**，runner 用 runner token 调用，真实 provider key 不出中心，runner 本机不需填 key。跨主机需中心 `AOS_RUNNER_SHARED_LLM=1` 与 `AOS_RUNNER_DEFAULT_PROJECT=<中心项目根路径>`；项目路径只存在中心，runner 不需要填写。
+- **LLM**：runner 从中心取 active LLM（`AOS_LLM_FROM_CENTER=1`，包内脚本已设置）；中心返回 **LLM 代理 URL**，runner 用 runner token 调用，真实 provider key 不出中心，runner 本机不需填 key。跨主机需中心 `AOS_RUNNER_SHARED_LLM=1`、`AOS_RUNNER_DEFAULT_PROJECT=<中心项目根路径>` 与 `AOS_CENTER_PUBLIC_URL=http://<中心IP>:8765`；项目路径只存在中心，runner 不需要填写。
 - **前置**：Node 20+、`uv`、Python 3.12；中心 runner URL/token（HTTP 控制面）；iOS 另需 Xcode、Appium + xcuitest、`AOS_IOS_XCODE_ORG_ID` 签名团队与 iOS 18+ Remote XPC 隧道。
 - **包内脚本**：`setup` 安装 Artemis 依赖；`doctor` 体检（含中心 LLM）；`smoke` 单条 `mobile_run_task` 验证；`runner` 常驻领取中心任务。
-- **跨机任务包**：中心用 `AOS_RUNNER_DEFAULT_PROJECT` 作为控制面项目；runner 领取任务时中心下发 tests.json/flows 内容，runner 落到本地 `.artemis/design/case-sets` 后执行，不需要复制中心项目，也不需要填写项目路径。
+- **跨机任务包**：中心用 `AOS_RUNNER_DEFAULT_PROJECT` 作为控制面项目；runner 领取任务时中心下发 tests.json/flows 内容，runner 落到本地 `.artemis/runner-workspaces/<taskId>/` 后执行，不覆盖本机项目的 flows，不需要复制中心项目，也不需要填写项目路径。
 - **首次依赖安装**：`runner` 首次自动 `uv sync`；脚本固定 `UV_PYTHON=3.12`、`UV_SYSTEM_CERTS=1`。若 PyPI 超时，删 `artemis/.venv`，设 `UV_DEFAULT_INDEX`/`UV_INDEX_URL` 到可达镜像后重试；若报 `UnknownIssuer`（公司 TLS 拦截），系统证书已默认启用；成功标志是 `.venv/.aos-deps.json`。
 - **下载**：面板「设备 → 接入执行机」；构建：`npm run bundle:mcp-runner`。
 

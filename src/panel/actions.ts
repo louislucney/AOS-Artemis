@@ -5,7 +5,7 @@ import path from "node:path";
 
 import type { AuthIdentity } from "../auth.js";
 import { AmbiguousProjectError } from "../db/types.js";
-import type { CaseVerdict, HostRecord, ProjectStore } from "../db/types.js";
+import type { CaseVerdict, HostRecord, ProjectLlmRecord, ProjectStore } from "../db/types.js";
 import { recordAuditSafe } from "../db/audit-event.js";
 import { resolveHostReference } from "../center/store.js";
 import { LEGACY_HOST_REASON } from "../host/legacy.js";
@@ -19,6 +19,7 @@ import { penExtractFlows, type PenExtractFlowsArgs } from "../pen/flows.js";
 import type { Runtime } from "../runtime.js";
 import { writeEnvUpdates } from "../env-file.js";
 import { aosConfigure } from "../tools/configure.js";
+import { llmEntryKey } from "../llm/catalog.js";
 import { syncFigmaTokenEnv } from "../figma/token.js";
 import { createRunCaseIssues, MAX_ISSUE_ITEMS, normalizeLabels, retryIssueEvidence } from "./issues.js";
 import { sameOriginAllowed } from "./http-guard.js";
@@ -67,6 +68,7 @@ import {
   type WebToolName
 } from "../web/dispatch.js";
 import { authenticateRunner } from "../runner/control/auth.js";
+import { listRunnersForHost } from "../runner/host-runners.js";
 import { isRunnerOnline, runnerTtlFrom } from "../runner/status.js";
 import { applyWebJobManualStatus, ingestWebJobResult, WebResultError } from "../web/results.js";
 import {
@@ -859,14 +861,32 @@ async function createProjectAction(
   ) {
     return json(400, { error: "platforms 仅支持 ios/android" });
   }
-  if (payload.appPackage === undefined || payload.appPackage === null) {
-    return json(400, { error: "缺少 appPackage（应用包名）" });
+  if (
+    payload.appPackage !== undefined &&
+    payload.appPackage !== null &&
+    typeof payload.appPackage !== "string"
+  ) {
+    return json(400, { error: "appPackage 必须是字符串或 null" });
   }
-  if (typeof payload.appPackage !== "string") {
-    return json(400, { error: "appPackage 必须是字符串" });
-  }
-  if (payload.appPackage.trim() === "") {
-    return json(400, { error: "appPackage 不能为空" });
+  let llmSelection: { name: string; provider: string; model: string } | null = null;
+  if (typeof payload.llm === "string" && payload.llm.trim() !== "") {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(payload.llm);
+    } catch {
+      return json(400, { error: "llm 选择格式非法" });
+    }
+    const field = (key: "name" | "provider" | "model"): string =>
+      parsed !== null && typeof parsed === "object" && typeof (parsed as Record<string, unknown>)[key] === "string"
+        ? ((parsed as Record<string, string>)[key] ?? "").trim()
+        : "";
+    const llmName = field("name");
+    const provider = field("provider");
+    const model = field("model");
+    if (llmName === "" || provider === "" || model === "") {
+      return json(400, { error: "llm 选择格式非法" });
+    }
+    llmSelection = { name: llmName, provider, model };
   }
   if (
     payload.customerName !== undefined &&
@@ -876,11 +896,34 @@ async function createProjectAction(
     return json(400, { error: "customerName 必须是字符串或 null" });
   }
   const platforms = [...new Set(payload.platforms as string[])];
-  const appPackage = payload.appPackage.trim();
+  const appPackage =
+    typeof payload.appPackage === "string" && payload.appPackage.trim() !== ""
+      ? payload.appPackage.trim()
+      : null;
   const customerName =
     typeof payload.customerName === "string" && payload.customerName.trim() !== ""
       ? payload.customerName.trim()
       : null;
+  let selectedLlmKey: string | null = null;
+  let llmPool: Array<{ key: string; entry: ProjectLlmRecord }> = [];
+  if (llmSelection !== null) {
+    selectedLlmKey = llmEntryKey(llmSelection);
+    const projects = await deps.store.listProjects().catch(() => []);
+    const byKey = new Map<string, ProjectLlmRecord>();
+    for (const project of projects) {
+      const entries = await deps.store.listLlms(project.rootPath).catch(() => []);
+      for (const entry of entries) {
+        if ((entry.apiKey ?? "") === "" && entry.poolTokenId === null) continue;
+        const key = llmEntryKey(entry);
+        const existing = byKey.get(key);
+        if (existing === undefined || (entry.isActive && !existing.isActive)) byKey.set(key, entry);
+      }
+    }
+    if (!byKey.has(selectedLlmKey)) {
+      return json(400, { error: "选择的 LLM 配置不存在" });
+    }
+    llmPool = [...byKey.entries()].map(([key, entry]) => ({ key, entry }));
+  }
   const workspaceRoot = deps.workspaceRoot ?? process.cwd();
   const intendedRoot = path.join(workspaceRoot, projectSlug(name));
 
@@ -894,14 +937,42 @@ async function createProjectAction(
       customerName,
       owner: actor
     });
+    let copiedLlm: { name: string; model: string } | null = null;
+    let copiedLlmPool = 0;
+    let llmWarning: string | null = null;
+    if (selectedLlmKey !== null) {
+      try {
+        for (const { key, entry } of llmPool) {
+          const record = await deps.store.upsertLlm(result.rootPath, {
+            name: entry.name,
+            provider: entry.provider,
+            baseUrl: entry.baseUrl,
+            model: entry.model,
+            apiKey: entry.apiKey,
+            poolTokenId: entry.poolTokenId,
+            poolMode: entry.poolMode,
+            poolModel: entry.poolModel,
+            makeActive: key === selectedLlmKey
+          });
+          copiedLlmPool += 1;
+          if (key === selectedLlmKey) copiedLlm = { name: record.name, model: record.model };
+        }
+      } catch (error) {
+        llmWarning = `项目 LLM 池初始化失败：${errorMessage(error)}`;
+        log(llmWarning);
+      }
+    }
     deps.cache?.clear();
     const response = json(200, {
       ok: true,
+      ...(llmWarning === null ? {} : { warning: llmWarning }),
       project: {
         rootPath: result.rootPath,
         name: result.web.name,
         platforms: result.web.platforms,
-        appPackage: result.web.appPackage
+        appPackage: result.web.appPackage,
+        llm: copiedLlm,
+        llmPool: copiedLlmPool
       }
     });
     await recordAuditSafe(deps.store, result.rootPath, {
@@ -909,7 +980,9 @@ async function createProjectAction(
       action: "project.create",
       result: "ok",
       actor,
-      summary: `创建 Web 项目：${result.web.name}（${result.rootPath}）`
+      summary: `创建 Web 项目：${result.web.name}（${result.rootPath}）${
+        copiedLlm === null ? "" : ` · 默认 LLM ${copiedLlm.name}（池 ${copiedLlmPool}）`
+      }`
     });
     return response;
   } catch (error) {
@@ -1815,9 +1888,8 @@ async function createTask(
       const ownerProject = await deps.store.getProjectByPath(rootPath).catch(() => null);
       let crossRootRunner = false;
       if (ownerProject !== null) {
-        crossRootRunner = (await deps.store.listRunners(rootPath).catch(() => [])).some(
-          (runner) => (runner.hostId ?? runner.name) === targetHost.id
-        );
+        crossRootRunner =
+          (await listRunnersForHost(deps.store, targetHost.id).catch(() => [])).length > 0;
       }
       if (ownerProject === null || !crossRootRunner) {
         return json(404, {
@@ -2011,28 +2083,38 @@ async function createTask(
     }
     warnings = [...installWarnings, ...precheck.reasons];
     try {
-      const runners = await taskStore.listRunners(rootPath);
-      const hostRunners = runners.filter((runner) => runner.hostId === targetHost.id);
+      const hostRunners = await listRunnersForHost(deps.store, targetHost.id);
       if (hostRunners.length > 0) {
         const ttlMs = runnerTtlFrom(deps.env ?? process.env);
         const nowMs = deps.now?.() ?? Date.now();
         const online = hostRunners.filter((runner) =>
           isRunnerOnline(runner.lastSeenAt, nowMs, ttlMs)
         );
-        const missing = uniquePlatforms.filter(
-          (platform) =>
-            !online.some(
-              (runner) =>
-                runner.platforms.includes(platform) ||
-                runner.devices.some((device) => device.platform === platform)
-            )
+        const covers = (runner: (typeof hostRunners)[number], platform: string): boolean =>
+          runner.platforms.includes(platform) ||
+          runner.devices.some((device) => device.platform === platform);
+        const missingOnline = uniquePlatforms.filter(
+          (platform) => !online.some((runner) => covers(runner, platform))
         );
-        if (missing.length > 0) {
+        if (online.length === 0) {
+          const missingKnown = uniquePlatforms.filter(
+            (platform) => !hostRunners.some((runner) => covers(runner, platform))
+          );
+          if (missingKnown.length > 0) {
+            return json(400, {
+              ok: false,
+              code: "host-state",
+              error: `目标主机的执行机未上报平台：${missingKnown.join("、")}`,
+              missingPlatforms: missingKnown
+            });
+          }
+          warnings = [...warnings, "目标主机执行机离线：任务会排队等待上线后领取"];
+        } else if (missingOnline.length > 0) {
           return json(400, {
             ok: false,
             code: "host-state",
-            error: `目标主机没有在线执行机覆盖平台：${missing.join("、")}`,
-            missingPlatforms: missing
+            error: `目标主机没有在线执行机覆盖平台：${missingOnline.join("、")}`,
+            missingPlatforms: missingOnline
           });
         }
         const rawMinDevice = Number.parseFloat(
@@ -2990,6 +3072,10 @@ async function manageSchedules(
     ) {
       return json(400, { error: "baseline 仅支持 latest/none" });
     }
+    const targetHostId =
+      typeof payload.targetHostId === "string" && payload.targetHostId.trim() !== ""
+        ? payload.targetHostId.trim()
+        : null;
     try {
       const schedule = await deps.store.createSchedule({
         rootPath,
@@ -2998,7 +3084,8 @@ async function manageSchedules(
         platforms,
         baseline: payload.baseline === "none" ? "none" : "latest",
         everyMinutes,
-        createdBy: "console"
+        createdBy: "console",
+        targetHostId
       });
       deps.cache?.clear();
       return json(200, { ok: true, schedule });

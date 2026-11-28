@@ -42,6 +42,7 @@ test("createSchedule/listSchedules：落库初值 + 新→旧 + limit（memory +
     assert.equal(first.enabled, true);
     assert.equal(first.lastFiredAt, null);
     assert.equal(first.lastNote, null);
+    assert.equal(first.targetHostId, null);
     assert.ok(first.createdAt);
     assert.equal(first.createdBy, "cli");
 
@@ -56,6 +57,16 @@ test("createSchedule/listSchedules：落库初值 + 新→旧 + limit（memory +
     );
     assert.equal((await store.listSchedules("/w/p1", 1)).length, 1);
     assert.deepEqual(await store.listSchedules("/w/p2"), []);
+
+    const targeted = await store.createSchedule(
+      scheduleInput({ name: "定向", targetHostId: "host-a" })
+    );
+    assert.equal(targeted.targetHostId, "host-a");
+    assert.equal(
+      await store.updateSchedule("/w/p1", targeted.id, { targetHostId: "host-b" }),
+      true
+    );
+    assert.equal((await store.getSchedule("/w/p1", targeted.id)).targetHostId, "host-b");
   }
 });
 

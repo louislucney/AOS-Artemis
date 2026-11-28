@@ -530,7 +530,7 @@ test("下发页渲染主机下拉与空态", async () => {
   assert.equal(res.status, 200);
   const html = String(res.body);
   assert.match(html, /name="host"/);
-  assert.match(html, /aria-label="目标主机"/);
+  assert.match(html, /aria-label="执行主机"/);
   assert.match(html, /<option value="h-win"[^>]*selected/);
   assert.match(html, /Windows 机/);
   assert.match(html, /iOS 需要 macOS/);

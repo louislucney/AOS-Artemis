@@ -122,6 +122,10 @@ test("devices page: lists idle, busy and offline devices", async (t) => {
   assert.match(html, /c-device-layout/);
   assert.match(html, /c-filterbar/);
   assert.match(html, /下载执行机/);
+  assert.match(html, /aria-label="执行机安装包下载"/);
+  assert.match(html, /class="c-download-option"/);
+  assert.match(html, /class="c-download-copy"/);
+  assert.match(html, /<strong>Windows 离线版<\/strong>/);
   assert.doesNotMatch(html, /href="\/panel\/runner-toolchain"/);
   assert.doesNotMatch(html, /iOS 设备/);
   assert.doesNotMatch(html, /Remote XPC/);
@@ -130,7 +134,8 @@ test("devices page: lists idle, busy and offline devices", async (t) => {
   assert.doesNotMatch(html, /role=adb-host&amp;platform=win32/, "Windows 不再提供 adb-host");
   assert.match(html, /role=mcp-runner&amp;platform=darwin&amp;arch=arm64"/, "macOS MCP runner 下载");
   assert.match(html, /role=mcp-runner&amp;platform=darwin&amp;arch=arm64&amp;variant=offline/, "macOS 离线 runner 下载");
-  assert.match(html, /role=adb-host&amp;platform=darwin&amp;arch=arm64/, "macOS adb-host 下载");
+  assert.doesNotMatch(html, /role=adb-host&amp;platform=darwin/, "macOS 不再单列 adb-host");
+  assert.match(html, /包含 adb|含 adb/, "说明 macOS MCP runner 包内含 adb");
   assert.match(html, /MCP runner/);
   assert.match(html, /Windows 只提供离线包/, "下载提示");
   assert.match(html, /href="\/panel\?section=devices"/);
@@ -215,7 +220,7 @@ test("devices page: json exposes counts and device state without secrets", async
 });
 
 
-test("devices page: 空状态使用宽布局与 adb-host 接入说明", async (t) => {
+test("devices page: 空状态使用宽布局与 adb 接入说明", async (t) => {
   const workspace = await mkdtemp(path.join(os.tmpdir(), "aos-web-devices-empty-"));
   t.after(() => rm(workspace, { recursive: true, force: true }));
   const store = new MemoryStore();
@@ -226,7 +231,7 @@ test("devices page: 空状态使用宽布局与 adb-host 接入说明", async (t
   assert.match(html, /<summary class="c-button">查看接入说明<\/summary>/);
   assert.doesNotMatch(html, /href="\/panel\?section=runners">查看接入说明/);
   assert.match(html, /ADB_SERVER_SOCKET/);
-  assert.match(html, /adb-host/);
+  assert.match(html, /platform-tools/);
   assert.doesNotMatch(html, /AOS_RUNNER_JOB_TOKEN/);
 });
 
@@ -277,6 +282,38 @@ test("devices page: duplicate serial prefers the newer online suite runner", asy
   assert.match(segment, /win-runner-01/);
   assert.doesNotMatch(segment, /host-a/);
   assert.match(html, /emulator-5556/);
+});
+
+test("devices page: 同主机在线 runner 不因注册在其它项目而隐藏", async (t) => {
+  const { store, rootPath, workspace } = await setup(t);
+  const otherRoot = path.join(workspace, "other");
+  await mkdir(otherRoot, { recursive: true });
+  await store.upsertProject({ rootPath: otherRoot, name: "other" });
+  await store.upsertRunner({
+    rootPath: otherRoot,
+    name: "runner-b",
+    hostname: "host-b.local",
+    platforms: ["android"],
+    devices: [
+      device("R58M12345", "Galaxy S23", "15"),
+      device("OTHER-ONLY", "Other", "15")
+    ],
+    tools: tools({ adb: true }),
+    hostId: "host-b",
+    instanceId: "inst-other",
+    lastSeenAt: SEEN
+  });
+
+  const html = await page(store, workspace, `&project=${encodeURIComponent(rootPath)}`);
+  assert.match(html, /当前项目：/);
+  assert.match(html, /OTHER-ONLY/, "同主机 runner 的设备仍可见");
+  const index = html.indexOf("R58M12345");
+  assert.ok(index >= 0);
+  const rowStart = html.lastIndexOf("<tr>", index);
+  const rowEnd = html.indexOf("</tr>", index);
+  const segment = html.slice(rowStart === -1 ? 0 : rowStart, rowEnd === -1 ? html.length : rowEnd);
+  assert.match(segment, /空闲/, "同主机在线 runner 覆盖同 serial 的旧记录");
+  assert.match(segment, /去下发/);
 });
 
 test("devices page: global view asks to pick a project and switcher keeps devices section", async (t) => {

@@ -1,4 +1,9 @@
-import { AmbiguousProjectError, type ProjectStore, type RegressionTaskRecord } from "../db/types.js";
+import {
+  AmbiguousProjectError,
+  type ProjectStore,
+  type RegressionTaskRecord,
+  type RunnerRecord
+} from "../db/types.js";
 import { logWarn } from "../log.js";
 import { isRunnerOnline, runnerTtlFrom } from "../runner/status.js";
 
@@ -75,6 +80,10 @@ export async function sweepStaleTasks(
     return { cancelled: 0, released: 0 };
   }
 
+  const runnerById = allHosts
+    ? await collectRunnersById(input.store, projects)
+    : null;
+
   let cancelled = 0;
   for (const project of projects) {
     if (input.rootPath !== undefined && project.rootPath !== input.rootPath) continue;
@@ -90,7 +99,8 @@ export async function sweepStaleTasks(
         nowMs,
         cutoff,
         at,
-        runnerTtlMs
+        runnerTtlMs,
+        ...(runnerById === null ? {} : { runnerById })
       });
     } catch (error) {
       if (error instanceof AmbiguousProjectError) continue;
@@ -107,10 +117,36 @@ export async function sweepStaleTasks(
   return { cancelled, released: 0 };
 }
 
+/** 中心清扫：runner 可能注册在其它项目，先按全局 id 建索引；失败只告警。 */
+async function collectRunnersById(
+  store: ProjectStore,
+  projects: Awaited<ReturnType<ProjectStore["listProjects"]>>
+): Promise<Map<string, RunnerRecord>> {
+  const byId = new Map<string, RunnerRecord>();
+  for (const project of projects) {
+    try {
+      for (const runner of await store.listRunners(project.rootPath, 1000)) {
+        if (!byId.has(runner.id)) byId.set(runner.id, runner);
+      }
+    } catch (error) {
+      logWarn(
+        `取消清扫读取执行机失败（${project.rootPath}）：${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  }
+  return byId;
+}
+
 async function sweepProject(
   store: ProjectStore,
   rootPath: string,
-  options: { nowMs: number; cutoff: string; at: string; runnerTtlMs: number }
+  options: {
+    nowMs: number;
+    cutoff: string;
+    at: string;
+    runnerTtlMs: number;
+    runnerById?: Map<string, RunnerRecord>;
+  }
 ): Promise<number> {
   const stale = (
     await store.listStoppingTasks({ rootPath, deadline: options.cutoff })
@@ -123,10 +159,11 @@ async function sweepProject(
     let runner: { lastSeenAt: string; instanceId: string | null } | null = null;
     if (task.claimedBy !== null) {
       if (!runnerCache.has(task.claimedBy)) {
-        const record = await store.getRunner(rootPath, task.claimedBy);
+        const global = options.runnerById?.get(task.claimedBy);
+        const record = global ?? (await store.getRunner(rootPath, task.claimedBy));
         runnerCache.set(
           task.claimedBy,
-          record === null
+          record === null || record === undefined
             ? null
             : { lastSeenAt: record.lastSeenAt, instanceId: record.instanceId }
         );

@@ -257,16 +257,24 @@ test("详情页下发/归因/统计/back-link 均带 host=h-b", async () => {
   assert.match(statsHtml, new RegExp(`${enc}&amp;host=h-b`));
 });
 
-test("切换器同路径两主机标签可区分（名称 · 主机名）", async () => {
+test("切换器只显示项目名称，不显示绑定主机", async () => {
   const { store, deps } = makeDeps();
   await store.upsertHost({ id: "h-a", hostname: "Mac-A" });
   await store.upsertHost({ id: "h-b", hostname: "Mac-B" });
-  await seedSuiteRun(store.scopeHost("h-a"), ROOT_PATH, "run-a");
-  await seedSuiteRun(store.scopeHost("h-b"), ROOT_PATH, "run-b");
+  await store
+    .scopeHost("h-a")
+    .upsertProject({ rootPath: "/Users/louis/app-a", name: "alpha" });
+  await store
+    .scopeHost("h-b")
+    .upsertProject({ rootPath: "/Users/louis/app-b", name: "beta" });
 
   const html = String((await handlePanelRequest(new URL("http://x/panel"), deps)).body);
-  assert.match(html, /app · Mac-A/);
-  assert.match(html, /app · Mac-B/);
+  const switcher = html.match(/<nav class="c-switcher"[\s\S]*?<\/nav>/)?.[0] ?? "";
+  assert.notEqual(switcher, "");
+  assert.match(switcher, />alpha<\/option>/);
+  assert.match(switcher, />beta<\/option>/);
+  assert.doesNotMatch(switcher, /Mac-A|Mac-B/);
+  assert.doesNotMatch(switcher, /·/);
 });
 
 test("工作区项目未登记到显式执行机 host 时，不伪造 host", async (t) => {
@@ -332,6 +340,6 @@ test("跨机 runner：中心项目未在 runner host 登记时，面板仍可按
   const response = await handlePanelRequest(url, deps);
   assert.equal(response.status, 200);
   const html = String(response.body);
-  assert.match(html, /跨机 runner/);
+  assert.doesNotMatch(html, /跨机 runner/, "按主机执行，不再提示项目归属");
   assert.match(html, /value="h-runner" selected/);
 });

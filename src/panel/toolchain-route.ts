@@ -96,7 +96,7 @@ function renderPage(entries: ToolchainEntry[]): string {
           "<li>运行 <code>adb -a -P 5037 server nodaemon</code>，防火墙只放行 MCP 服务 IP（或改用 SSH 隧道）。</li>",
           "<li>在 MCP 项目配置 <code>ADB_SERVER_SOCKET=tcp:&lt;宿主IP&gt;:5037</code>，用 <code>run_regression</code> / <code>mobile_run_task</code> 执行。</li>",
           "</ol>",
-          "<p class=\"muted\">也可以直接下载面板「设备 → 接入执行机」的 Windows adb-host 小包（约 8MB）。macOS 本机可直接使用系统 adb。</p>"
+          "<p class=\"muted\">Windows 如需独立 adb 小包，可用 <code>npm run bundle:adb-host</code> 构建；macOS 可直接使用系统 adb 或 MCP runner 包内 adb。</p>"
         ].join("")
       })
     ].join("\n")

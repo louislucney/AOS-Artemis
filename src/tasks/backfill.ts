@@ -2,7 +2,11 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import type { CaseSetFeatureRecord, SuiteRunCaseRecord } from "../db/types.js";
+import type {
+  CaseSetFeatureRecord,
+  CaseVerdict,
+  SuiteRunCaseRecord
+} from "../db/types.js";
 import { caseSetsDir } from "../figma/case-sets.js";
 import { loadRunManifest, runManifestFileNames } from "../figma/run-manifest.js";
 import type { RunManifest } from "../figma/run-manifest.js";
@@ -32,6 +36,16 @@ interface BridgeEntry {
   featureName: string;
 }
 
+interface LocalCaseMeta {
+  verdict: CaseVerdict | null;
+  verdictBy: string | null;
+  verdictAt: string | null;
+  verdictNote: string | null;
+  jiraIssueKey: string | null;
+}
+
+type LocalCaseMetaMap = Map<string, LocalCaseMeta>;
+
 export async function runBackfill(
   runtime: Runtime,
   options: { dryRun?: boolean; since?: string } = {}
@@ -49,6 +63,7 @@ export async function runBackfill(
   };
   const rootPath = runtime.project.rootDir;
   const configDirAbs = runtime.configDirAbs;
+  const localMeta = readLocalCaseMeta(rootPath);
 
   let since: string | null;
   if (options.since !== undefined) {
@@ -186,6 +201,21 @@ export async function runBackfill(
     const manifestPath = read.file;
     if (registeredManifestPaths.has(manifestPath)) {
       report.skipped += 1;
+      if (!dryRun && localMeta.size > 0) {
+        try {
+          await mergeRegisteredRun(
+            runtime,
+            rootPath,
+            manifestPath,
+            read.manifest.runId,
+            localMeta
+          );
+        } catch (error) {
+          report.warnings.push(
+            `已登记清单裁决补录失败: ${manifestPath}（${errorMessage(error)}）`
+          );
+        }
+      }
       continue;
     }
     if (since !== null && read.manifest.finishedAt < since) {
@@ -197,7 +227,7 @@ export async function runBackfill(
       continue;
     }
     try {
-      await registerRun(runtime, rootPath, read.manifest, manifestPath, bridge);
+      await registerRun(runtime, rootPath, read.manifest, manifestPath, bridge, localMeta);
       report.registered.runs += 1;
     } catch (error) {
       if ((error as { code?: string }).code === "23505") {
@@ -217,7 +247,8 @@ async function registerRun(
   rootPath: string,
   manifest: RunManifest,
   manifestPath: string,
-  bridge: Map<string, BridgeEntry>
+  bridge: Map<string, BridgeEntry>,
+  localMeta: LocalCaseMetaMap
 ): Promise<void> {
   if (
     !manifest.summary ||
@@ -244,31 +275,39 @@ async function registerRun(
     if (typeof count === "number") failureDomains[domain] = count;
   }
 
-  const cases: SuiteRunCaseRecord[] = manifest.cases.map((entry) => ({
-    caseId: entry.caseId,
-    name: entry.name,
-    featureKey,
-    platform,
-    status: entry.status,
-    traceId: entry.traceId ?? null,
-    failureDomain: entry.failure?.domain ?? null,
-    failureConfidence: entry.failure?.confidence ?? null,
-    failureReason: entry.failure?.reason ?? null,
-    durationMs: null,
-    quarantined: entry.quarantined === true,
-    flaky: entry.retry?.flaky === true,
-    verdict: null,
-    verdictBy: null,
-    verdictAt: null,
-    verdictNote: null,
-    jiraIssueKey: null
-  }));
+  const manifestRunId =
+    typeof manifest.runId === "string" && manifest.runId !== "" ? manifest.runId : null;
+  const cases: SuiteRunCaseRecord[] = manifest.cases.map((entry) => {
+    const meta =
+      manifestRunId === null
+        ? undefined
+        : localMeta.get(`${manifestRunId}\u0000${entry.caseId}`);
+    return {
+      caseId: entry.caseId,
+      name: entry.name,
+      featureKey,
+      platform,
+      status: entry.status,
+      traceId: entry.traceId ?? null,
+      failureDomain: entry.failure?.domain ?? null,
+      failureConfidence: entry.failure?.confidence ?? null,
+      failureReason: entry.failure?.reason ?? null,
+      durationMs: null,
+      quarantined: entry.quarantined === true,
+      flaky: entry.retry?.flaky === true,
+      verdict: meta?.verdict ?? null,
+      verdictBy: meta?.verdictBy ?? null,
+      verdictAt: meta?.verdictAt ?? null,
+      verdictNote: meta?.verdictNote ?? null,
+      jiraIssueKey: meta?.jiraIssueKey ?? null
+    };
+  });
 
   await runtime.store.recordSuiteRun({
     rootPath,
     createdAt: manifest.finishedAt,
     run: {
-      runId: typeof manifest.runId === "string" && manifest.runId !== "" ? manifest.runId : null,
+      runId: manifestRunId,
       trigger: "cli",
       regressionTaskId: registration?.regressionTaskId ?? null,
       caseSetId,
@@ -295,6 +334,102 @@ async function registerRun(
     },
     cases
   });
+}
+
+async function mergeRegisteredRun(
+  runtime: Runtime,
+  rootPath: string,
+  manifestPath: string,
+  manifestRunId: string | null,
+  localMeta: LocalCaseMetaMap
+): Promise<void> {
+  if (manifestRunId === null) return;
+  const existing = await runtime.store.getSuiteRunByManifestPath(rootPath, manifestPath);
+  if (existing === null) return;
+  const byCase = new Map(existing.cases.map((entry) => [entry.caseId, entry]));
+  for (const [key, meta] of localMeta) {
+    const separator = key.indexOf("\u0000");
+    if (separator < 0) continue;
+    if (key.slice(0, separator) !== manifestRunId) continue;
+    const caseId = key.slice(separator + 1);
+    const current = byCase.get(caseId);
+    if (current === undefined) continue;
+    if (current.verdict === null && meta.verdict !== null) {
+      await runtime.store.updateCaseVerdict({
+        rootPath,
+        runId: existing.id,
+        caseId,
+        verdict: meta.verdict,
+        verdictBy: meta.verdictBy,
+        verdictAt: meta.verdictAt,
+        verdictNote: meta.verdictNote
+      });
+    }
+    if (current.jiraIssueKey === null && meta.jiraIssueKey !== null) {
+      await runtime.store.setCaseIssueKey({
+        rootPath,
+        runId: existing.id,
+        caseId,
+        jiraKey: meta.jiraIssueKey
+      });
+    }
+  }
+}
+
+const CASE_VERDICTS = new Set<string>([
+  "case-defect",
+  "execution-deviation",
+  "app-defect",
+  "uncertain"
+]);
+
+function localText(value: unknown): string | null {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+}
+
+/** 读取本地文件台账中的 run case 裁决/Jira 单号；PG 切换后用于补空值。 */
+function readLocalCaseMeta(rootPath: string): LocalCaseMetaMap {
+  const meta: LocalCaseMetaMap = new Map();
+  const file = path.join(rootPath, ".artemis", "ledger", "state.json");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, "utf-8"));
+  } catch {
+    return meta;
+  }
+  const root = asRecord(parsed);
+  const state = asRecord(root.state);
+  const runs = Array.isArray(state.suiteRuns)
+    ? state.suiteRuns
+    : Array.isArray(root.suiteRuns)
+      ? root.suiteRuns
+      : [];
+  for (const rawRun of runs) {
+    const run = asRecord(rawRun);
+    const runId = localText(run.runId) ?? localText(run.id);
+    if (runId === null) continue;
+    const cases = Array.isArray(run.cases) ? run.cases : [];
+    for (const rawCase of cases) {
+      const entry = asRecord(rawCase);
+      const caseId = localText(entry.caseId);
+      if (caseId === null) continue;
+      const verdictRaw = localText(entry.verdict);
+      const verdict =
+        verdictRaw !== null && CASE_VERDICTS.has(verdictRaw)
+          ? (verdictRaw as CaseVerdict)
+          : null;
+      const jiraIssueKey = localText(entry.jiraIssueKey);
+      if (verdict === null && jiraIssueKey === null) continue;
+      meta.set(`${runId}\u0000${caseId}`, {
+        verdict,
+        verdictBy: localText(entry.verdictBy),
+        verdictAt: localText(entry.verdictAt),
+        verdictNote: localText(entry.verdictNote),
+        jiraIssueKey
+      });
+    }
+  }
+  return meta;
 }
 
 async function defaultSince(runtime: Runtime, report: BackfillReport): Promise<string | null> {

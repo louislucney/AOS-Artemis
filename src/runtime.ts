@@ -146,6 +146,8 @@ export class Runtime {
   readonly proxy: ArtemisProxyLike;
   readonly storeNote: string | null;
   readonly configDirAbs: string;
+  /** 跨项目任务执行期间的 flows override；普通任务为 null。 */
+  designFlowsOverride: string | null = null;
   readonly state: StateStore;
   readonly crashStore: CrashIndexStore;
   readonly crashScanner: CrashScanner;

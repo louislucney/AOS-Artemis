@@ -61,6 +61,10 @@ export interface CreateWebAssetInput {
   metadata?: Record<string, unknown>;
   /** 生成物幂等键（如脚本集 sha256）；缺省为普通上传，允许重复版本。 */
   dedupeKey?: string | null;
+  /** 历史台账回流时保留原 id；缺省生成新 UUID。 */
+  id?: string | null;
+  /** 历史台账回流时保留原创建时间；缺省取当前时间。 */
+  createdAt?: string | null;
 }
 
 /** Excel 列映射（原件级）：`columnMap` 是规范字段 → 表头文本；同键以最新保存为准。 */
@@ -495,6 +499,62 @@ export interface LegacyLedgerImportCounts {
 export interface LegacyLedgerImportResult {
   usage: LegacyLedgerImportCounts;
   regressionTasks: LegacyLedgerImportCounts;
+  tasks: LegacyLedgerImportCounts;
+  auditEvents: LegacyLedgerImportCounts;
+  projectEvents: LegacyLedgerImportCounts;
+  webProjects: LegacyLedgerImportCounts;
+  hosts: LegacyLedgerImportCounts;
+  hostAddresses: LegacyLedgerImportCounts;
+  hostSessions: LegacyLedgerImportCounts;
+  deviceLeases: LegacyLedgerImportCounts;
+  excelMappings: LegacyLedgerImportCounts;
+  excelWritebacks: LegacyLedgerImportCounts;
+  llms: LegacyLedgerImportCounts;
+}
+
+/** 历史文件台账回流输入；除 usage/regressionTasks 外均为可选，旧调用方不受影响。 */
+export interface LegacyLedgerImportInput {
+  usage: UsageEventRecord[];
+  regressionTasks: RegressionTaskRecord[];
+  tasks?: TaskStatRecord[];
+  auditEvents?: AuditEventRecord[];
+  projectEvents?: ProjectEventRecord[];
+  webProjects?: WebProjectRecord[];
+  hosts?: HostRecord[];
+  hostAddresses?: HostAddressRecord[];
+  hostSessions?: HostSessionRecord[];
+  deviceLeases?: DeviceLeaseRecord[];
+  excelMappings?: ExcelMappingRecord[];
+  excelWritebacks?: ExcelWritebackRecord[];
+  llms?: ProjectLlmRecord[];
+}
+
+export interface LlmBudgetCounterRecord {
+  poolTokenId: string;
+  periodKey: string;
+  usedTokens: number;
+  usedMicros: number;
+  reservedTokens: number;
+  reservedMicros: number;
+  activeReservations: number;
+  updatedAt: string;
+}
+
+/** 服务级 LLM 池（llm-pool.json + llm-usage.jsonl）回流输入。 */
+export interface LegacyLlmPoolImportInput {
+  tokens: LlmPoolTokenRecord[];
+  prices: LlmPriceRecord[];
+  usage: LlmUsageRecord[];
+  counters: LlmBudgetCounterRecord[];
+  reservations: LlmReservationRecord[];
+}
+
+export interface LegacyLlmPoolImportResult {
+  tokens: LegacyLedgerImportCounts;
+  prices: LegacyLedgerImportCounts;
+  usage: LegacyLedgerImportCounts;
+  counters: LegacyLedgerImportCounts;
+  reservations: LegacyLedgerImportCounts;
 }
 
 export interface UsagePrunePolicy {
@@ -1126,6 +1186,8 @@ export interface ScheduleRecord {
   enabled: boolean;
   lastFiredAt: string | null;
   lastNote: string | null;
+  /** 目标执行机；非空时中心调度也会触发，不依赖项目内 runner。 */
+  targetHostId: string | null;
   createdAt: string;
   createdBy: string | null;
 }
@@ -1138,6 +1200,14 @@ export interface CreateScheduleInput {
   baseline: "latest" | "none";
   everyMinutes: number;
   createdBy?: string | null;
+  /** 历史台账回流时保留原 id；缺省生成新 UUID。 */
+  id?: string | null;
+  enabled?: boolean;
+  lastFiredAt?: string | null;
+  lastNote?: string | null;
+  createdAt?: string | null;
+  /** 目标执行机；缺省 null 表示只在项目内 runner 触发。 */
+  targetHostId?: string | null;
 }
 
 export interface SuiteRunCaseRecord {
@@ -1218,6 +1288,8 @@ export interface UpdateCaseVerdictInput {
   caseId: string;
   verdict: CaseVerdict;
   verdictBy?: string | null;
+  /** 保留历史裁决时间（迁移/补录）；缺省取当前时间。 */
+  verdictAt?: string | null;
   verdictNote?: string | null;
 }
 
@@ -1451,6 +1523,8 @@ export interface ProjectStore {
     hostId?: string;
     instanceId?: string;
     capabilities: string[];
+    /** 主机级跨项目领取：只命中显式定向到该 host 的任务，不领无主任务。 */
+    requireTargetHost?: boolean;
   }): Promise<RegressionTaskRecord | null>;
   /** 领取 → 执行开始：`claimed` 且 `claimed_by`/`claimed_instance_id` 相符才 CAS 置 `running`、`attempts+1`、写 `started_at`；失败 → null。 */
   beginExecution(input: {
@@ -1475,6 +1549,8 @@ export interface ProjectStore {
     rootPath: string;
     offlineBefore: string;
     claimedBefore: string;
+    /** 主机级清扫时由调用方汇总的在线 runner id（跨项目）；缺省按本存储可见的 runner 判断。 */
+    onlineRunnerIds?: string[];
   }): Promise<number>;
   /** 全局原子领取 Web 任务：只命中 pending + job_spec 非空 + target_host_id/device_serial 精确匹配，
    * 且该任务在 device_leases 有未过期租约。`nowMs` 用于租约过期判定（缺省 Date.now）。 */
@@ -1499,7 +1575,13 @@ export interface ProjectStore {
   updateSchedule(
     rootPath: string,
     id: string,
-    patch: { enabled?: boolean; everyMinutes?: number; lastNote?: string | null }
+    patch: {
+      enabled?: boolean;
+      everyMinutes?: number;
+      lastNote?: string | null;
+      lastFiredAt?: string | null;
+      targetHostId?: string | null;
+    }
   ): Promise<boolean>;
   deleteSchedule(rootPath: string, id: string): Promise<boolean>;
   /** 窗口 CAS：仅当 enabled 且（从未触发或 last_fired_at <= cutoff）时推进 last_fired_at=firedAt。 */
@@ -1629,9 +1711,14 @@ export interface ProjectStore {
   /** P1 历史文件台账迁移（仅中心 PG 实现；保留原 id 幂等插入）。 */
   importLegacyLedger?(
     rootPath: string,
-    input: { usage: UsageEventRecord[]; regressionTasks: RegressionTaskRecord[] },
+    input: LegacyLedgerImportInput,
     dryRun?: boolean
   ): Promise<LegacyLedgerImportResult>;
+  /** 服务级 LLM 池本地文件回流（仅中心 PG 实现；保留原 id 幂等插入）。 */
+  importLegacyLlmPool?(
+    input: LegacyLlmPoolImportInput,
+    dryRun?: boolean
+  ): Promise<LegacyLlmPoolImportResult>;
   recordProjectEvent(rootPath: string, input: ProjectEventInput): Promise<RecordProjectEventResult>;
   listProjectEvents(rootPath: string, query?: ProjectEventQuery): Promise<ProjectEventRecord[]>;
   markProjectEventsConsumed(
@@ -1643,6 +1730,20 @@ export interface ProjectStore {
   pruneProjectEvents(rootPath: string): Promise<number>;
   listUsageEvents(rootPath: string, query?: UsageEventQuery): Promise<UsageEventRecord[]>;
   recordAudit(rootPath: string, input: AuditEventInput): Promise<AuditEventRecord>;
+  /** 控制面：按任务所属项目取基线（跨项目 runner 用）；本机存储不实现。 */
+  getTaskBaseline?(input: {
+    taskId: string;
+    caseSetId: string | null;
+    featureKey: string | null;
+    platform: string;
+    limit?: number;
+  }): Promise<SuiteRunCaseRecord[] | null>;
+  /** 控制面：把审计写到任务所属项目；本机存储不实现。 */
+  recordAuditForTask?(input: {
+    rootPath: string;
+    taskId: string;
+    input: AuditEventInput;
+  }): Promise<AuditEventRecord>;
   /** 新→旧（at DESC, id DESC）；`limit` 缺省＝200。 */
   listAudit(rootPath: string, query?: AuditQuery): Promise<AuditEventRecord[]>;
   listProjects(): Promise<ProjectRecord[]>;

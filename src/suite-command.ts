@@ -145,8 +145,10 @@ import {
 } from "./figma/suite-runner.js";
 import { Runtime } from "./runtime.js";
 import { probeCenterLlm } from "./llm/center.js";
+import { resolveArtifactAdvertiseUrl } from "./runner/artifact-advertise.js";
 import { runRunnerAgent } from "./runner/agent.js";
 import { startRunnerArtifactServer, type RunnerArtifactServer } from "./runner/artifact-server.js";
+import { listRunnersForHost } from "./runner/host-runners.js";
 import type { HostSnapshot } from "./runner/host-snapshot.js";
 import type { RunnerInventory } from "./runner/inventory.js";
 import { TaskProgressReporter } from "./runner/progress.js";
@@ -154,7 +156,11 @@ import { evaluateIosVersionChecks, readIosInstalledAppVersion } from "./ios/app-
 import { isRunnerOnline, runnerTtlFrom } from "./runner/status.js";
 import { logWarn } from "./log.js";
 import { errorMessage, writeFileAtomic } from "./util.js";
-import { baselineFor, platformOf, registerSuiteRun } from "./tasks/run-registry.js";
+import {
+  baselineForTask,
+  platformOf,
+  registerSuiteRun
+} from "./tasks/run-registry.js";
 import { runBackfill } from "./tasks/backfill.js";
 import { compareRuns, crossPlatformDeltas, type CompareCaseInput } from "./tasks/run-compare.js";
 import { resolveAppInstallPlan } from "./tasks/app-install.js";
@@ -294,18 +300,23 @@ function normalizeRootPath(input: string): string {
   return stripped === "" ? "/" : stripped;
 }
 
-function localIpv4Address(): string | null {
-  for (const entries of Object.values(os.networkInterfaces())) {
-    for (const entry of entries ?? []) {
-      if (entry.family === "IPv4" && !entry.internal) return entry.address;
-    }
-  }
-  return null;
-}
-
 async function knownRootPaths(store: ProjectStore, hostId: string): Promise<string[]> {
   const projects = (await store.listProjects()).filter((project) => project.hostId === hostId);
   return [...new Set(projects.map((project) => project.rootPath))].sort();
+}
+
+/** 中心项目行按 rootPath 解析；同一路径多主机登记时优先目标主机，避免 scoped 查询漏掉跨项目任务。 */
+async function findCenterProjectRow(
+  store: ProjectStore,
+  rootPath: string,
+  preferHostId: string | null
+): Promise<{ rootPath: string; hostId: string | null } | null> {
+  const rows = (await store.listProjects()).filter((project) => project.rootPath === rootPath);
+  if (rows.length === 0) return null;
+  const hit =
+    (preferHostId === null ? undefined : rows.find((project) => project.hostId === preferHostId)) ??
+    rows[0]!;
+  return { rootPath: hit.rootPath, hostId: hit.hostId };
 }
 
 function parseIgnoreRegions(values: string[]): Array<{ x: number; y: number; width: number; height: number }> | null {
@@ -448,7 +459,7 @@ Usage:
                                      主机队列：status 显示暂停状态与待执行数；pause/resume 暂停/恢复自动领取（[--note <text>] 写入审计）
                                      中心模式：--host <id|hostname>（只连 PG，不构建本机 Runtime）
   mobile-testing-mcp suite schedule add|list|show|enable|disable|remove [options]
-                                     定时回归：add --ref <featureKey>… --every <minutes≥5> [--platform ios|android]… [--baseline latest|none] [--name <n>（缺省＝首个 featureKey）]
+                                     定时回归：add --ref <featureKey>… --every <minutes≥5> [--platform ios|android]… [--baseline latest|none] [--name <n>（缺省＝首个 featureKey）] [--host <id|主机名>]
   mobile-testing-mcp suite backfill [options]   从磁盘产物幂等重建登记（runs + case-sets；--dry-run 只读不写库）
   mobile-testing-mcp suite ui-contract [options] 从 flows.json + 逐屏 .pen 投影 UI 契约（token/几何/状态；--out <dir>；默认经 pen CLI 补 auto-layout 文本几何，--no-bounds 关闭）
   mobile-testing-mcp suite ui-semantics init [options] 从 ui-contract 生成 draft 语义骨架（逐屏 regions:[]；--contract/--out/--force/--json；owner 确认前 draft 不会假绿）
@@ -539,10 +550,15 @@ function logIntegrationReadiness(
 /** 中心下发的 case set JSON/flows 落到 runner 本地设计目录，并把 refs 指向本地文件。 */
 export function materializeTaskDocuments(
   runtime: Pick<Runtime, "configDirAbs" | "project">,
-  bundle: Awaited<ReturnType<NonNullable<ProjectStore["getTaskBundle"]>>> | null
+  bundle: Awaited<ReturnType<NonNullable<ProjectStore["getTaskBundle"]>>> | null,
+  options: { workspaceDir?: string | null } = {}
 ): Map<string, string> {
   const paths = new Map<string, string>();
   if (bundle === null) return paths;
+  const designDirAbs =
+    options.workspaceDir !== undefined && options.workspaceDir !== null
+      ? options.workspaceDir
+      : path.join(runtime.configDirAbs, "design");
   if (
     bundle.taskPlan !== undefined &&
     bundle.taskPlan !== null &&
@@ -555,7 +571,7 @@ export function materializeTaskDocuments(
     }
   }
   if (bundle.documents !== undefined && bundle.documents.length > 0) {
-    const dir = path.join(runtime.configDirAbs, "design", "case-sets");
+    const dir = path.join(designDirAbs, "case-sets");
     fs.mkdirSync(dir, { recursive: true });
     for (const document of bundle.documents) {
       const name = `${document.caseSetId}-${Buffer.from(document.featureKey, "utf8").toString("base64url")}.json`;
@@ -565,9 +581,8 @@ export function materializeTaskDocuments(
     }
   }
   if (bundle.flows !== undefined && bundle.flows !== null && bundle.flows.content !== "") {
-    const dir = path.join(runtime.configDirAbs, "design");
-    fs.mkdirSync(dir, { recursive: true });
-    writeFileAtomic(path.join(dir, "flows.json"), bundle.flows.content);
+    fs.mkdirSync(designDirAbs, { recursive: true });
+    writeFileAtomic(path.join(designDirAbs, "flows.json"), bundle.flows.content);
   }
   return paths;
 }
@@ -913,7 +928,23 @@ async function suiteRunTask(
     say("注意: --fail-on-uncovered 在 task 模式忽略（子集天然不完整）");
   }
 
-  const materialized = materializeTaskDocuments(runtime, bundle);
+  const crossProjectRoot =
+    bundle?.project?.rootPath !== undefined && bundle.project.rootPath !== null
+      ? path.resolve(bundle.project.rootPath)
+      : null;
+  const crossProject =
+    crossProjectRoot !== null &&
+    crossProjectRoot !== path.resolve(runtime.project.rootDir);
+  const taskWorkspaceDir = crossProject
+    ? path.join(runtime.configDirAbs, "runner-workspaces", task.id)
+    : null;
+  const materialized = materializeTaskDocuments(
+    runtime,
+    bundle,
+    taskWorkspaceDir === null ? {} : { workspaceDir: taskWorkspaceDir }
+  );
+  const taskFlowsPath =
+    taskWorkspaceDir === null ? null : path.join(taskWorkspaceDir, "flows.json");
   const sets = (
     bundle?.caseSets ?? (await runtime.store.listCaseSets(runtime.project.rootDir))
   ).map((set) => ({
@@ -1572,6 +1603,8 @@ async function suiteRunTask(
     (leaseTimer as { unref?: () => void }).unref?.();
   }
 
+  const previousFlowsOverride = runtime.designFlowsOverride;
+  runtime.designFlowsOverride = crossProject ? taskFlowsPath : previousFlowsOverride;
   try {
     let markedRunning = false;
     try {
@@ -1746,13 +1779,49 @@ async function suiteRunTask(
         const comparison = compareRuns(
           task.baseline === "none"
             ? null
-            : await baselineFor(runtime, {
-                caseSetId: ref.caseSetId,
-                featureKey: ref.featureKey,
-                platform
-              }),
+            : await baselineForTask(
+                runtime,
+                task.id,
+                {
+                  caseSetId: ref.caseSetId,
+                  featureKey: ref.featureKey,
+                  platform
+                },
+                crossProjectRoot ?? undefined
+              ),
           outcomeCasesOf(report)
         );
+        const manifestAbs = flags.bool("no-save")
+          ? null
+          : await persistSuiteRunManifest(runtime, report, io, {
+              source: "suite-run",
+              startedAtMs,
+              exitCode,
+              coverageIssue: null,
+              strict: flags.bool("strict"),
+              failOnUncovered: false,
+              retry: retryCountOf(flags),
+              options: {
+                ...baseOptions,
+                testsPath: ref.jsonPath,
+                deviceSerial: device,
+                caseIds
+              },
+              quarantinedCaseIds: quarantine.ids,
+              registration: {
+                regressionTaskId: task.id,
+                caseSetId: ref.caseSetId,
+                featureKey: ref.featureKey,
+                featureName: ref.featureName,
+                platform,
+                runner: io.runnerName ?? os.hostname(),
+                caseSetJsonPath: ref.jsonPath
+              }
+            });
+        const artifactPath =
+          crossProject && manifestAbs !== null
+            ? path.relative(runtime.configDirAbs, manifestAbs)
+            : null;
         const runId = await registerSuiteRun(runtime, {
           report,
           trigger: "cli",
@@ -1766,33 +1835,8 @@ async function suiteRunTask(
           exitCode,
           startedAtMs,
           finishedAtMs: Date.now(),
-          manifestPath: flags.bool("no-save")
-            ? null
-            : await persistSuiteRunManifest(runtime, report, io, {
-                source: "suite-run",
-                startedAtMs,
-                exitCode,
-                coverageIssue: null,
-                strict: flags.bool("strict"),
-                failOnUncovered: false,
-                retry: retryCountOf(flags),
-                options: {
-                  ...baseOptions,
-                  testsPath: ref.jsonPath,
-                  deviceSerial: device,
-                  caseIds
-                },
-                quarantinedCaseIds: quarantine.ids,
-                registration: {
-                  regressionTaskId: task.id,
-                  caseSetId: ref.caseSetId,
-                  featureKey: ref.featureKey,
-                  featureName: ref.featureName,
-                  platform,
-                  runner: io.runnerName ?? os.hostname(),
-                  caseSetJsonPath: ref.jsonPath
-                }
-              }),
+          manifestPath: manifestAbs,
+          ...(artifactPath === null ? {} : { artifactPath }),
           comparison
         });
         if (runId) runIds.push(runId);
@@ -1914,6 +1958,7 @@ async function suiteRunTask(
     }
     return exitCode;
   } finally {
+    runtime.designFlowsOverride = previousFlowsOverride;
     if (progressTimer !== null) clearInterval(progressTimer);
     if (leaseTimer !== null && clearLeaseTimer !== null) clearLeaseTimer(leaseTimer);
     if (leaseHeld && localHostId !== null) {
@@ -3866,7 +3911,7 @@ async function suiteTaskOnCenterHost(
     }
     if (action === "list") return await suiteTaskListOnHost(store, scoped, hostId, flags, io);
     if (action === "cancel") {
-      return await suiteTaskCancelOnHost(scoped, hostId, flags, io, env);
+      return await suiteTaskCancelOnHost(scoped, store, hostId, flags, io, env);
     }
     io.errorLog(`suite task ${action ?? ""} 暂不支持 --host（中心模式支持 create|list|cancel）`);
     return 2;
@@ -3912,22 +3957,37 @@ async function suiteTaskCreateOnHost(
   let taskStore = scoped;
   let project = await scoped.getProjectByPath(rootPath);
   if (project === null) {
-    const owner = await store.getProjectByPath(rootPath).catch(() => null);
-    const crossRootRunner =
-      owner !== null &&
-      (await store.listRunners(rootPath).catch(() => [])).some(
-        (runner) => (runner.hostId ?? runner.name) === hostId
-      );
-    if (owner === null || !crossRootRunner) {
+    const ownerRow = await findCenterProjectRow(store, rootPath, hostId);
+    const owner =
+      ownerRow === null
+        ? null
+        : await store.scopeHost(ownerRow.hostId).getProjectByPath(rootPath).catch(() => null);
+    const crossHost = ownerRow !== null && ownerRow.hostId !== hostId;
+    const hostRunners = crossHost ? await listRunnersForHost(store, hostId) : [];
+    if (owner === null || ownerRow === null) {
       const known = await knownRootPaths(scoped, hostId);
       io.errorLog(
         `未知项目：${rootPath}（主机 ${hostId} 已登记：${known.length > 0 ? known.join("、") : "无"}；请先在目标机接入项目）`
       );
       return 2;
     }
-    io.log(`提示：主机 ${hostId} 使用中心项目目录执行（跨机 runner），不要求该主机重复登记项目`);
+    if (crossHost && ownerRow.hostId === null) {
+      io.errorLog(
+        `项目 ${rootPath} 仍是未绑定主机的 legacy 登记；先执行 host adopt-legacy 认领后再定向下发`
+      );
+      return 2;
+    }
+    if (crossHost && hostRunners.length === 0) {
+      io.errorLog(
+        `主机 ${hostId} 尚未在任何项目上报执行机；先启动该主机的 runner 再下发跨项目任务（项目 ${rootPath} 登记在主机 ${ownerRow.hostId ?? "unknown"}）`
+      );
+      return 2;
+    }
+    if (crossHost) {
+      io.log(`提示：主机 ${hostId} 使用中心项目目录执行（跨机 runner），不要求该主机重复登记项目`);
+    }
     project = owner;
-    taskStore = store;
+    taskStore = store.scopeHost(ownerRow.hostId);
   }
   const resolved = resolveTaskRefsFromSets(await taskStore.listCaseSets(rootPath), refs, io);
   if (resolved === null) return 2;
@@ -4049,26 +4109,36 @@ async function suiteTaskListOnHost(
 ): Promise<number> {
   const rawProject = flags.get("project");
   const projectArg = rawProject === null ? null : normalizeRootPath(rawProject);
-  const rootPaths: string[] = [];
+  const selected: Array<{ rootPath: string; hostId: string | null; local: boolean }> = [];
   if (projectArg !== null && projectArg !== "") {
-    if ((await scoped.getProjectByPath(projectArg)) === null) {
+    const row = await findCenterProjectRow(store, projectArg, hostId);
+    if (row === null) {
       const known = await knownRootPaths(scoped, hostId);
       io.errorLog(
         `未知项目：${projectArg}（主机 ${hostId} 已登记：${known.length > 0 ? known.join("、") : "无"}）`
       );
       return 2;
     }
-    rootPaths.push(projectArg);
+    selected.push({ ...row, local: row.hostId === hostId });
   } else {
-    const projects = (await store.listProjects()).filter((project) => project.hostId === hostId);
-    for (const project of projects) {
-      if (!rootPaths.includes(project.rootPath)) rootPaths.push(project.rootPath);
+    for (const project of await store.listProjects()) {
+      selected.push({
+        rootPath: project.rootPath,
+        hostId: project.hostId,
+        local: project.hostId === hostId
+      });
     }
   }
-  const tasks: Awaited<ReturnType<ProjectStore["listRegressionTasks"]>> = [];
-  for (const rootPath of rootPaths) {
-    tasks.push(...(await scoped.listRegressionTasks(rootPath, 50)));
+  const byId = new Map<string, Awaited<ReturnType<ProjectStore["listRegressionTasks"]>>[number]>();
+  for (const row of selected) {
+    const scopedProject = store.scopeHost(row.hostId);
+    const entries = await scopedProject.listRegressionTasks(row.rootPath, 50).catch(() => []);
+    for (const task of entries) {
+      if (!row.local && task.targetHostId !== hostId) continue;
+      byId.set(task.id, task);
+    }
   }
+  const tasks = [...byId.values()];
   tasks.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
   if (flags.bool("json")) {
     io.log(JSON.stringify({ ok: true, hostId, tasks }, null, 2));
@@ -4165,6 +4235,7 @@ async function suiteTaskCancel(
 
 async function suiteTaskCancelOnHost(
   scoped: ProjectStore,
+  store: ProjectStore,
   hostId: string,
   flags: ParsedFlags,
   io: { log: (line: string) => void; errorLog: (line: string) => void },
@@ -4179,16 +4250,33 @@ async function suiteTaskCancelOnHost(
     );
     return 2;
   }
-  if ((await scoped.getProjectByPath(rootPath)) === null) {
+  const row = await findCenterProjectRow(store, rootPath, hostId);
+  if (row === null) {
     const known = await knownRootPaths(scoped, hostId);
     io.errorLog(
       `未知项目：${rootPath}（主机 ${hostId} 已登记：${known.length > 0 ? known.join("、") : "无"}；请先在目标机接入项目）`
     );
     return 2;
   }
+  const taskStore = store.scopeHost(row.hostId);
   const actor = actorFromEnv(env);
   const note = flags.get("note");
-  const task = await scoped.cancelRegressionTask({
+  const existing = await taskStore.getRegressionTask(rootPath, taskId);
+  if (!existing) {
+    io.errorLog(`未找到回归任务 ${taskId}`);
+    return 2;
+  }
+  if (
+    row.hostId !== hostId &&
+    existing.targetHostId !== hostId &&
+    existing.claimedHostId !== hostId
+  ) {
+    io.errorLog(
+      `任务 ${taskId} 不属于主机 ${hostId}（目标主机 ${existing.targetHostId ?? "未指定"} · 认领主机 ${existing.claimedHostId ?? "未指定"}）`
+    );
+    return 2;
+  }
+  const task = await taskStore.cancelRegressionTask({
     rootPath,
     taskId,
     source: "panel",
@@ -4200,7 +4288,7 @@ async function suiteTaskCancelOnHost(
     io.errorLog(`未找到回归任务 ${taskId}`);
     return 2;
   }
-  await recordAuditSafe(scoped, rootPath, {
+  await recordAuditSafe(taskStore, rootPath, {
     domain: "suite",
     action: "action.tasks.cancel",
     result: "ok",
@@ -4298,7 +4386,7 @@ async function suiteScheduleAdd(
   const refs = splitList(flags.list("ref"));
   if (refs.length === 0) {
     io.errorLog(
-      "用法: suite schedule add --ref <featureKey> [--ref …] --every <minutes≥5> [--platform ios|android]… [--baseline latest|none] [--name <n>（缺省＝首个 featureKey）]"
+      "用法: suite schedule add --ref <featureKey> [--ref …] --every <minutes≥5> [--platform ios|android]… [--baseline latest|none] [--name <n>（缺省＝首个 featureKey）] [--host <id|主机名>]"
     );
     return 2;
   }
@@ -4334,6 +4422,25 @@ async function suiteScheduleAdd(
     return 2;
   }
   const name = flags.get("name")?.trim() || refs[0]!;
+  const rawHost = flags.get("host")?.trim() ?? "";
+  let targetHostId: string | null = null;
+  if (rawHost !== "") {
+    const lookup = await resolveHostReference(runtime.store, rawHost);
+    if (!lookup.ok) {
+      if (lookup.reason === "not-found") {
+        io.errorLog(`未知主机 ${rawHost}（用 host list 查看已登记主机）`);
+      } else {
+        io.errorLog(
+          `主机名不唯一：${rawHost}（${lookup.candidates.map((host) => host.id).join("、")}）；请改用主机 id`
+        );
+      }
+      return 2;
+    }
+    targetHostId = lookup.host.id;
+    if (runtime.store.kind !== "postgres") {
+      io.log(`警告：当前存储为 ${runtime.store.kind}，--host 绑定只在中心 PostgreSQL 调度生效`);
+    }
+  }
   try {
     const schedule = await runtime.store.createSchedule({
       rootPath,
@@ -4342,14 +4449,17 @@ async function suiteScheduleAdd(
       platforms,
       baseline,
       everyMinutes,
-      createdBy: "cli"
+      createdBy: "cli",
+      targetHostId
     });
     if (flags.bool("json")) {
       io.log(JSON.stringify({ ok: true, schedule }, null, 2));
       return 0;
     }
     io.log(
-      `定时回归 ${schedule.id}（name=${schedule.name} · every=${schedule.everyMinutes}min · platforms=${schedule.platforms.join(",")} · baseline=${schedule.baseline}）`
+      `定时回归 ${schedule.id}（name=${schedule.name} · every=${schedule.everyMinutes}min · platforms=${schedule.platforms.join(",")} · baseline=${schedule.baseline}${
+        schedule.targetHostId === null ? "" : ` · host=${schedule.targetHostId}`
+      }）`
     );
     for (const key of refs) {
       const hit = latest.get(key)!;
@@ -4380,9 +4490,9 @@ async function suiteScheduleList(
     io.log(
       `${schedule.id} · ${schedule.name} · every ${schedule.everyMinutes}min · ${
         schedule.enabled ? "enabled" : "disabled"
-      } · 上次触发 ${schedule.lastFiredAt ?? "—"}${
-        schedule.lastNote ? ` · ${schedule.lastNote}` : ""
-      }`
+      }${schedule.targetHostId === null ? "" : ` · host ${schedule.targetHostId}`} · 上次触发 ${
+        schedule.lastFiredAt ?? "—"
+      }${schedule.lastNote ? ` · ${schedule.lastNote}` : ""}`
     );
   }
   return 0;
@@ -4414,6 +4524,7 @@ async function suiteScheduleShow(
   );
   io.log(`refs: ${schedule.featureKeys.join("、")}`);
   io.log(`platforms: ${schedule.platforms.join(",")} · baseline: ${schedule.baseline}`);
+  io.log(`目标执行机: ${schedule.targetHostId ?? "—（项目内 runner 触发）"}`);
   io.log(`上次触发: ${schedule.lastFiredAt ?? "—"}${schedule.lastNote ? ` · ${schedule.lastNote}` : ""}`);
   return 0;
 }
@@ -4542,9 +4653,19 @@ async function suiteRunnerCommand(
         port: artifactPort,
         env
       });
-      artifactBaseUrl =
-        artifactEnv.AOS_RUNNER_ADVERTISE_URL?.trim() ||
-        `http://${localIpv4Address() ?? os.hostname()}:${artifactServer.port}`;
+      const advertised = resolveArtifactAdvertiseUrl({
+        env: artifactEnv,
+        interfaces: os.networkInterfaces(),
+        port: artifactServer.port,
+        bindHost: artifactHost
+      });
+      artifactBaseUrl = advertised.url;
+      if (advertised.warning !== null) {
+        io.log(`[runner] ${advertised.warning}`);
+      }
+      if (artifactBaseUrl !== null) {
+        io.log(`[runner] 产物基址：${artifactBaseUrl}`);
+      }
       if (artifactHost === "0.0.0.0" || artifactHost === "::") {
         io.log(
           `[runner] 注意: 产物服务监听 ${artifactHost}（无鉴权只读；范围 .artemis 含 logs/crashes）——仅限受控内网`

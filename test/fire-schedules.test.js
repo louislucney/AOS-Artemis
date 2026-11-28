@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { MemoryStore } from "../dist/db/memory.js";
-import { fireDueSchedules } from "../dist/runner/schedules.js";
+import { fireCenterSchedules, fireDueSchedules } from "../dist/runner/schedules.js";
 import { baseConfig, loadTestRuntime, makeTempProject } from "./helpers.js";
 
 const NOW = Date.parse("2026-10-14T12:00:00.000Z");
@@ -87,6 +87,27 @@ test("fireDueSchedules: 首次到期 → 建任务（最新份引用）+ 推进�
   assert.equal(after.lastFiredAt, NOON);
   assert.equal(after.lastNote, null);
   assert.ok(logs.some((line) => line.includes("触发 夜间回归")));
+});
+
+test("fireCenterSchedules: 只触发 targetHostId 计划，任务带目标主机", async () => {
+  const { store, rootPath } = await setup();
+  await seedCaseSet(store, rootPath);
+  const plain = await addSchedule(store, rootPath, { name: "项目内计划" });
+  const targeted = await addSchedule(store, rootPath, {
+    name: "定向计划",
+    targetHostId: "host-a"
+  });
+  const { io } = makeIo();
+
+  assert.equal(await fireCenterSchedules({ store, now: () => NOW, io }), 1);
+  const tasks = await store.listRegressionTasks(rootPath);
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].createdBy, "schedule:定向计划");
+  assert.equal(tasks[0].targetHostId, "host-a");
+  assert.equal((await store.getSchedule(rootPath, plain.id)).lastFiredAt, null);
+  assert.equal((await store.getSchedule(rootPath, targeted.id)).lastFiredAt, NOON);
+
+  assert.equal(await fireCenterSchedules({ store, now: () => NOW, io }), 0, "窗口已消费");
 });
 
 test("fireDueSchedules: 未到期/窗口边界/disabled 语义", async () => {

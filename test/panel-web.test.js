@@ -193,7 +193,7 @@ test("panel web: 总览 JSON 与 HTML", async () => {
   assert.match(html.body, /存储：会话内存/);
   assert.match(html.body, /demo/);
   assert.match(html.body, /<time datetime="/, "最后活跃相对化（title 绝对）");
-  assert.match(html.body, /生成时间 刚刚/, "总览生成时间相对化（文本通道）");
+  assert.doesNotMatch(html.body, /页面缓存|生成时间/, "总览不再显示缓存/生成时间说明");
   assert.match(html.body, /c-table/, "CSDC 表格");
   assert.match(html.body, /c-badge/, "CSDC 徽章");
   assert.match(html.body, /进入最近活跃项目：demo →/, "首访直达最近活跃项目");
@@ -322,6 +322,42 @@ test("panel web: 新建任务统一走顶部「下一步」卡（无重复空栏
   assert.match(html.body, /<details class="c-details">/, "环境自查与明细折叠");
   assert.match(html.body, /<summary>环境自查与明细/);
   assert.match(html.body, /aria-current="page"[^>]*>项目</, "项目页高亮「项目」导航");
+});
+
+test("panel web: 项目页标题只显示项目名（不显示技术栈徽章）", async () => {
+  const { deps, projectDir } = await makeHarness();
+  fs.writeFileSync(
+    path.join(projectDir, "aos.config.jsonc"),
+    JSON.stringify(baseConfig({ project: { name: "demo", stack: ["android-native"] } }), null, 2),
+    "utf-8"
+  );
+
+  const html = await handlePanelRequest(
+    new URL(`http://x/panel?project=${encodeURIComponent(projectDir)}`),
+    deps
+  );
+  assert.equal(html.status, 200);
+  assert.match(html.body, /<h1>demo<\/h1>/);
+  assert.doesNotMatch(html.body, /Android \(Kotlin\/Java\)/);
+});
+
+test("panel web: 总览栈列只显示平台名，不带语言后缀", async () => {
+  const { deps, projectDir } = await makeHarness();
+  fs.writeFileSync(
+    path.join(projectDir, "aos.config.jsonc"),
+    JSON.stringify(
+      baseConfig({ project: { name: "demo", stack: ["android-native", "ios-native"] } }),
+      null,
+      2
+    ),
+    "utf-8"
+  );
+
+  const html = await handlePanelRequest(new URL("http://x/panel"), deps);
+  assert.equal(html.status, 200);
+  assert.match(html.body, /Android、iOS/);
+  assert.doesNotMatch(html.body, /Kotlin\/Java/);
+  assert.doesNotMatch(html.body, /\(Swift\)/);
 });
 
 test("panel web: 内联 JS 按首个 | 切分（裁决 items indexOf+slice 形状，无 split）", async () => {
@@ -2751,7 +2787,7 @@ test("panel web: 项目事件页（筛选/消费状态）", async () => {
   assert.match(payloadHtml.body, /请补充失败证据/);
 });
 
-test("panel web: 排除名单隐藏项目并显示提示（直接项目 URL 仍可访问）", async () => {
+test("panel web: 排除名单隐藏项目且不再显示提示（直接项目 URL 仍可访问）", async () => {
   const { deps, projectDir } = await makeHarness();
   const excluded = { ...deps, env: { AOS_PANEL_EXCLUDE_PROJECTS: "demo" } };
   const json = JSON.parse((await handlePanelRequest(new URL("http://x/panel.json"), excluded)).body);
@@ -2759,7 +2795,7 @@ test("panel web: 排除名单隐藏项目并显示提示（直接项目 URL 仍�
   assert.equal(json.excludedProjects, 1);
 
   const html = await handlePanelRequest(new URL("http://x/panel"), excluded);
-  assert.match(html.body, /已隐藏 1 个排除项目/);
+  assert.doesNotMatch(html.body, /已隐藏|直接项目 URL 仍可访问/, "总览不再显示排除提示");
   assert.doesNotMatch(
     html.body,
     /<option[^>]*>[^<]*demo/,

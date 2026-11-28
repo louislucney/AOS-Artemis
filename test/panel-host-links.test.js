@@ -366,8 +366,8 @@ test("同一主机同名项目在选项里追加完整路径消歧", async () =>
       )
     ).body
   );
-  assert.match(switcher, new RegExp(`app · A-01（${rootA}）`));
-  assert.match(switcher, new RegExp(`app · A-01（${rootB}）`));
+  assert.match(switcher, new RegExp(`app（${rootA}）`));
+  assert.match(switcher, new RegExp(`app（${rootB}）`));
 });
 
 test("对比表显示主机标签：同路径两主机可区分", async () => {

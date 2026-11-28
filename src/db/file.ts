@@ -688,6 +688,7 @@ export class FileStore implements ProjectStore {
     hostId?: string;
     instanceId?: string;
     capabilities: string[];
+    requireTargetHost?: boolean;
   }): Promise<RegressionTaskRecord | null> {
     if (input.hostId !== undefined && input.hostId !== null) {
       await this.syncHostFromDisk();

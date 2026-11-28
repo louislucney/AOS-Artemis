@@ -477,11 +477,6 @@ function renderBadges(view: UsageWebView): string {
     ` ${cBadge({ label: usageLabel, tone: view.usage.enabled ? "neutral" : "warning" })}</p>`
   ];
   if (view.store.note) parts.push(`<p class="note">${escapeHtml(view.store.note)}</p>`);
-  if (view.excludedProjects > 0) {
-    parts.push(
-      `<p class="note">已隐藏 ${view.excludedProjects} 个项目（服务仓库默认隐藏，或由 <code>AOS_PANEL_EXCLUDE_PROJECTS</code> 指定；直接项目 URL 仍可访问）。</p>`
-    );
-  }
   if (view.usage.note) parts.push(`<p class="note">${escapeHtml(view.usage.note)}</p>`);
   return parts.join("");
 }

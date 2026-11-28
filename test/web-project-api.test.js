@@ -88,28 +88,81 @@ test("web project api: 重名（大小写/NFKC）409 且不落成功审计", asy
   assert.match(failed.summary, /已存在/);
 });
 
-test("web project api: appPackage 必填（缺失/null/空串 400）", async (t) => {
+test("web project api: appPackage 可省略/null/空串，均落为 null", async (t) => {
   const { store, deps } = await setup(t);
-  const missing = await handlePanelActionRequest(
-    action("/panel/api/projects", { name: "no-pkg", platforms: ["android"] }, ADMIN),
+  for (const input of [
+    { name: "no-pkg", platforms: ["android"] },
+    { name: "null-pkg", platforms: ["android"], appPackage: null },
+    { name: "blank-pkg", platforms: ["android"], appPackage: "   " }
+  ]) {
+    const res = await handlePanelActionRequest(action("/panel/api/projects", input, ADMIN), deps);
+    assert.equal(res.status, 200, res.body);
+    const payload = JSON.parse(res.body);
+    assert.equal(payload.project.appPackage, null);
+    const web = await store.getWebProject(payload.project.rootPath);
+    assert.equal(web?.appPackage ?? null, null);
+  }
+  assert.equal((await store.listWebProjects()).length, 3);
+});
+
+test("web project api: 新项目从全局 LLM 池初始化并设默认模型", async (t) => {
+  const { store, deps } = await setup(t);
+  const sourceDir = path.join(deps.workspaceRoot, "source");
+  await mkdir(sourceDir, { recursive: true });
+  await store.upsertProject({ rootPath: sourceDir, name: "source" });
+  await store.upsertLlm(sourceDir, {
+    name: "deepseek",
+    provider: "custom",
+    model: "deepseek-flash",
+    baseUrl: "https://api.deepseek.com",
+    apiKey: "sk-test",
+    makeActive: true
+  });
+  await store.upsertLlm(sourceDir, {
+    name: "gpt-4o",
+    provider: "openai",
+    model: "gpt-4o",
+    baseUrl: "https://api.openai.com/v1",
+    apiKey: "sk-openai",
+    makeActive: false
+  });
+
+  const page = await handlePanelRequest(new URL("http://x/panel"), {
+    ...deps,
+    capabilities: { actions: true, usage: true, mode: "http", role: "admin" }
+  });
+  const select = page.body.match(/<select name="llm"[\s\S]*?<\/select>/)?.[0] ?? "";
+  assert.match(select, /deepseek-flash/, "模型池显示模型名");
+  assert.match(select, /gpt-4o/);
+  assert.doesNotMatch(select, /source/, "下拉不挂来源项目名");
+  assert.doesNotMatch(page.body, /sk-test|sk-openai/, "LLM key 不出现在页面");
+
+  const res = await handlePanelActionRequest(
+    action(
+      "/panel/api/projects",
+      {
+        name: "with-llm",
+        platforms: ["android"],
+        llm: JSON.stringify({
+          name: "deepseek",
+          provider: "custom",
+          model: "deepseek-flash"
+        })
+      },
+      ADMIN
+    ),
     deps
   );
-  assert.equal(missing.status, 400);
-  assert.match(JSON.parse(missing.body).error, /appPackage/);
-
-  const nullPkg = await handlePanelActionRequest(
-    action("/panel/api/projects", { name: "null-pkg", platforms: ["android"], appPackage: null }, ADMIN),
-    deps
-  );
-  assert.equal(nullPkg.status, 400);
-
-  const blankPkg = await handlePanelActionRequest(
-    action("/panel/api/projects", { name: "blank-pkg", platforms: ["android"], appPackage: "   " }, ADMIN),
-    deps
-  );
-  assert.equal(blankPkg.status, 400);
-
-  assert.equal((await store.listWebProjects()).length, 0);
+  assert.equal(res.status, 200, res.body);
+  const payload = JSON.parse(res.body);
+  assert.equal(payload.project.llm.name, "deepseek");
+  assert.equal(payload.project.llmPool, 2);
+  const llms = await store.listLlms(payload.project.rootPath);
+  assert.equal(llms.length, 2);
+  const active = llms.find((entry) => entry.isActive);
+  assert.equal(active?.name, "deepseek");
+  assert.equal(active?.apiKey, "sk-test");
+  assert.equal(llms.find((entry) => entry.name === "gpt-4o")?.apiKey, "sk-openai");
 });
 
 test("web project api: customerName 接受显式 null 与省略", async (t) => {
@@ -331,7 +384,17 @@ test("web project api: 总览新增项目表单（admin 可见/提交；非 admi
   assert.match(admin.body, /value="android"/);
   assert.match(admin.body, /value="ios"/);
   assert.match(admin.body, /name="appPackage"/);
+  assert.match(admin.body, /name="llm"/);
   assert.match(admin.body, /name="customerName"/);
+  assert.match(admin.body, /class="c-modal-form"/);
+  assert.match(admin.body, /class="c-modal-grid"/);
+  assert.match(admin.body, /class="c-modal-actions"/);
+  assert.match(admin.body, /class="c-modal-check"/);
+  assert.match(admin.body, /<legend>平台<\/legend>/);
+  assert.match(admin.body, /创建中…/, "提交时展示进行中状态");
+  assert.match(admin.body, /submit\.disabled=value/, "提交期间禁用按钮，避免重复创建");
+  assert.match(admin.body, /AbortController/, "关闭弹窗时中止未完成的创建请求");
+  assert.match(admin.body, /document\.getElementById\('create-project-status'\)/, "关闭弹窗清理状态");
   assert.match(admin.body, /X-AOS-Console/);
   assert.match(admin.body, /aosFlash/);
   assert.match(admin.body, /location\.href='\/panel\?project='/);
@@ -339,6 +402,17 @@ test("web project api: 总览新增项目表单（admin 可见/提交；非 admi
   assert.match(admin.body, /data-aos-bound/, "绑定时应有幂等守卫");
   assert.match(admin.body, /window\.aosOnRefresh/, "自动刷新后应重新绑定表单");
   assert.match(admin.body, /prevHook/, "应链式保留既有 aosOnRefresh");
+
+  const demoDir = path.join(deps.workspaceRoot, "demo");
+  await mkdir(demoDir, { recursive: true });
+  await deps.store.upsertProject({ rootPath: demoDir, name: "demo" });
+  const requested = await handlePanelRequest(new URL("http://x/panel?new=1"), {
+    ...deps,
+    capabilities: { actions: true, usage: true, mode: "http", role: "admin" }
+  });
+  assert.match(requested.body, /<dialog class="c-modal" id="new-project"/);
+  assert.match(requested.body, /showModal/, "新增项目以模态对话框打开");
+  assert.doesNotMatch(requested.body, /<details class="c-details" id="new-project"/);
 
   const viewer = await handlePanelRequest(new URL("http://x/panel"), {
     ...deps,

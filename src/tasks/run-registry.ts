@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 
-import type { SuiteRunCaseRecord, SuiteRunRecord } from "../db/types.js";
+import type { ProjectStore, SuiteRunCaseRecord, SuiteRunRecord } from "../db/types.js";
 import { recordAuditSafe } from "../db/audit-event.js";
 import { classifyIosSerial } from "../device/ios.js";
 import type { SuiteRunReport } from "../figma/suite-runner.js";
@@ -34,6 +34,8 @@ export interface BuildSuiteRunInput {
   startedAtMs: number;
   finishedAtMs: number;
   manifestPath?: string | null;
+  /** 登记给中心/面板的产物相对路径（相对 runner `.artemis`）；缺省用 manifestPath。 */
+  artifactPath?: string | null;
   /** 批次清单 runId；缺省时尝试从 manifestPath 读取。 */
   runId?: string | null;
   comparison?: unknown;
@@ -86,7 +88,7 @@ export function buildSuiteRunInput(input: BuildSuiteRunInput): {
       failureDomains,
       gateResult: input.exitCode === 0 ? "pass" : "fail",
       exitCode: input.exitCode,
-      manifestPath: input.manifestPath ?? null,
+      manifestPath: input.artifactPath ?? input.manifestPath ?? null,
       comparison: input.comparison ?? null,
       apiReview: apiReviewSnapshot(input.report.testsPath)
     },
@@ -131,6 +133,35 @@ export async function resolveRunRefs(
   }
 }
 
+/** 跨项目任务基线：优先走控制面按 taskId 解析；本机存储回退 rootPathOverride。 */
+export async function baselineForTask(
+  runtime: Runtime,
+  taskId: string,
+  ref: { caseSetId: string; featureKey: string; platform: string },
+  rootPathOverride?: string
+): Promise<CompareCaseInput[] | null> {
+  if (typeof runtime.store.getTaskBaseline === "function") {
+    try {
+      const cases = await runtime.store.getTaskBaseline({
+        taskId,
+        caseSetId: ref.caseSetId,
+        featureKey: ref.featureKey,
+        platform: ref.platform
+      });
+      if (cases === null) return null;
+      return cases.map((entry) => ({
+        caseId: entry.caseId,
+        name: entry.name,
+        outcome: entry.status === "passed" ? "passed" : "failed"
+      }));
+    } catch (error) {
+      logWarn(`跨项目基线查询失败（按无基线处理）：${errorMessage(error)}`);
+      return null;
+    }
+  }
+  return await baselineFor(runtime, ref, undefined, rootPathOverride);
+}
+
 export async function registerSuiteRun(
   runtime: Runtime,
   input: BuildSuiteRunInput
@@ -143,7 +174,7 @@ export async function registerSuiteRun(
       cases: built.cases,
       createdAt: built.run.finishedAt
     });
-    await recordAuditSafe(runtime.store, runtime.project.rootDir, {
+    const audit: Parameters<ProjectStore["recordAudit"]>[1] = {
       domain: "suite",
       action: "run.recorded",
       result: "ok",
@@ -154,7 +185,24 @@ export async function registerSuiteRun(
         featureKey: input.featureKey ?? undefined,
         taskId: input.regressionTaskId ?? undefined
       }
-    });
+    };
+    if (
+      input.regressionTaskId !== null &&
+      input.regressionTaskId !== undefined &&
+      typeof runtime.store.recordAuditForTask === "function"
+    ) {
+      try {
+        await runtime.store.recordAuditForTask({
+          rootPath: runtime.project.rootDir,
+          taskId: input.regressionTaskId,
+          input: audit
+        });
+      } catch (error) {
+        logWarn(`批次审计写入任务项目失败（忽略）：${errorMessage(error)}`);
+      }
+    } else {
+      await recordAuditSafe(runtime.store, runtime.project.rootDir, audit);
+    }
     return record.id;
   } catch (error) {
     logWarn(`suite run 登记失败（不影响执行）：${errorMessage(error)}`);
@@ -165,10 +213,12 @@ export async function registerSuiteRun(
 export async function baselineFor(
   runtime: Runtime,
   ref: { caseSetId: string; featureKey: string; platform: string },
-  excludeRunId?: string
+  excludeRunId?: string,
+  rootPathOverride?: string
 ): Promise<CompareCaseInput[] | null> {
   try {
-    const runs = await runtime.store.listSuiteRuns(runtime.project.rootDir, {
+    const rootPath = rootPathOverride ?? runtime.project.rootDir;
+    const runs = await runtime.store.listSuiteRuns(rootPath, {
       caseSetId: ref.caseSetId,
       featureKey: ref.featureKey,
       platform: ref.platform,

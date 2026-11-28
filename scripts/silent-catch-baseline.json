@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "generatedAt": "2026-11-17T16:21:25.921Z",
+  "generatedAt": "2026-11-25T16:03:25.666Z",
   "note": "存量静默 catch 基线（按文件计数 + 内容哈希）；新增或替换请改代码或显式 --update-baseline",
   "files": {
     "src/artemis/android-trace.ts": {
@@ -316,8 +316,8 @@
       "hash": "acf1f444d0ba3535534ed7c00acd6d9fa2cafe0452e06e98013a47fc24d4030c"
     },
     "src/suite-command.ts": {
-      "count": 37,
-      "hash": "0c8b660936281231f50f3ab2a2bad7df8df992f994b51cc451d6d022f21518b6"
+      "count": 39,
+      "hash": "54bab02d01ebba106af1e840653c525769b54ca84329eb7aa853d73fcbd44097"
     },
     "src/tasks/ledger.ts": {
       "count": 1,

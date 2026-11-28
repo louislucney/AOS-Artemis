@@ -64,6 +64,43 @@ async function makeHostsHarness() {
   return { store, projectDir, deps };
 }
 
+test("面板 IP 复用忽略 loopback，只认真实共享地址", async () => {
+  const { store, deps } = await makeHostsHarness();
+  await store.upsertHost({
+    id: "h2",
+    hostname: "MacBook-B",
+    osPlatform: "darwin",
+    kind: "mac",
+    ipPrimary: "10.0.0.6"
+  });
+  const at = new Date(T0 - 60_000).toISOString();
+  for (const hostId of ["h1", "h2"]) {
+    await store.upsertHostAddresses({
+      hostId,
+      addresses: [
+        { source: "observed-pg", iface: "", family: "ipv4", address: "127.0.0.1" },
+        { source: "observed-pg", iface: "", family: "ipv4", address: "169.254.1.2" }
+      ],
+      at
+    });
+  }
+
+  const loopbackOnly = await buildPanelOverview(deps);
+  assert.equal(loopbackOnly.machines.find((machine) => machine.id === "h1")?.ipShared, false);
+  assert.equal(loopbackOnly.machines.find((machine) => machine.id === "h2")?.ipShared, false);
+
+  for (const hostId of ["h1", "h2"]) {
+    await store.upsertHostAddresses({
+      hostId,
+      addresses: [{ source: "observed-pg", iface: "", family: "ipv4", address: "10.0.0.9" }],
+      at
+    });
+  }
+  const realShared = await buildPanelOverview(deps);
+  assert.equal(realShared.machines.find((machine) => machine.id === "h1")?.ipShared, true);
+  assert.equal(realShared.machines.find((machine) => machine.id === "h2")?.ipShared, true);
+});
+
 test("面板总览渲染主机名/Mac/双在线/IP/漂移", async () => {
   const { deps } = await makeHostsHarness();
 

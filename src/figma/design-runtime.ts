@@ -19,6 +19,8 @@ export interface DesignLlmEntry {
  * object so credentials never fall back to process env / project `.env`. */
 export interface DesignRuntimeLike {
   configDirAbs: string;
+  /** 跨项目任务：本次执行临时指向任务工作区的 flows.json。 */
+  designFlowsOverride?: string | null;
   project: {
     rootDir: string;
     dotenvValues?: Record<string, string>;

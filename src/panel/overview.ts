@@ -60,6 +60,7 @@ import {
 } from "../figma/run-manifest.js";
 import { jiraConfigFrom, type ResolvedJiraConfig } from "../jira/config.js";
 import { entriesFromConfig, entryFromStore, entryIssues, withEnvKeyFallback } from "../llm/registry.js";
+import { llmEntryKey } from "../llm/catalog.js";
 import { scanProjectEnv, type EnvScanResult } from "../projects/scan.js";
 import { detectProjectStacks, type StackId } from "../projects/stack.js";
 import { outcomeOf, type TaskOutcome } from "../tasks/outcome.js";
@@ -68,6 +69,7 @@ import {
   collectVerdictExits,
   type VerdictEnvironmentGroup
 } from "../tasks/verdict-exits.js";
+import { findRunnerByIdOrName, listAllRunners } from "../runner/host-runners.js";
 import { isRunnerOnline, runnerTtlFrom } from "../runner/status.js";
 import {
   buildPanelUsageCostView,
@@ -91,6 +93,17 @@ export const PANEL_STANDALONE_LIMIT_DEFAULT = 20;
 
 /** `ip-shared` 判定窗口：同一 `observed-pg` 地址在 10 分钟内出现于多台主机。 */
 export const PANEL_IP_SHARED_WINDOW_MS = 600_000;
+
+/** loopback/链路本地/未指定地址只代表本机连接，不参与「IP 复用」判定。 */
+function isShareableObservedAddress(address: string): boolean {
+  const value = address.trim().toLowerCase();
+  if (value === "" || value === "localhost" || value === "::1" || value === "::" || value === "0.0.0.0") {
+    return false;
+  }
+  if (value.startsWith("127.") || value.startsWith("::ffff:127.")) return false;
+  if (value.startsWith("169.254.") || value.startsWith("fe80:")) return false;
+  return true;
+}
 
 /** 批次空态原因清单（面板不做断言式归因：读不到 runner 进程 env）。 */
 export const PANEL_BATCH_EMPTY_CAUSES = [
@@ -153,6 +166,17 @@ export interface PanelProjectRow {
   warnings: string[];
 }
 
+export interface PanelLlmChoice {
+  /** 模型池条目键：provider + model + name。 */
+  key: string;
+  name: string;
+  provider: string;
+  model: string;
+  baseUrl: string | null;
+  /** 该模型在中心池中是否为某个项目的当前默认。 */
+  active: boolean;
+}
+
 export interface PanelOverview {
   ok: true;
   generatedAt: string;
@@ -160,6 +184,8 @@ export interface PanelOverview {
   host: { serviceRepo: string; deps: DepsStatus["status"]; buildStale: boolean | null };
   workspaceRoot: string | null;
   projects: PanelProjectRow[];
+  /** 已配置且具备凭证的 LLM 条目，供新增项目选择默认 LLM（不含 key）。 */
+  llmChoices: PanelLlmChoice[];
   /** 被服务仓库默认规则或 `AOS_PANEL_EXCLUDE_PROJECTS` 从总览/对比隐藏的项目数（直接项目 URL 仍可访问）。 */
   excludedProjects: number;
   /** 接入主机注册表（中心 PG 专属）；无台账时为空，面板显示“单机模式”。 */
@@ -486,7 +512,11 @@ export function artifactUrl(
   absPath: string | null
 ): string | null {
   if (artifactBaseUrl === null || absPath === null) return null;
-  const rel = path.relative(path.join(rootPath, ".artemis"), absPath);
+  const windowsAbsolute = /^[A-Za-z]:[\\/]/.test(absPath) || absPath.startsWith("\\\\");
+  const rel =
+    path.isAbsolute(absPath) || windowsAbsolute
+      ? path.relative(path.join(rootPath, ".artemis"), absPath)
+      : path.normalize(absPath);
   if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
   const base = artifactBaseUrl.replace(/\/+$/, "");
   if (rel === "") return `${base}/artifact/`;
@@ -1121,7 +1151,7 @@ async function buildMachineRows(
     }
     addressesByHost.set(host.id, addresses);
     for (const entry of addresses) {
-      if (entry.source !== "observed-pg") continue;
+      if (entry.source !== "observed-pg" || !isShareableObservedAddress(entry.address)) continue;
       const at = Date.parse(entry.lastSeenAt);
       if (!Number.isFinite(at) || nowMs - at > PANEL_IP_SHARED_WINDOW_MS) continue;
       observedPgByAddress.set(entry.address, (observedPgByAddress.get(entry.address) ?? 0) + 1);
@@ -1159,7 +1189,10 @@ async function buildMachineRows(
     for (const root of roots) pendingTasks += pendingByProject.get(root) ?? 0;
 
     const ipShared = addresses.some(
-      (entry) => entry.source === "observed-pg" && (observedPgByAddress.get(entry.address) ?? 0) > 1
+      (entry) =>
+        entry.source === "observed-pg" &&
+        isShareableObservedAddress(entry.address) &&
+        (observedPgByAddress.get(entry.address) ?? 0) > 1
     );
 
     return {
@@ -1250,6 +1283,32 @@ export async function buildPanelOverview(deps: PanelDeps): Promise<PanelOverview
     nowMs
   );
 
+  const llmByKey = new Map<string, PanelLlmChoice>();
+  for (const entry of allEntries) {
+    const entries = await safeStore(() => deps.store.listLlms(entry.rootPath), []);
+    for (const llm of entries) {
+      if ((llm.apiKey ?? "") === "" && llm.poolTokenId === null) continue;
+      const key = llmEntryKey(llm);
+      const existing = llmByKey.get(key);
+      if (existing === undefined || (llm.isActive && !existing.active)) {
+        llmByKey.set(key, {
+          key,
+          name: llm.name,
+          provider: llm.provider,
+          model: llm.model,
+          baseUrl: llm.baseUrl,
+          active: llm.isActive
+        });
+      }
+    }
+  }
+  const llmChoices = [...llmByKey.values()].sort(
+    (left, right) =>
+      Number(right.active) - Number(left.active) ||
+      left.name.localeCompare(right.name) ||
+      left.model.localeCompare(right.model)
+  );
+
   return {
     ok: true,
     generatedAt: new Date(nowMs).toISOString(),
@@ -1257,6 +1316,7 @@ export async function buildPanelOverview(deps: PanelDeps): Promise<PanelOverview
     host: { serviceRepo: host.serviceRepo, deps: host.deps.status, buildStale: host.buildStale },
     workspaceRoot: deps.workspaceRoot ?? null,
     projects,
+    llmChoices,
     excludedProjects,
     machines,
     warnings: []
@@ -1481,7 +1541,9 @@ function comparisonView(value: unknown): PanelTaskRunView["comparison"] {
 /** 任务页的 UI 汇总来自批次清单；远端执行机的清单在本机不可读时如实留空。 */
 function taskRunUi(rootPath: string, manifestPath: string | null): UiSummary | null {
   if (manifestPath === null) return null;
-  const abs = path.isAbsolute(manifestPath) ? manifestPath : path.resolve(rootPath, manifestPath);
+  const abs = path.isAbsolute(manifestPath)
+    ? manifestPath
+    : path.join(rootPath, ".artemis", manifestPath);
   const read = loadRunManifest(rootPath, abs);
   return read.kind === "ok" ? (read.manifest.summary.ui ?? null) : null;
 }
@@ -1589,17 +1651,32 @@ export async function buildPanelTaskDetail(
   const executionPlan = readTaskExecutionPlan(rootPath, taskId);
 
   const runners: PanelRunnerView[] = [];
+  const runnerTtlMs = runnerTtlFrom(deps.env ?? process.env);
+  const runnerNowMs = (deps.now ?? (() => Date.now()))();
   try {
-    const ttlMs = runnerTtlFrom(deps.env ?? process.env);
-    const nowMs = (deps.now ?? (() => Date.now()))();
     for (const record of await deps.store.listRunners(rootPath)) {
-      runners.push(runnerView(record, nowMs, ttlMs));
+      runners.push(runnerView(record, runnerNowMs, runnerTtlMs));
     }
   } catch (error) {
     warnings.push(`执行机读取失败：${errorMessage(error)}`);
   }
+  if (
+    task.claimedBy !== null &&
+    !runners.some((entry) => entry.id === task.claimedBy || entry.name === task.claimedBy)
+  ) {
+    try {
+      const crossProject = await findRunnerByIdOrName(deps.store, task.claimedBy);
+      if (crossProject !== null) {
+        runners.push(runnerView(crossProject, runnerNowMs, runnerTtlMs));
+      }
+    } catch (error) {
+      warnings.push(`跨项目执行机读取失败：${errorMessage(error)}`);
+    }
+  }
   const runner = task.claimedBy
-    ? (runners.find((entry) => entry.id === task.claimedBy) ?? null)
+    ? (runners.find(
+        (entry) => entry.id === task.claimedBy || entry.name === task.claimedBy
+      ) ?? null)
     : null;
 
   const latestRun = runs[0] ?? null;
@@ -1715,11 +1792,14 @@ export async function buildPanelReviewQueue(
 
   const baseByTaskId = new Map<string, string | null>();
   try {
-    const runnerById = new Map(
-      (await deps.store.listRunners(rootPath)).map((runner) => [runner.id, runner])
-    );
+    const allRunners = await listAllRunners(deps.store);
+    const runnerById = new Map(allRunners.map((runner) => [runner.id, runner]));
+    const runnerByName = new Map(allRunners.map((runner) => [runner.name, runner]));
     for (const task of await deps.store.listRegressionTasks(rootPath, 50)) {
-      const runner = task.claimedBy === null ? undefined : runnerById.get(task.claimedBy);
+      const runner =
+        task.claimedBy === null
+          ? undefined
+          : (runnerById.get(task.claimedBy) ?? runnerByName.get(task.claimedBy));
       baseByTaskId.set(task.id, runner?.artifactBaseUrl ?? null);
     }
   } catch (error) {

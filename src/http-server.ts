@@ -59,6 +59,8 @@ import type { ProjectEventQuery, ProjectStore } from "./db/types.js";
 import { Runtime } from "./runtime.js";
 import { RuntimeHost } from "./runtime-host.js";
 import { createServerForRuntime, inProcessToolCatalog } from "./server.js";
+import { resolveCenterPublicBase } from "./runner/control/public-base.js";
+import { fireCenterSchedules } from "./runner/schedules.js";
 import { sweepStaleTasks, SWEEP_INTERVAL_MS } from "./tasks/sweeper.js";
 import { handleUsageRequest } from "./usage/web.js";
 import { AOS_MCP_VERSION, errorMessage, isBuildStale, log, maskSecret } from "./util.js";
@@ -391,28 +393,23 @@ export async function createAosHttpServer(options: HttpServerOptions = {}): Prom
               return;
             }
           }
-          const forwardedProto = req.headers["x-forwarded-proto"];
-          const forwardedHost = req.headers["x-forwarded-host"];
-          const proto =
-            (Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto)
-              ?.split(",")[0]
-              ?.trim() ||
-            ((req.socket as { encrypted?: boolean }).encrypted === true ? "https" : "http");
-          const hostHeader =
-            (Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost)
-              ?.split(",")[0]
-              ?.trim() ||
-            req.headers.host ||
-            `${host}:${port}`;
-          const configuredPublicBase = (process.env.AOS_CENTER_PUBLIC_URL ?? "").trim();
+          const publicBase = resolveCenterPublicBase({
+            env: process.env,
+            forwardedProto: req.headers["x-forwarded-proto"],
+            forwardedHost: req.headers["x-forwarded-host"],
+            forwardedPort: req.headers["x-forwarded-port"],
+            hostHeader: req.headers.host,
+            bindHost: host,
+            port,
+            encrypted: (req.socket as { encrypted?: boolean }).encrypted === true
+          });
           const suiteResponse = await handleSuiteControlRequest({
             method: req.method ?? "GET",
             url,
             headers: req.headers,
             store,
             env: process.env,
-            publicBaseUrl:
-              configuredPublicBase !== "" ? configuredPublicBase : `${proto}://${hostHeader}`,
+            publicBaseUrl: publicBase.baseUrl,
             ...(suiteBody === undefined ? {} : { body: suiteBody })
           });
           res.writeHead(suiteResponse.status, {
@@ -1091,6 +1088,27 @@ export async function createAosHttpServer(options: HttpServerOptions = {}): Prom
   log(
     `${CLI_NAME} HTTP 已启动: ${tls === undefined ? "http" : "https"}://${host}:${actualPort}/mcp/<project>（workspace: ${workspaceRoot}${tls?.requestClientCert === true ? "，mTLS" : ""}${tls === undefined ? "" : "，HTTP/2"}）`
   );
+  const effectivePublicBase = resolveCenterPublicBase({
+    env: process.env,
+    bindHost: host,
+    port: actualPort,
+    encrypted: tls !== undefined
+  });
+  if (effectivePublicBase.source === "env") {
+    log(`中心公开地址：${effectivePublicBase.baseUrl}`);
+  } else if ((process.env.AOS_RUNNER_SHARED_LLM ?? "").trim() === "1") {
+    log(
+      `中心未设置 AOS_CENTER_PUBLIC_URL：runner LLM 代理地址将按请求 Host 推导（当前 ${effectivePublicBase.baseUrl}）；反代/隧道/跨机场景请设置局域网地址`,
+      "warn"
+    );
+  }
+  if (
+    effectivePublicBase.source === "env" &&
+    effectivePublicBase.loopbackOrUnspecified &&
+    effectivePublicBase.warning !== null
+  ) {
+    log(effectivePublicBase.warning, "warn");
+  }
 
   const runCancellationSweep = (): void => {
     void sweepStaleTasks({ store, allHosts: true })
@@ -1103,8 +1121,24 @@ export async function createAosHttpServer(options: HttpServerOptions = {}): Prom
   const sweepTimer = setInterval(runCancellationSweep, SWEEP_INTERVAL_MS);
   sweepTimer.unref?.();
 
+  const runCenterSchedules = (): void => {
+    void fireCenterSchedules({ store })
+      .then((fired) => {
+        if (fired > 0) log(`中心定时回归触发：${fired} 条`);
+      })
+      .catch((error) => log(`中心定时回归检查失败: ${errorMessage(error)}`, "warn"));
+  };
+  const centerSchedulesEnabled = (process.env.AOS_CENTER_SCHEDULES ?? "").trim() !== "0";
+  let scheduleTimer: ReturnType<typeof setInterval> | null = null;
+  if (centerSchedulesEnabled) {
+    runCenterSchedules();
+    scheduleTimer = setInterval(runCenterSchedules, SWEEP_INTERVAL_MS);
+    scheduleTimer.unref?.();
+  }
+
   const close = async (): Promise<void> => {
     if (tlsReloadTimer !== null) clearInterval(tlsReloadTimer);
+    if (scheduleTimer !== null) clearInterval(scheduleTimer);
     clearInterval(sweepTimer);
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     runtimes.clear();

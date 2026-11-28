@@ -14,6 +14,7 @@ export function createHybridSuiteStore(
   const overrides: Overrides = {
     getRegressionTask: (rootPath, id) => client.getRegressionTask(rootPath, id),
     getTaskBundle: (rootPath, id) => client.getTaskBundle(rootPath, id),
+    getTaskBaseline: (input) => client.getTaskBaseline(input),
     downloadTaskApp: (rootPath, id) => client.downloadTaskApp(rootPath, id),
     downloadTaskMaterials: (rootPath, id) => client.downloadTaskMaterials(rootPath, id),
     updateRegressionTask: (rootPath, id, patch) =>
@@ -53,7 +54,8 @@ export function createHybridSuiteStore(
     updateSchedule: (rootPath, scheduleId, patch) =>
       client.updateSchedule(rootPath, scheduleId, patch),
     createRegressionTask: (input) => client.createRegressionTask(input),
-    recordAudit: (rootPath, input) => client.recordAudit(rootPath, input)
+    recordAudit: (rootPath, input) => client.recordAudit(rootPath, input),
+    recordAuditForTask: (input) => client.recordAuditForTask(input)
   };
 
   const wrap = (store: ProjectStore): ProjectStore =>

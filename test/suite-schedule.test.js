@@ -10,6 +10,13 @@ async function setup() {
   const store = new MemoryStore();
   const { runtime } = await loadTestRuntime(dir, { store });
   await runtime.store.upsertProject({ rootPath: runtime.project.rootDir, name: "p" });
+  await store.upsertHost({
+    id: "h-a",
+    hostname: "mac-a",
+    kind: "mac",
+    osPlatform: "darwin",
+    capabilities: ["android"]
+  });
   await store.recordCaseSet({
     rootPath: runtime.project.rootDir,
     source: "pen:a.pen",
@@ -64,7 +71,9 @@ test("suite schedule add：落库（缺省 name=首个 featureKey；平台去重
     "--every",
     "60",
     "--baseline",
-    "none"
+    "none",
+    "--host",
+    "mac-a"
   ]);
   assert.equal(added.code, 0);
   assert.ok(added.logs.some((line) => line.includes("定时回归")));
@@ -75,8 +84,22 @@ test("suite schedule add：落库（缺省 name=首个 featureKey；平台去重
   assert.equal(schedules[0].everyMinutes, 60);
   assert.equal(schedules[0].baseline, "none");
   assert.equal(schedules[0].enabled, true);
+  assert.equal(schedules[0].targetHostId, "h-a");
   assert.equal(schedules[0].createdBy, "cli");
   assert.ok(added.logs.some((line) => line.includes(schedules[0].id)));
+
+  const badHost = await runCli(runtime, [
+    "schedule",
+    "add",
+    "--ref",
+    "f-登录-aaaa1111",
+    "--every",
+    "60",
+    "--host",
+    "nope"
+  ]);
+  assert.equal(badHost.code, 2);
+  assert.match(badHost.errors.join("\n"), /未知主机/);
 
   const unknownRef = await runCli(runtime, [
     "schedule",

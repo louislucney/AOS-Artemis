@@ -461,6 +461,12 @@ test("console pages: 任务与结果统一列出套件任务", async () => {
   assert.match(html.body, /section=tasks/);
   assert.match(html.body, /task=/);
   assert.match(html.body, /新建测试/);
+  assert.match(html.body, /class="c-page-head"/);
+  assert.match(html.body, /class="c-page-actions"[\s\S]*?新建测试/);
+  assert.match(html.body, /class="c-list-toolbar"/);
+  assert.match(html.body, /class="c-list-search"/);
+  assert.match(html.body, /<label class="sr-only" for="task-search">搜索任务<\/label>/);
+  assert.doesNotMatch(html.body, /<caption>任务与结果<\/caption>/);
 
   const hit = await handlePanelRequest(url(rootPath, "tasks", { q: task.id.slice(0, 12) }), deps);
   assert.match(hit.body, new RegExp(task.id.slice(0, 12)));
@@ -469,11 +475,20 @@ test("console pages: 任务与结果统一列出套件任务", async () => {
   assert.doesNotMatch(miss.body, new RegExp(task.id.slice(0, 12)));
 });
 
-test("console pages: 新建测试 landing 只保留套件回归入口", async () => {
+test("console pages: 新建测试 landing 同时提供新增测试与套件回归入口", async () => {
   const { deps, rootPath } = await setup();
   const landing = await handlePanelRequest(url(rootPath, "create"), deps);
   assert.equal(landing.status, 200);
   assert.match(landing.body, /新建测试/);
+  assert.match(landing.body, /新增测试/);
+  assert.match(landing.body, /id="create-import-form"/);
+  assert.match(landing.body, /id="create-import-file"[^>]*accept="\.xlsx,\.csv"/);
+  assert.match(landing.body, /id="create-import-submit"[^>]*>新增测试/);
+  assert.match(landing.body, /fd\.append\('kind','excel'\)/);
+  assert.match(landing.body, /id="asset-upload-status"/);
+  assert.match(landing.body, /id="design-import-modal"/);
+  assert.match(landing.body, /aosDesignImport/);
+  assert.match(landing.body, /设计增强/);
   assert.match(landing.body, /开始套件回归|先去导入用例集/);
   assert.doesNotMatch(landing.body, /MCP 原生执行/);
   assert.doesNotMatch(landing.body, /网页测试（历史）/);
@@ -488,6 +503,19 @@ test("console pages: 新建测试 landing 只保留套件回归入口", async ()
   assert.equal(legacyWeb.status, 200);
   assert.match(legacyWeb.body, /新建测试 · 套件回归/);
   assert.doesNotMatch(legacyWeb.body, /Maestro 网页测试已移除/);
+});
+
+test("console pages: 新建测试内嵌上传在只读模式禁用且不注入设计弹窗", async () => {
+  const { deps, rootPath } = await setup();
+  const readOnly = {
+    ...deps,
+    capabilities: { actions: false, role: "viewer", mode: "standalone" }
+  };
+  const html = await handlePanelRequest(url(rootPath, "create"), readOnly);
+  assert.equal(html.status, 200);
+  assert.match(html.body, /id="create-import-submit"[^>]*disabled/);
+  assert.doesNotMatch(html.body, /id="design-import-modal"/);
+  assert.match(html.body, /写动作未启用|写动作需要/);
 });
 
 test("console pages: 任务列表分页（25/页，保留搜索条件）", () => {

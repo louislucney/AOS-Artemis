@@ -33,6 +33,7 @@ test("console shell: 自动刷新＝局部轮询（无整页刷新；缩小动�
   assert.match(html, /id="aos-live-toggle"/, "暂停/继续控制");
   assert.match(html, /clearInterval\(timer\)/, "暂停可生效");
   assert.match(html, /DOMParser/, "轮询替换 console-main 局部内容");
+  assert.match(html, /document\.querySelector\("dialog\[open\]"\)/, "弹窗打开时暂停轮询，不清空输入");
   assert.match(
     html,
     /fetch\(location\.href,\{cache:"no-store",headers:\{"X-AOS-No-Cache":"1"\}\}\)/,

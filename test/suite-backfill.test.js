@@ -737,6 +737,118 @@ test("suite backfill: 从导入归档重建登记（top-level source + features�
   assert.equal(sets[0].features[0].key, imported.sets[0].featureKey);
 });
 
+test("backfill 合并本地裁决/Jira：新登记保留，已登记只补空值", async () => {
+  const dir = makeTempProject({ config: baseConfig() });
+  const store = new MemoryStore();
+  const runtime = await makeRuntime(store, dir);
+  const manifestPath = writeManifest(runtime, {
+    fileName: "run-20261014T150000-verdict.json",
+    startedAt: "2026-10-14T14:59:00.000Z",
+    finishedAt: "2026-10-14T15:00:00.000Z",
+    cases: [runCase("case-a")]
+  });
+  const ledgerDir = path.join(runtime.project.rootDir, ".artemis", "ledger");
+  fs.mkdirSync(ledgerDir, { recursive: true });
+  const localRun = {
+    id: "local-1",
+    runId: "run-20261014T150000-verdict",
+    cases: [
+      {
+        caseId: "case-a",
+        verdict: "app-defect",
+        verdictBy: "alice",
+        verdictAt: "2026-10-14T15:02:00.000Z",
+        verdictNote: "crash",
+        jiraIssueKey: "BUG-1"
+      }
+    ]
+  };
+  fs.writeFileSync(
+    path.join(ledgerDir, "state.json"),
+    JSON.stringify({ state: { suiteRuns: [localRun] } })
+  );
+
+  await runBackfill(runtime, {});
+  const [run] = await store.listSuiteRuns(runtime.project.rootDir);
+  assert.equal(run.manifestPath, manifestPath);
+  assert.equal(run.cases[0].verdict, "app-defect");
+  assert.equal(run.cases[0].verdictBy, "alice");
+  assert.equal(run.cases[0].verdictAt, "2026-10-14T15:02:00.000Z");
+  assert.equal(run.cases[0].verdictNote, "crash");
+  assert.equal(run.cases[0].jiraIssueKey, "BUG-1");
+
+  const existingManifest = writeManifest(runtime, {
+    fileName: "run-20261014T160000-existing.json",
+    startedAt: "2026-10-14T15:59:00.000Z",
+    finishedAt: "2026-10-14T16:00:00.000Z",
+    cases: [runCase("case-b")]
+  });
+  await store.recordSuiteRun({
+    rootPath: runtime.project.rootDir,
+    run: minimalRun({
+      runId: "run-20261014T160000-existing",
+      manifestPath: existingManifest,
+      startedAt: "2026-10-14T15:59:00.000Z",
+      finishedAt: "2026-10-14T16:00:00.000Z",
+      total: 1,
+      passed: 1
+    }),
+    cases: [
+      {
+        caseId: "case-b",
+        name: "Case case-b",
+        featureKey: null,
+        platform: "android",
+        status: "passed",
+        traceId: "trace-case-b",
+        failureDomain: null,
+        failureConfidence: null,
+        failureReason: null,
+        durationMs: null,
+        quarantined: false,
+        flaky: false,
+        verdict: null,
+        verdictBy: null,
+        verdictAt: null,
+        verdictNote: null,
+        jiraIssueKey: null
+      }
+    ]
+  });
+  fs.writeFileSync(
+    path.join(ledgerDir, "state.json"),
+    JSON.stringify({
+      state: {
+        suiteRuns: [
+          localRun,
+          {
+            id: "local-2",
+            runId: "run-20261014T160000-existing",
+            cases: [
+              {
+                caseId: "case-b",
+                verdict: "case-defect",
+                verdictBy: "bob",
+                verdictAt: "2026-10-14T16:02:00.000Z",
+                verdictNote: "bad step",
+                jiraIssueKey: "BUG-2"
+              }
+            ]
+          }
+        ]
+      }
+    })
+  );
+  await runBackfill(runtime, {});
+  const existing = await store.getSuiteRunByManifestPath(
+    runtime.project.rootDir,
+    existingManifest
+  );
+  assert.equal(existing.cases[0].verdict, "case-defect");
+  assert.equal(existing.cases[0].verdictAt, "2026-10-14T16:02:00.000Z");
+  assert.equal(existing.cases[0].jiraIssueKey, "BUG-2");
+});
+
 test("PostgresStore: suite_runs.api_review 与 manifest_path 查询往返", async () => {
   const dir = makeTempProject({ config: baseConfig() });
   const store = await makePgStore();

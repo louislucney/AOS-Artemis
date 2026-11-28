@@ -163,7 +163,7 @@ test("优先级参数：整数读取、越界钳制、非法告警回落 0", asy
   assert.match(invalid.warnings.join(" "), /优先级/);
 });
 
-test("下发页渲染项目下拉并选中当前路径；优先级默认只读", async () => {
+test("项目内下发页不提供项目切换；固定项目直接显示执行主机；优先级默认只读", async () => {
   const { store, dir } = await makeHarness();
   const macRoot = path.join(dir, "mac-app");
   const winRoot = path.join(dir, "win-app");
@@ -194,9 +194,15 @@ test("下发页渲染项目下拉并选中当前路径；优先级默认只读",
   );
   assert.equal(res.status, 200);
   const html = String(res.body);
-  assert.match(html, /<select name="project" aria-label="项目">/);
-  assert.ok(html.includes(`<option value="${winRoot}" selected>win-app</option>`));
-  assert.ok(!html.includes(`value="${macRoot}"`), "不列其他主机的项目");
+  assert.ok(!html.includes('<select name="project"'), "已进入项目后不再提供项目切换");
+  assert.ok(!html.includes('id="dispatch-project-nav"'), "不生成项目切换导航");
+  assert.ok(
+    html.includes(`<input type="hidden" name="project" value="${winRoot}">`),
+    "刷新预览/回车提交仍保留当前项目"
+  );
+  assert.match(html, /<select name="host" aria-label="执行主机">/, "多主机时仍可选择执行主机");
+  assert.ok(html.includes("win-app"), "页面标题回显当前项目");
+  assert.ok(!html.includes("先选主机，再选该主机上的项目"), "不再提示选项目");
   assert.ok(!html.includes('name="priority"'), "默认不渲染可编辑优先级");
   assert.match(html, /优先级/);
   assert.match(html, /P0/);
@@ -241,8 +247,8 @@ test("选中主机无项目：提示该主机尚未登记项目并禁用提交",
   assert.equal(res.status, 200);
   const html = String(res.body);
   assert.match(html, /该主机尚未登记项目/);
-  assert.match(html, /<select name="project" aria-label="项目">/);
-  assert.ok(html.includes(`<option value="${root}" selected>app（当前项目）</option>`));
+  assert.ok(!html.includes('<select name="project"'), "项目页不再显示项目下拉");
+  assert.match(html, /<p>执行主机 <strong>/, "单主机直接显示执行主机");
   assert.match(html, /id="dispatch-submit"[^>]*disabled/);
 });
 
@@ -301,14 +307,15 @@ test("主机切换导航保留 project；缺 project 时列出项目不猜", asy
   );
   assert.equal(switched.status, 200);
   const switchedHtml = String(switched.body);
+  assert.ok(!switchedHtml.includes('<select name="project"'), "固定项目页不出现项目下拉");
   assert.ok(
-    switchedHtml.includes(`<option value="${macRoot}" selected>mac-app（当前项目）</option>`),
-    "保留显式项目，不静默清空"
+    switchedHtml.includes(`var fixedProject=${JSON.stringify(macRoot)}`),
+    "主机切换导航保留当前项目，不静默清空"
   );
   assert.match(switchedHtml, /主机「h-win」未登记项目/);
   assert.match(switchedHtml, /id="dispatch-submit"[^>]*disabled/);
-  assert.ok(switchedHtml.includes(`<option value="${winNew}">win-new</option>`));
-  assert.ok(switchedHtml.includes(`<option value="${winOld}">win-old</option>`));
+  assert.ok(!switchedHtml.includes(`<option value="${winNew}">win-new</option>`), "不再列其他项目");
+  assert.ok(!switchedHtml.includes(`<option value="${winOld}">win-old</option>`), "不再列其他项目");
 });
 
 test("仅按主机进入且该主机无项目：空态而非 404", async () => {

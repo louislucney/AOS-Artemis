@@ -199,7 +199,7 @@ function writeWindowsLaunchers(staging) {
     ].join("\r\n"),
     "utf8"
   );
-  const defaultUrl = bundleCenterUrl.includes("<") ? "http://127.0.0.1:8765" : bundleCenterUrl;
+  const defaultUrl = bundleCenterUrl.includes("<") ? "" : bundleCenterUrl;
   const defaultHost = bundleHostId || "win-runner-01";
   fs.writeFileSync(
     path.join(staging, "configure.cmd"),
@@ -210,8 +210,21 @@ function writeWindowsLaunchers(staging) {
       'cd /d "%~dp0"',
       `set "DEFAULT_URL=${defaultUrl}"`,
       `set "DEFAULT_HOST=${defaultHost}"`,
-      "set /p CENTER_URL=Center URL [%DEFAULT_URL%]: ",
-      'if "%CENTER_URL%"=="" set "CENTER_URL=%DEFAULT_URL%"',
+      'if "%DEFAULT_URL%"=="" (',
+      "  set /p CENTER_URL=Center URL, e.g. http://192.168.1.10:8765: ",
+      ") else (",
+      '  set "CENTER_URL=%DEFAULT_URL%"',
+      "  set /p CENTER_URL=Center URL [%DEFAULT_URL%]: ",
+      ")",
+      'if "%CENTER_URL%"=="" (',
+      "  echo [错误] 必须填写中心地址；不要使用 runner 本机的 127.0.0.1。",
+      "  exit /b 2",
+      ")",
+      'echo %CENTER_URL% | findstr /i /b /c:"http://127." /c:"http://localhost" /c:"http://0.0.0.0" /c:"http://[::1]" /c:"https://127." /c:"https://localhost" /c:"https://0.0.0.0" /c:"https://[::1]" >nul',
+      "if not errorlevel 1 (",
+      "  echo [错误] 中心地址不能是回环地址；请填中心局域网地址，例如 http://192.168.1.10:8765。",
+      "  exit /b 2",
+      ")",
       "set /p CENTER_TOKEN=Runner token: ",
       "set /p HOST_ID=Host ID [%DEFAULT_HOST%]: ",
       'if "%HOST_ID%"=="" set "HOST_ID=%DEFAULT_HOST%"',
@@ -325,7 +338,7 @@ function writeWindowsLaunchers(staging) {
 }
 
 function writeMacLaunchers(staging) {
-  const defaultUrl = bundleCenterUrl.includes("<") ? "http://127.0.0.1:8765" : bundleCenterUrl;
+  const defaultUrl = bundleCenterUrl.includes("<") ? "" : bundleCenterUrl;
   const defaultHost = bundleHostId || "mac-runner-01";
   const configure = `#!/bin/sh
 set -eu
@@ -333,9 +346,24 @@ ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 cd "$ROOT"
 DEFAULT_URL="${defaultUrl}"
 DEFAULT_HOST="${defaultHost}"
-printf "Center URL [%s]: " "$DEFAULT_URL"
-read CENTER_URL
-CENTER_URL="\${CENTER_URL:-$DEFAULT_URL}"
+if [ -n "$DEFAULT_URL" ]; then
+  printf "Center URL [%s]: " "$DEFAULT_URL"
+  read CENTER_URL
+  CENTER_URL="\${CENTER_URL:-$DEFAULT_URL}"
+else
+  printf "Center URL (e.g. http://192.168.1.10:8765): "
+  read CENTER_URL
+fi
+if [ -z "$CENTER_URL" ]; then
+  echo "[错误] 必须填写中心地址；不要使用 runner 本机的 127.0.0.1。" >&2
+  exit 2
+fi
+case "$CENTER_URL" in
+  http://127.*|http://localhost*|http://0.0.0.0*|http://\\[::1\\]*|https://127.*|https://localhost*|https://0.0.0.0*|https://\\[::1\\]*)
+    echo "[错误] 中心地址不能是回环地址；请填中心局域网地址，例如 http://192.168.1.10:8765。" >&2
+    exit 2
+    ;;
+esac
 printf "Runner token: "
 read CENTER_TOKEN
 printf "Host ID [%s]: " "$DEFAULT_HOST"
@@ -636,7 +664,8 @@ function writeBundleReadme(staging, target) {
       "",
       "- 中心打开 `AOS_RUNNER_SHARED_LLM=1`（允许 runner 取中心 LLM 代理；单机队/受控内网，多租户不要开）",
       "- 中心设置 `AOS_RUNNER_DEFAULT_PROJECT=<中心项目根路径>`（项目路径只存在中心，runner 不需要知道）",
-      "- 回归任务：中心随任务下发 tests.json/flows，runner 自动落本地 case-sets；不需要手动复制项目",
+      "- 中心设置 `AOS_CENTER_PUBLIC_URL=http://<中心IP>:8765`（否则 LLM 代理按请求 Host 推导，反代/隧道下可能是回环地址）",
+      "- 回归任务：中心随任务下发 tests.json/flows，runner 自动落本地 `runner-workspaces/<taskId>/`；不需要手动复制项目",
       "",
       "未配置时 runner 只使用本机文件台账，不会领取中心任务。主机名用 `MOBILE_TESTING_HOST_ID` 指定（默认 win-runner-01 / mac-runner-01）。",
       "",
@@ -652,7 +681,7 @@ function writeBundleReadme(staging, target) {
       "",
       "runner 默认在 `0.0.0.0:8770` 启动只读产物服务；中心用 `http://<执行机地址>:8770/artifact/...` 打开批次清单、trace 与截图。",
       "",
-      "- 中心必须能访问该地址：Windows 防火墙放行 8770（建议只允许中心 IP）。",
+      "- 打开面板/Jira 的浏览器与中心需要能访问该地址：Windows 防火墙放行 8770（建议只允许中心/办公网段）。",
       "- 地址优先使用**中心能解析的主机名/DNS 名**（如 `http://runner-name:8770`）；不要长期写死 IP，IP 变化后中心会失效。",
       "- 多网卡/NAT 自动地址不可达时，才用 `AOS_RUNNER_ADVERTISE_URL` 覆盖；本包同时支持写入 `project/.env`（进程环境变量优先）。",
       "- 端口被占用：`AOS_RUNNER_ARTIFACT_PORT=8771` 并同步 `AOS_RUNNER_ADVERTISE_URL` 与防火墙；设 `0` 关闭产物服务。",

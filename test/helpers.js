@@ -396,7 +396,12 @@ export async function loadTestRuntime(
   const runtime = new Runtime(project, {
     proxy,
     store,
-    baseEnv,
+    baseEnv: {
+      ...process.env,
+      AOS_LLM_POOL_FILE: path.join(dir, ".artemis", "ledger", ".test-llm-pool.json"),
+      AOS_LLM_USAGE_FILE: path.join(dir, ".artemis", "ledger", ".test-llm-usage.jsonl"),
+      ...(baseEnv ?? {})
+    },
     crashCollector,
     iosCrashCollector,
     iosCrashRetry,

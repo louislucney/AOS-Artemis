@@ -10,6 +10,8 @@ export interface FireSchedulesOptions {
   now?: () => number;
   env?: NodeJS.ProcessEnv;
   io?: { log: (line: string) => void; errorLog: (line: string) => void };
+  /** 中心调度只处理显式绑定目标主机的计划，避免与项目内 runner 重复触发无主计划。 */
+  onlyTargeted?: boolean;
 }
 
 /** 检查到期调度：CAS 赢窗口 → 实时解析最新用例集 → 建回归任务；返回新建任务数。
@@ -26,6 +28,7 @@ export async function fireDueSchedules(options: FireSchedulesOptions): Promise<n
     const due = schedules.filter(
       (schedule) =>
         schedule.enabled &&
+        (options.onlyTargeted !== true || schedule.targetHostId !== null) &&
         (schedule.lastFiredAt === null ||
           Date.parse(schedule.lastFiredAt) <= nowMs - schedule.everyMinutes * 60_000)
     );
@@ -79,7 +82,8 @@ export async function fireDueSchedules(options: FireSchedulesOptions): Promise<n
           refs: refs.map((ref) => ({ caseSetId: ref.caseSetId, featureKey: ref.featureKey })),
           platforms: [...schedule.platforms],
           baseline: schedule.baseline,
-          createdBy: `schedule:${schedule.name}`
+          createdBy: `schedule:${schedule.name}`,
+          targetHostId: schedule.targetHostId
         });
         try {
           writeTaskExecutionPlanForTask(options.rootPath, task, {
@@ -118,6 +122,37 @@ export async function fireDueSchedules(options: FireSchedulesOptions): Promise<n
     io.errorLog(`[schedule] 调度检查失败：${errorMessage(error)}`);
     return fired;
   }
+}
+
+/** 中心侧调度：遍历所有项目，只触发显式 targetHostId 的计划；CAS 与 runner 侧互斥。 */
+export async function fireCenterSchedules(options: {
+  store: ProjectStore;
+  now?: () => number;
+  env?: NodeJS.ProcessEnv;
+  io?: { log: (line: string) => void; errorLog: (line: string) => void };
+}): Promise<number> {
+  let projects: Awaited<ReturnType<ProjectStore["listProjects"]>>;
+  try {
+    projects = await options.store.listProjects();
+  } catch (error) {
+    (options.io?.errorLog ?? ((line: string) => console.error(line)))(
+      `[schedule] 读取项目失败：${errorMessage(error)}`
+    );
+    return 0;
+  }
+  const nowMs = (options.now ?? (() => Date.now()))();
+  let fired = 0;
+  for (const project of projects) {
+    fired += await fireDueSchedules({
+      store: options.store,
+      rootPath: project.rootPath,
+      now: () => nowMs,
+      onlyTargeted: true,
+      ...(options.env === undefined ? {} : { env: options.env }),
+      ...(options.io === undefined ? {} : { io: options.io })
+    });
+  }
+  return fired;
 }
 
 async function safeUpdateNote(

@@ -360,3 +360,145 @@ test("suite task create --host 跨机 runner 复用中心项目，不要求 runn
   assert.equal(tasks[0].targetHostId, "h-runner");
   assert.equal(tasks[0].refs[0].featureKey, "f-1");
 });
+
+test("suite task create/list/cancel --host 按目标主机而非项目登记解析跨项目任务", async () => {
+  const store = await makePgStore();
+  await store.upsertHost({ id: "h-center", hostname: "mac-center", kind: "mac", osPlatform: "darwin", capabilities: ["ios-simulator", "android"] });
+  await store.upsertHost({ id: "h-runner", hostname: "win-runner", kind: "windows", osPlatform: "win32", capabilities: ["android"] });
+  await seedHostProject(store, "h-center", "/w/center", "f-center");
+  await seedHostProject(store, "h-runner", "/w/runner", "f-runner");
+  await store.upsertRunner({
+    rootPath: "/w/runner",
+    name: "win-runner-01",
+    hostname: "win-runner",
+    platforms: ["android"],
+    devices: [],
+    tools: {
+      adb: true,
+      idb: false,
+      simctl: false,
+      ideviceId: false,
+      appium: false,
+      maestro: false,
+      devicectl: false
+    },
+    hostId: "h-runner",
+    instanceId: "runner-instance-1"
+  });
+
+  const errors = [];
+  const created = await runSuiteCommand(
+    ["task", "create", "--host", "h-runner", "--project", "/w/center", "--ref", "f-center", "--platform", "android"],
+    {
+      buildRuntime: throwBuildRuntime,
+      log: () => {},
+      errorLog: (line) => errors.push(line),
+      center: { store }
+    }
+  );
+  assert.equal(created, 0, errors.join("\n"));
+  const centerTasks = await store.listRegressionTasks("/w/center");
+  assert.equal(centerTasks.length, 1);
+  assert.equal(centerTasks[0].targetHostId, "h-runner");
+
+  const runnerTask = await store.scopeHost("h-runner").createRegressionTask({
+    rootPath: "/w/runner",
+    refs: [{ caseSetId: "cs-runner", featureKey: "f-runner" }],
+    platforms: ["android"],
+    baseline: "latest",
+    targetHostId: "h-runner",
+    createdHostId: "h-runner"
+  });
+
+  const logs = [];
+  const listed = await runSuiteCommand(["task", "list", "--host", "h-runner", "--json"], {
+    buildRuntime: throwBuildRuntime,
+    log: (line) => logs.push(line),
+    errorLog: (line) => errors.push(line),
+    center: { store }
+  });
+  assert.equal(listed, 0, errors.join("\n"));
+  const payload = JSON.parse(logs.join("\n"));
+  const ids = new Set(payload.tasks.map((task) => task.id));
+  assert.equal(ids.has(centerTasks[0].id), true, "跨项目任务按 targetHostId 归到目标主机");
+  assert.equal(ids.has(runnerTask.id), true, "本机项目任务仍可见");
+
+  const cancelLogs = [];
+  const cancelled = await runSuiteCommand(
+    ["task", "cancel", centerTasks[0].id, "--host", "h-runner", "--project", "/w/center", "--json"],
+    {
+      buildRuntime: throwBuildRuntime,
+      log: (line) => cancelLogs.push(line),
+      errorLog: (line) => errors.push(line),
+      center: { store }
+    }
+  );
+  assert.equal(cancelled, 0, errors.join("\n"));
+  assert.equal((await store.getRegressionTask("/w/center", centerTasks[0].id)).status, "cancelled");
+});
+
+test("suite task create --host 拒绝未认领的 legacy 项目定向下发", async () => {
+  const store = await makePgStore();
+  await store.upsertHost({ id: "h-runner", hostname: "win-runner", kind: "windows", osPlatform: "win32", capabilities: ["android"] });
+  await seedHostProject(store, null, "/w/legacy", "f-legacy");
+  await seedHostProject(store, "h-runner", "/w/runner", "f-runner");
+  await store.upsertRunner({
+    rootPath: "/w/runner",
+    name: "win-runner-01",
+    hostname: "win-runner",
+    platforms: ["android"],
+    devices: [],
+    tools: {
+      adb: true,
+      idb: false,
+      simctl: false,
+      ideviceId: false,
+      appium: false,
+      maestro: false,
+      devicectl: false
+    },
+    hostId: "h-runner",
+    instanceId: "runner-instance-legacy"
+  });
+  const errors = [];
+  const code = await runSuiteCommand(
+    ["task", "create", "--host", "h-runner", "--project", "/w/legacy", "--ref", "f-legacy", "--platform", "android"],
+    {
+      buildRuntime: throwBuildRuntime,
+      log: () => {},
+      errorLog: (line) => errors.push(line),
+      center: { store }
+    }
+  );
+  assert.equal(code, 2);
+  assert.match(errors.join("\n"), /legacy/);
+  assert.match(errors.join("\n"), /adopt-legacy/);
+});
+
+test("suite task cancel --host 拒绝取消不属于该主机的任务", async () => {
+  const store = await makePgStore();
+  await store.upsertHost({ id: "h-center", hostname: "mac-center", kind: "mac", osPlatform: "darwin", capabilities: ["android"] });
+  await store.upsertHost({ id: "h-b", hostname: "mac-b", kind: "mac", osPlatform: "darwin", capabilities: ["android"] });
+  await store.upsertHost({ id: "h-c", hostname: "mac-c", kind: "mac", osPlatform: "darwin", capabilities: ["android"] });
+  await seedHostProject(store, "h-center", "/w/center", "f-center");
+  const task = await store.createRegressionTask({
+    rootPath: "/w/center",
+    refs: [{ caseSetId: "cs-center", featureKey: "f-center" }],
+    platforms: ["android"],
+    baseline: "latest",
+    targetHostId: "h-c"
+  });
+  const errors = [];
+  const code = await runSuiteCommand(
+    ["task", "cancel", task.id, "--host", "h-b", "--project", "/w/center"],
+    {
+      buildRuntime: throwBuildRuntime,
+      log: () => {},
+      errorLog: (line) => errors.push(line),
+      center: { store }
+    }
+  );
+  assert.equal(code, 2);
+  assert.match(errors.join("\n"), /不属于主机 h-b/);
+  assert.equal((await store.getRegressionTask("/w/center", task.id)).status, "pending");
+});

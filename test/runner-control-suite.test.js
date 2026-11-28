@@ -151,6 +151,255 @@ test("suite control: task bundle carries the dispatch plan", async () => {
   assert.deepEqual(bundle?.taskPlan?.platforms, ["android"]);
 });
 
+test("suite control: 主机级跨项目领取/任务包/结果回写按任务所属项目", async () => {
+  const rootA = makeTempProject({ config: baseConfig() });
+  const rootB = makeTempProject({ config: baseConfig() });
+  const store = new MemoryStore();
+  await store.upsertHost({ id: HOST, hostname: "WIN-01", kind: "pc", osPlatform: "win32", capabilities: ["android"] });
+  await store.upsertProject({ rootPath: rootA, name: "a", hostId: "other-host" });
+  const projectB = await store.upsertProject({ rootPath: rootB, name: "b", hostId: "other-host" });
+  const task = await store.createRegressionTask({
+    rootPath: rootB,
+    refs: [],
+    platforms: ["android"],
+    baseline: "latest",
+    targetHostId: HOST
+  });
+  const service = new SuiteControlService(
+    store,
+    HOST,
+    {
+      ...process.env,
+      AOS_RUNNER_DEFAULT_PROJECT: rootA
+    },
+    "inst-cross"
+  );
+  const claimed = await service.claimTask({
+    input: {
+      rootPath: rootA,
+      runnerId: "runner-cross",
+      platforms: ["android"],
+      capabilities: ["android"],
+      instanceId: "inst-cross",
+      hostId: HOST
+    }
+  });
+  assert.equal(claimed?.id, task.id, "从其它项目领取定向到本主机的任务");
+  assert.equal(claimed?.claimedHostId, HOST);
+  const bundle = await service.getTaskBundle({ rootPath: rootA, taskId: task.id });
+  assert.equal(bundle?.task?.id, task.id);
+  assert.equal(bundle?.project?.id, projectB.id, "任务包取任务所属项目");
+  await service.beginTask({
+    input: {
+      rootPath: rootA,
+      taskId: task.id,
+      runnerId: "runner-cross",
+      instanceId: "inst-cross"
+    }
+  });
+  assert.equal((await store.getRegressionTask(rootB, task.id))?.status, "running");
+  const record = await runRecord(rootA, task.id);
+  await service.recordRun({ input: record });
+  assert.equal((await store.listSuiteRuns(rootB)).length, 1, "结果写回任务所属项目");
+  assert.equal((await store.listSuiteRuns(rootA)).length, 0);
+  const baseline = await service.getTaskBaseline({
+    taskId: task.id,
+    caseSetId: null,
+    featureKey: "login",
+    platform: "android"
+  });
+  assert.equal(baseline.length, 1, "跨项目基线按任务所属项目取最近运行");
+  assert.equal(baseline[0].caseId, "case-1");
+  await service.recordAuditForTask({
+    taskId: task.id,
+    input: {
+      domain: "suite",
+      action: "cross.audit",
+      result: "ok",
+      summary: "跨项目审计"
+    }
+  });
+  assert.ok(
+    (await store.listAudit(rootB)).some((entry) => entry.action === "cross.audit"),
+    "审计写到任务所属项目"
+  );
+});
+
+test("suite control: baseline/audit 通过 HTTP 资源按任务所属项目", async () => {
+  const central = await makeCentral();
+  const workspaceRoot = await makeWorkspace();
+  await withEnv("AOS_RUNNER_JOB_TOKEN", TOKEN, async () => {
+    const handle = await createAosHttpServer({
+      port: 0,
+      host: "127.0.0.1",
+      workspaceRoot,
+      store: central.store
+    });
+    try {
+      const record = await runRecord(central.rootPath, central.task.id);
+      await central.store.recordSuiteRun({
+        rootPath: central.rootPath,
+        createdAt: record.run.finishedAt,
+        run: record.run,
+        cases: record.cases
+      });
+      const baseUrl = `http://127.0.0.1:${handle.port}`;
+      const client = new SuiteStoreClient({
+        baseUrl,
+        token: TOKEN,
+        hostId: HOST,
+        instanceId: "suite-instance-baseline"
+      });
+      const baseline = await client.getTaskBaseline({
+        taskId: central.task.id,
+        caseSetId: null,
+        featureKey: "login",
+        platform: "android"
+      });
+      assert.equal(baseline?.length, 1);
+      assert.equal(baseline?.[0]?.caseId, "case-1");
+      await client.recordAuditForTask({
+        rootPath: central.rootPath,
+        taskId: central.task.id,
+        input: {
+          domain: "suite",
+          action: "http.audit",
+          result: "ok",
+          summary: "HTTP 审计"
+        }
+      });
+      assert.ok(
+        (await central.store.listAudit(central.rootPath)).some(
+          (entry) => entry.action === "http.audit"
+        )
+      );
+    } finally {
+      await handle.close();
+    }
+  });
+});
+
+test("suite control: 跨项目任务取消与失联回收按任务所属项目解析", async () => {
+  const rootA = makeTempProject({ config: baseConfig() });
+  const rootB = makeTempProject({ config: baseConfig() });
+  const store = new MemoryStore();
+  await store.upsertHost({ id: HOST, hostname: "WIN-01", kind: "pc", osPlatform: "win32", capabilities: ["android"] });
+  await store.upsertProject({ rootPath: rootA, name: "a", hostId: "other-host" });
+  await store.upsertProject({ rootPath: rootB, name: "b", hostId: "other-host" });
+  const service = new SuiteControlService(
+    store,
+    HOST,
+    { ...process.env, AOS_RUNNER_DEFAULT_PROJECT: rootA },
+    "inst-cross"
+  );
+
+  const running = await store.createRegressionTask({
+    rootPath: rootB,
+    refs: [],
+    platforms: ["android"],
+    baseline: "latest",
+    targetHostId: HOST
+  });
+  await store.claimRegressionTask({
+    rootPath: rootB,
+    runnerId: "runner-cross",
+    platforms: ["android"],
+    capabilities: ["android"],
+    hostId: HOST,
+    instanceId: "inst-cross"
+  });
+  await store.beginExecution({
+    rootPath: rootB,
+    taskId: running.id,
+    runnerId: "runner-cross",
+    instanceId: "inst-cross"
+  });
+  const cancelled = await service.cancelTask({
+    input: {
+      rootPath: rootA,
+      taskId: running.id,
+      source: "panel",
+      actor: "tester",
+      actorHostId: HOST
+    }
+  });
+  assert.equal(cancelled?.status, "stopping", "跨项目取消按任务所属项目写入");
+
+  const stale = await store.createRegressionTask({
+    rootPath: rootB,
+    refs: [],
+    platforms: ["android"],
+    baseline: "latest",
+    targetHostId: HOST
+  });
+  await store.claimRegressionTask({
+    rootPath: rootB,
+    runnerId: "ghost-cross",
+    platforms: ["android"],
+    capabilities: ["android"],
+    hostId: HOST,
+    instanceId: "inst-ghost"
+  });
+  const released = await service.releaseStale({
+    input: {
+      rootPath: rootA,
+      offlineBefore: new Date(Date.now() + 60_000).toISOString(),
+      claimedBefore: new Date(Date.now() + 60_000).toISOString()
+    }
+  });
+  assert.equal(released, 1, "从本机项目也能回收其它项目的失联领取");
+  assert.equal((await store.getRegressionTask(rootB, stale.id))?.status, "pending");
+});
+
+test("suite control: 跨项目在线 runner 的领取不会被误回收", async () => {
+  const rootA = makeTempProject({ config: baseConfig() });
+  const rootB = makeTempProject({ config: baseConfig() });
+  const store = new MemoryStore();
+  await store.upsertHost({ id: HOST, hostname: "WIN-01", kind: "pc", osPlatform: "win32", capabilities: ["android"] });
+  await store.upsertProject({ rootPath: rootA, name: "a", hostId: "other-host" });
+  await store.upsertProject({ rootPath: rootB, name: "b", hostId: "other-host" });
+  const runner = await store.upsertRunner({
+    rootPath: rootA,
+    name: "runner-online",
+    hostname: "WIN-01",
+    platforms: ["android"],
+    devices: [],
+    tools: tools(),
+    hostId: HOST,
+    instanceId: "inst-online"
+  });
+  const task = await store.createRegressionTask({
+    rootPath: rootB,
+    refs: [],
+    platforms: ["android"],
+    baseline: "latest",
+    targetHostId: HOST
+  });
+  await store.claimRegressionTask({
+    rootPath: rootB,
+    runnerId: runner.id,
+    platforms: ["android"],
+    capabilities: ["android"],
+    hostId: HOST,
+    instanceId: "inst-online"
+  });
+  const service = new SuiteControlService(
+    store,
+    HOST,
+    { ...process.env, AOS_RUNNER_DEFAULT_PROJECT: rootA },
+    "inst-online"
+  );
+  const released = await service.releaseStale({
+    input: {
+      rootPath: rootA,
+      offlineBefore: new Date(Date.now() - 60_000).toISOString(),
+      claimedBefore: new Date(Date.now() + 60_000).toISOString()
+    }
+  });
+  assert.equal(released, 0);
+  assert.equal((await store.getRegressionTask(rootB, task.id))?.status, "claimed");
+});
+
 test("suite control: createTask writes a dispatch plan for the new task", async () => {
   const rootPath = makeTempProject({ config: baseConfig() });
   const store = new MemoryStore();

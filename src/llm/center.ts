@@ -1,5 +1,6 @@
 import type { ProviderId } from "../config/types.js";
 import { parseRunnerConfig } from "../runner/config.js";
+import { isLoopbackOrUnspecifiedHost } from "../runner/control/public-base.js";
 import type { LlmEntry } from "./registry.js";
 
 export interface CenterLlmEntry {
@@ -106,6 +107,24 @@ export async function fetchCenterLlm(
   const baseUrlValue = typeof record.baseUrl === "string" ? record.baseUrl.trim() : "";
   const apiKey = typeof record.apiKey === "string" ? record.apiKey.trim() : "";
   const isProxy = baseUrlValue.includes("/panel/api/runners/suite/llm/proxy/");
+  if (isProxy) {
+    try {
+      const proxy = new URL(baseUrlValue);
+      if (
+        !isLoopbackOrUnspecifiedHost(parsed.config.centerUrl.hostname) &&
+        isLoopbackOrUnspecifiedHost(proxy.hostname)
+      ) {
+        return {
+          entry: null,
+          error:
+            `中心返回的 LLM 代理地址是回环地址（${baseUrlValue}），跨机 runner 不可达；` +
+            "请在中心进程设置 AOS_CENTER_PUBLIC_URL=http://<中心IP>:8765 后重启"
+        };
+      }
+    } catch {
+      return { entry: null, error: `中心返回的 LLM 代理地址无效：${baseUrlValue}` };
+    }
+  }
   return {
     entry: {
       name: `center:${name}`,
