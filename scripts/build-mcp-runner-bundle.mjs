@@ -83,9 +83,8 @@ function shouldCopyArtemis(src) {
   return true;
 }
 
-function writeProject(staging, target) {
-  const hostId =
-    bundleHostId || (target.platform === "win32" ? "win-runner-01" : "mac-runner-01");
+function writeProject(staging) {
+  const hostId = bundleHostId;
   const projectDir = path.join(staging, "project");
   fs.mkdirSync(projectDir, { recursive: true });
   fs.writeFileSync(
@@ -220,26 +219,14 @@ function writeWindowsLaunchers(staging) {
       "  echo [错误] 必须填写中心地址；不要使用 runner 本机的 127.0.0.1。",
       "  exit /b 2",
       ")",
-      'echo %CENTER_URL% | findstr /i /b /c:"http://127." /c:"http://localhost" /c:"http://0.0.0.0" /c:"http://[::1]" /c:"https://127." /c:"https://localhost" /c:"https://0.0.0.0" /c:"https://[::1]" >nul',
-      "if not errorlevel 1 (",
-      "  echo [错误] 中心地址不能是回环地址；请填中心局域网地址，例如 http://192.168.1.10:8765。",
-      "  exit /b 2",
-      ")",
       "set /p CENTER_TOKEN=Runner token: ",
       "set /p HOST_ID=Host ID [%DEFAULT_HOST%]: ",
       'if "%HOST_ID%"=="" set "HOST_ID=%DEFAULT_HOST%"',
-      'if not exist "project" mkdir "project"',
-      'if exist "project\\.env" (',
-      '  findstr /v /b /c:"MOBILE_TESTING_RUNNER_CONTROL_URL=" /c:"MOBILE_TESTING_RUNNER_JOB_TOKEN=" /c:"MOBILE_TESTING_HOST_ID=" "project\\.env" > "project\\.env.tmp"',
-      ") else (",
-      '  type nul > "project\\.env.tmp"',
+      "node scripts\\runner-write-env.mjs",
+      "if errorlevel 1 (",
+      "  echo [错误] 写入 project\\.env 失败。",
+      "  exit /b 2",
       ")",
-      '>> "project\\.env.tmp" echo MOBILE_TESTING_RUNNER_CONTROL_URL=%CENTER_URL%',
-      '>> "project\\.env.tmp" echo MOBILE_TESTING_RUNNER_JOB_TOKEN=%CENTER_TOKEN%',
-      '>> "project\\.env.tmp" echo MOBILE_TESTING_HOST_ID=%HOST_ID%',
-      'move /y "project\\.env.tmp" "project\\.env" >nul',
-      "echo 已写入 project\\.env（保留其它已有配置）",
-      'if "%CENTER_TOKEN%"=="" echo [提示] runner token 为空；请重新运行 configure.cmd。',
       ""
     ].join("\r\n"),
     "utf8"
@@ -369,22 +356,7 @@ read CENTER_TOKEN
 printf "Host ID [%s]: " "$DEFAULT_HOST"
 read HOST_ID
 HOST_ID="\${HOST_ID:-$DEFAULT_HOST}"
-mkdir -p project
-TMP="$(mktemp project/.env.XXXXXX)"
-if [ -f project/.env ]; then
-  grep -vE '^(MOBILE_TESTING_RUNNER_CONTROL_URL|MOBILE_TESTING_RUNNER_JOB_TOKEN|MOBILE_TESTING_HOST_ID)=' project/.env > "$TMP" || true
-fi
-{
-  echo "MOBILE_TESTING_RUNNER_CONTROL_URL=$CENTER_URL"
-  echo "MOBILE_TESTING_RUNNER_JOB_TOKEN=$CENTER_TOKEN"
-  echo "MOBILE_TESTING_HOST_ID=$HOST_ID"
-} >> "$TMP"
-chmod 600 "$TMP"
-mv "$TMP" project/.env
-echo "已写入 project/.env（保留其它已有配置）"
-if [ -z "$CENTER_TOKEN" ]; then
-  echo "[提示] runner token 为空；请重新运行 configure.command。"
-fi
+CENTER_URL="$CENTER_URL" CENTER_TOKEN="$CENTER_TOKEN" HOST_ID="$HOST_ID" node scripts/runner-write-env.mjs
 `;
   const setup = `#!/bin/sh
 set -eu
@@ -705,7 +677,7 @@ for (const target of selectedTargets) {
     copy(path.join(root, file), path.join(staging, file));
   }
   fs.mkdirSync(path.join(staging, "scripts"), { recursive: true });
-  for (const file of ["e2e-device.mjs", "mobile-testing-call.mjs"]) {
+  for (const file of ["e2e-device.mjs", "mobile-testing-call.mjs", "runner-write-env.mjs"]) {
     copy(path.join(root, "scripts", file), path.join(staging, "scripts", file));
   }
   fs.mkdirSync(path.join(staging, "docs"), { recursive: true });
@@ -729,7 +701,7 @@ for (const target of selectedTargets) {
   }
   extract(platformTools, toolsDir);
 
-  writeProject(staging, target);
+  writeProject(staging);
   if (target.platform === "win32") writeWindowsLaunchers(staging);
   else writeMacLaunchers(staging);
   writeBundleReadme(staging, target);

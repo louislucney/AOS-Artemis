@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
@@ -301,4 +303,47 @@ test("entry config: non-Google provider leaves no active Gemini nodes", () => {
   assert.equal(rendered.agent.memory.chunking.target_source_tokens, 100000000);
   assert.equal(rendered.agent.video_analyzer.enabled, false);
   assert.equal(rendered.agent.pro.video_analyzer.enabled, false);
+});
+
+test("buildChildEnvForEntry: center TLS CA/client cert are scoped to the center host", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aos-tls-env-"));
+  const ca = path.join(dir, "ca.pem");
+  const cert = path.join(dir, "client.pem");
+  const key = path.join(dir, "client.key");
+  for (const file of [ca, cert, key]) fs.writeFileSync(file, "test\n");
+  const base = {
+    config,
+    rootDir: "/tmp/proj",
+    entry: { provider: "custom", model: "m", baseUrl: "https://center.example/llm", apiKey: "k" }
+  };
+  const fromEnv = buildChildEnvForEntry({
+    ...base,
+    baseEnv: {
+      MOBILE_TESTING_RUNNER_CONTROL_URL: "https://center.example:8765",
+      AOS_RUNNER_TLS_CA: ca,
+      AOS_RUNNER_TLS_CERT: cert,
+      AOS_RUNNER_TLS_KEY: key
+    }
+  });
+  assert.equal(fromEnv.env.AOS_LLM_TLS_HOST, "center.example");
+  assert.equal(fromEnv.env.AOS_LLM_TLS_CA, path.resolve(ca));
+  assert.equal(fromEnv.env.AOS_LLM_TLS_CERT, path.resolve(cert));
+  assert.equal(fromEnv.env.AOS_LLM_TLS_KEY, path.resolve(key));
+
+  const fromDotenv = buildChildEnvForEntry({
+    ...base,
+    baseEnv: {},
+    dotenv: () => ({
+      MOBILE_TESTING_RUNNER_CONTROL_URL: "https://center.example:8765",
+      AOS_RUNNER_TLS_CA: ca
+    })
+  });
+  assert.equal(fromDotenv.env.AOS_LLM_TLS_CA, path.resolve(ca));
+  assert.equal(fromDotenv.env.AOS_LLM_TLS_CERT, undefined);
+
+  const noCenter = buildChildEnvForEntry({
+    ...base,
+    baseEnv: { AOS_RUNNER_TLS_CA: ca }
+  });
+  assert.equal(noCenter.env.AOS_LLM_TLS_CA, undefined);
 });

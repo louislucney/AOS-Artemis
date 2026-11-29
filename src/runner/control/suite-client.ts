@@ -143,6 +143,14 @@ export class SuiteStoreClient {
     );
   }
 
+  async listRegressionTasks(
+    ...args: Parameters<ProjectStore["listRegressionTasks"]>
+  ): Promise<Awaited<ReturnType<ProjectStore["listRegressionTasks"]>>> {
+    const query = new URLSearchParams({ rootPath: this.root(args[0]) });
+    if (args[1] !== undefined) query.set("limit", String(args[1]));
+    return await this.request("GET", `/tasks?${query.toString()}`);
+  }
+
   async getTaskBundle(
     ...args: Parameters<NonNullable<ProjectStore["getTaskBundle"]>>
   ): Promise<Awaited<ReturnType<NonNullable<ProjectStore["getTaskBundle"]>>>> {
@@ -288,6 +296,56 @@ export class SuiteStoreClient {
     return await this.request(
       "GET",
       `/runs/${encodeURIComponent(args[1])}?rootPath=${encodeURIComponent(this.root(args[0]))}`
+    );
+  }
+
+  async recordCaseSet(
+    ...args: Parameters<ProjectStore["recordCaseSet"]>
+  ): Promise<Awaited<ReturnType<ProjectStore["recordCaseSet"]>>> {
+    return await this.request("POST", "/case-sets", { input: this.rewriteRoot(args[0]) });
+  }
+
+  async listRegisteredManifestPaths(
+    ...args: Parameters<ProjectStore["listRegisteredManifestPaths"]>
+  ): Promise<Awaited<ReturnType<ProjectStore["listRegisteredManifestPaths"]>>> {
+    return await this.request(
+      "GET",
+      `/runs/manifest-paths?rootPath=${encodeURIComponent(this.root(args[0]))}`
+    );
+  }
+
+  async getSuiteRunByManifestPath(
+    ...args: Parameters<ProjectStore["getSuiteRunByManifestPath"]>
+  ): Promise<Awaited<ReturnType<ProjectStore["getSuiteRunByManifestPath"]>>> {
+    const query = new URLSearchParams({
+      rootPath: this.root(args[0]),
+      manifestPath: args[1]
+    });
+    return await this.request("GET", `/runs/by-manifest?${query.toString()}`);
+  }
+
+  async updateCaseVerdict(
+    ...args: Parameters<ProjectStore["updateCaseVerdict"]>
+  ): Promise<Awaited<ReturnType<ProjectStore["updateCaseVerdict"]>>> {
+    return await this.request("POST", "/runs/verdict", {
+      input: this.rewriteRoot(args[0])
+    });
+  }
+
+  async setCaseIssueKey(
+    ...args: Parameters<ProjectStore["setCaseIssueKey"]>
+  ): Promise<Awaited<ReturnType<ProjectStore["setCaseIssueKey"]>>> {
+    return await this.request("POST", "/runs/issue-key", {
+      input: this.rewriteRoot(args[0])
+    });
+  }
+
+  async getEarliestRegistrationCreatedAt(
+    ...args: Parameters<ProjectStore["getEarliestRegistrationCreatedAt"]>
+  ): Promise<Awaited<ReturnType<ProjectStore["getEarliestRegistrationCreatedAt"]>>> {
+    return await this.request(
+      "GET",
+      `/registrations/earliest?rootPath=${encodeURIComponent(this.root(args[0]))}`
     );
   }
 

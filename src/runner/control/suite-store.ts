@@ -13,6 +13,7 @@ export function createHybridSuiteStore(
 ): ProjectStore {
   const overrides: Overrides = {
     getRegressionTask: (rootPath, id) => client.getRegressionTask(rootPath, id),
+    listRegressionTasks: (rootPath, limit) => client.listRegressionTasks(rootPath, limit),
     getTaskBundle: (rootPath, id) => client.getTaskBundle(rootPath, id),
     getTaskBaseline: (input) => client.getTaskBaseline(input),
     downloadTaskApp: (rootPath, id) => client.downloadTaskApp(rootPath, id),
@@ -20,6 +21,14 @@ export function createHybridSuiteStore(
     updateRegressionTask: (rootPath, id, patch) =>
       client.updateRegressionTask(rootPath, id, patch),
     listCaseSets: (rootPath, limit) => client.listCaseSets(rootPath, limit),
+    recordCaseSet: (input) => client.recordCaseSet(input),
+    listRegisteredManifestPaths: (rootPath) => client.listRegisteredManifestPaths(rootPath),
+    getSuiteRunByManifestPath: (rootPath, manifestPath) =>
+      client.getSuiteRunByManifestPath(rootPath, manifestPath),
+    updateCaseVerdict: (input) => client.updateCaseVerdict(input),
+    setCaseIssueKey: (input) => client.setCaseIssueKey(input),
+    getEarliestRegistrationCreatedAt: (rootPath) =>
+      client.getEarliestRegistrationCreatedAt(rootPath),
     recordSuiteRun: (input) => client.recordSuiteRun(input),
     listSuiteRuns: (rootPath, query) => client.listSuiteRuns(rootPath, query),
     getSuiteRun: (rootPath, runId) => client.getSuiteRun(rootPath, runId),

@@ -20,7 +20,8 @@ const WANTED = new Set([
   "runner.command",
   "README.md",
   "project/.env.example",
-  "project/.env"
+  "project/.env",
+  "scripts/runner-write-env.mjs"
 ]);
 
 const REQUIRED_WIN = ["setup.cmd", "configure.cmd", "doctor.cmd", "runner.cmd"];
@@ -142,8 +143,22 @@ export function checkBundleFiles(files, platform) {
   ) {
     errors.push(`${configureName} 默认中心地址不能是回环/0.0.0.0（runner 会指向自己）`);
   }
+  const envWriter = text(files, "scripts/runner-write-env.mjs");
+  if (!configure.includes("runner-write-env.mjs")) {
+    errors.push(`${configureName} 未通过 scripts/runner-write-env.mjs 写 project/.env（cmd 特殊字符会破坏 echo）`);
+  }
+  if (envWriter === "") {
+    errors.push("缺少 scripts/runner-write-env.mjs");
+  } else if (
+    !envWriter.includes("MOBILE_TESTING_RUNNER_CONTROL_URL") ||
+    !envWriter.includes("MOBILE_TESTING_RUNNER_JOB_TOKEN") ||
+    !envWriter.includes("MOBILE_TESTING_HOST_ID")
+  ) {
+    errors.push("scripts/runner-write-env.mjs 未写入中心三项配置");
+  }
   const preservesEnv =
-    platform === "win32" ? configure.includes("findstr /v") : configure.includes("grep -vE");
+    configure.includes("runner-write-env.mjs") ||
+    (platform === "win32" ? configure.includes("findstr /v") : configure.includes("grep -vE"));
   if (!preservesEnv) {
     errors.push(`${configureName} 会覆盖 project/.env 中的签名等其它配置（应保留非中心三项的已有键）`);
   }

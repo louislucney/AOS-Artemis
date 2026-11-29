@@ -550,6 +550,53 @@ test("suite control: hybrid store 通过 HTTP 资源读写任务/case set/run/�
       assert.ok(run.id);
       const runs = await hybrid.listSuiteRuns(central.rootPath, { limit: 5 });
       assert.equal(runs.length, 1);
+      const tasks = await hybrid.listRegressionTasks(central.rootPath, 10);
+      assert.ok(tasks.some((entry) => entry.id === claimed.id));
+      const caseSet = await hybrid.recordCaseSet({
+        rootPath: central.rootPath,
+        source: "test",
+        basename: "suite-control",
+        createdAt: "2026-11-02T00:00:00.000Z",
+        features: [
+          {
+            key: "login",
+            name: "登录",
+            caseCount: 1,
+            screens: [],
+            jsonPath: "/tmp/suite-control/login.json",
+            mdPath: "/tmp/suite-control/login.md",
+            xlsxPath: "/tmp/suite-control/login.xlsx"
+          }
+        ]
+      });
+      assert.ok(caseSet.id);
+      assert.equal((await hybrid.listCaseSets(central.rootPath)).length, 1);
+      assert.deepEqual(await hybrid.listRegisteredManifestPaths(central.rootPath), []);
+      assert.equal(
+        await hybrid.getSuiteRunByManifestPath(central.rootPath, "/tmp/missing.json"),
+        null
+      );
+      assert.equal(
+        await hybrid.updateCaseVerdict({
+          rootPath: central.rootPath,
+          runId: run.id,
+          caseId: "case-1",
+          verdict: "case-defect"
+        }),
+        true
+      );
+      assert.equal(
+        await hybrid.setCaseIssueKey({
+          rootPath: central.rootPath,
+          runId: run.id,
+          caseId: "case-1",
+          jiraKey: "AOS-1"
+        }),
+        true
+      );
+      const earliest = await hybrid.getEarliestRegistrationCreatedAt(central.rootPath);
+      assert.ok(earliest.runs);
+      assert.ok(earliest.caseSets);
       assert.equal((await local.listCaseSets(central.rootPath)).length, 0);
       assert.equal(await hybrid.releaseDeviceLeases({ hostId: HOST, taskId: claimed.id }), 1);
     } finally {
@@ -629,6 +676,38 @@ test("suite control: buildRemoteSuiteRuntime 使用本地文件台账 + HTTP 数
         assert.equal(built.runtime.store.kind, "file");
         const task = await built.runtime.store.getRegressionTask(projectDir, central.task.id);
         assert.equal(task?.id, central.task.id);
+        const reuse = { runtime: built.runtime, dispose: async () => {} };
+        const listLogs = [];
+        const listCode = await runSuiteCommand(
+          ["task", "list", "--json", "--project", projectDir],
+          {
+            buildRuntime: async () => reuse,
+            log: (line) => listLogs.push(line),
+            errorLog: (line) => listLogs.push(line)
+          }
+        );
+        assert.equal(listCode, 0, listLogs.join("\n"));
+        assert.match(listLogs.join("\n"), new RegExp(central.task.id));
+
+        const setsDir = path.join(projectDir, ".artemis", "design", "case-sets");
+        fs.mkdirSync(setsDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(setsDir, "20260101_000000_backfill.json"),
+          JSON.stringify({
+            features: [{ key: "login", name: "登录", screens: [] }],
+            flows: [{ id: "case-1" }]
+          })
+        );
+        const backfillLogs = [];
+        const backfillCode = await runSuiteCommand(["backfill", "--json", "--project", projectDir], {
+          buildRuntime: async () => reuse,
+          log: (line) => backfillLogs.push(line),
+          errorLog: (line) => backfillLogs.push(line)
+        });
+        assert.equal(backfillCode, 0, backfillLogs.join("\n"));
+        const remoteSets = await central.store.listCaseSets(projectDir);
+        assert.equal(remoteSets.length, 1);
+        assert.equal(remoteSets[0].features[0].key, "login");
       } finally {
         await built.dispose();
       }

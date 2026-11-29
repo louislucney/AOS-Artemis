@@ -154,6 +154,7 @@ import type { RunnerInventory } from "./runner/inventory.js";
 import { TaskProgressReporter } from "./runner/progress.js";
 import { evaluateIosVersionChecks, readIosInstalledAppVersion } from "./ios/app-version.js";
 import { isRunnerOnline, runnerTtlFrom } from "./runner/status.js";
+import { pruneRunnerWorkspaces } from "./runner/workspaces.js";
 import { logWarn } from "./log.js";
 import { errorMessage, writeFileAtomic } from "./util.js";
 import {
@@ -1961,6 +1962,20 @@ async function suiteRunTask(
   } finally {
     runtime.designFlowsOverride = previousFlowsOverride;
     runtime.designStateDir = previousDesignStateDir;
+    if (crossProject) {
+      try {
+        const pruned = pruneRunnerWorkspaces({
+          configDirAbs: runtime.configDirAbs,
+          env: runtime.baseEnv
+        });
+        for (const error of pruned.errors) logWarn(error);
+        if (pruned.removed.length > 0) {
+          say(`清理过期跨项目工作区：${pruned.removed.length} 个（保留 ${pruned.retained}）`);
+        }
+      } catch (error) {
+        logWarn(`清理跨项目工作区失败: ${errorMessage(error)}`);
+      }
+    }
     if (progressTimer !== null) clearInterval(progressTimer);
     if (leaseTimer !== null && clearLeaseTimer !== null) clearLeaseTimer(leaseTimer);
     if (leaseHeld && localHostId !== null) {

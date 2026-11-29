@@ -21,6 +21,7 @@ import { collectRunnerInventory, type RunnerInventory } from "./inventory.js";
 import { selectTaskDevices } from "./device-selection.js";
 import { fireDueSchedules } from "./schedules.js";
 import { runnerTtlFrom, staleClaimMsFromEnv } from "./status.js";
+import { pruneRunnerWorkspaces } from "./workspaces.js";
 
 export interface RunnerAgentIO {
   log: (line: string) => void;
@@ -129,6 +130,23 @@ export async function runRunnerAgent(options: RunnerAgentOptions): Promise<numbe
   try {
     const store = bundle.runtime.store;
     const rootPath = bundle.runtime.project.rootDir;
+    const pruneWorkspaces = (activeTaskId: string | null): void => {
+      try {
+        const pruned = pruneRunnerWorkspaces({
+          configDirAbs: bundle.runtime.configDirAbs,
+          activeTaskId,
+          env
+        });
+        if (pruned.removed.length > 0) {
+          io.log(
+            `[runner] 清理过期跨项目工作区：${pruned.removed.length} 个（扫描 ${pruned.scanned}，保留 ${pruned.retained}）`
+          );
+        }
+        for (const error of pruned.errors) io.errorLog(`[runner] ${error}`);
+      } catch (error) {
+        io.errorLog(`[runner] 清理跨项目工作区失败：${errorMessage(error)}`);
+      }
+    };
     let inventory: RunnerInventory = EMPTY_INVENTORY;
     let snapshot: HostSnapshot = await collectSnapshot({ projectRoot: rootPath, env });
     let snapshotAt = now();
@@ -194,6 +212,7 @@ export async function runRunnerAgent(options: RunnerAgentOptions): Promise<numbe
     io.log(
       `[runner] 启动：name=${name} project=${rootPath}（端 ${inventory.platforms.join(",") || "无"}）`
     );
+    pruneWorkspaces(null);
 
     try {
       const released = await store.releaseRegressionTasks({ rootPath, runnerId: me.id });
@@ -685,6 +704,7 @@ export async function runRunnerAgent(options: RunnerAgentOptions): Promise<numbe
           active = null;
           leaseLost = false;
           await store.releaseDeviceLeases({ hostId, taskId: task.id }).catch(() => 0);
+          pruneWorkspaces(null);
         }
       }
       return 0;

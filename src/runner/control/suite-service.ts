@@ -649,6 +649,77 @@ export class SuiteControlService {
     return await this.store.scopeHost(row.hostId).listCaseSets(row.rootPath, limit);
   }
 
+  async listTasks(args: Record<string, unknown>): Promise<unknown> {
+    const rootPath = requireString(args, "rootPath");
+    await this.assertRunnerProject(rootPath, this.hostId);
+    const row = await this.projectRowForRoot(rootPath, this.hostId);
+    if (row === null) return [];
+    const limit = typeof args.limit === "number" ? args.limit : undefined;
+    return await this.store.scopeHost(row.hostId).listRegressionTasks(row.rootPath, limit);
+  }
+
+  async recordCaseSet(args: Record<string, unknown>): Promise<unknown> {
+    const input = requireObject<Parameters<ProjectStore["recordCaseSet"]>[0]>(args, "input");
+    await this.assertRunnerProject(input.rootPath, this.hostId);
+    const row = await this.projectRowForRoot(input.rootPath, this.hostId);
+    if (row === null) throw new RunnerControlError("not-found", `项目未登记：${input.rootPath}`);
+    return await this.store
+      .scopeHost(row.hostId)
+      .recordCaseSet({ ...input, rootPath: row.rootPath });
+  }
+
+  async listRegisteredManifestPaths(args: Record<string, unknown>): Promise<unknown> {
+    const rootPath = requireString(args, "rootPath");
+    await this.assertRunnerProject(rootPath, this.hostId);
+    const row = await this.projectRowForRoot(rootPath, this.hostId);
+    if (row === null) return [];
+    return await this.store.scopeHost(row.hostId).listRegisteredManifestPaths(row.rootPath);
+  }
+
+  async getRunByManifestPath(args: Record<string, unknown>): Promise<unknown> {
+    const rootPath = requireString(args, "rootPath");
+    const manifestPath = requireString(args, "manifestPath");
+    await this.assertRunnerProject(rootPath, this.hostId);
+    const row = await this.projectRowForRoot(rootPath, this.hostId);
+    if (row === null) return null;
+    return await this.store
+      .scopeHost(row.hostId)
+      .getSuiteRunByManifestPath(row.rootPath, manifestPath);
+  }
+
+  async updateCaseVerdict(args: Record<string, unknown>): Promise<unknown> {
+    const input = requireObject<Parameters<ProjectStore["updateCaseVerdict"]>[0]>(
+      args,
+      "input"
+    );
+    await this.assertRunnerProject(input.rootPath, this.hostId);
+    const row = await this.projectRowForRoot(input.rootPath, this.hostId);
+    if (row === null) return false;
+    return await this.store
+      .scopeHost(row.hostId)
+      .updateCaseVerdict({ ...input, rootPath: row.rootPath });
+  }
+
+  async setCaseIssueKey(args: Record<string, unknown>): Promise<unknown> {
+    const input = requireObject<Parameters<ProjectStore["setCaseIssueKey"]>[0]>(args, "input");
+    await this.assertRunnerProject(input.rootPath, this.hostId);
+    const row = await this.projectRowForRoot(input.rootPath, this.hostId);
+    if (row === null) return false;
+    return await this.store
+      .scopeHost(row.hostId)
+      .setCaseIssueKey({ ...input, rootPath: row.rootPath });
+  }
+
+  async getEarliestRegistration(args: Record<string, unknown>): Promise<unknown> {
+    const rootPath = requireString(args, "rootPath");
+    await this.assertRunnerProject(rootPath, this.hostId);
+    const row = await this.projectRowForRoot(rootPath, this.hostId);
+    if (row === null) return { runs: null, caseSets: null };
+    return await this.store
+      .scopeHost(row.hostId)
+      .getEarliestRegistrationCreatedAt(row.rootPath);
+  }
+
   async recordRun(args: Record<string, unknown>): Promise<unknown> {
     const input = requireObject<Parameters<ProjectStore["recordSuiteRun"]>[0]>(args, "input");
     const taskId = input.run.regressionTaskId;
@@ -1182,6 +1253,20 @@ export class SuiteControlService {
         return await this.releaseDataLease(args);
       case "listCaseSets":
         return await this.listCaseSets(args);
+      case "listTasks":
+        return await this.listTasks(args);
+      case "recordCaseSet":
+        return await this.recordCaseSet(args);
+      case "listRegisteredManifestPaths":
+        return await this.listRegisteredManifestPaths(args);
+      case "getRunByManifestPath":
+        return await this.getRunByManifestPath(args);
+      case "updateCaseVerdict":
+        return await this.updateCaseVerdict(args);
+      case "setCaseIssueKey":
+        return await this.setCaseIssueKey(args);
+      case "getEarliestRegistration":
+        return await this.getEarliestRegistration(args);
       case "recordRun":
         return await this.recordRun(args);
       case "listRuns":

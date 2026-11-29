@@ -67,6 +67,39 @@ export interface ChildEnvResult {
   keyEnvName: string | null;
 }
 
+function firstNonEmpty(...values: Array<string | undefined>): string {
+  for (const value of values) {
+    const trimmed = value?.trim() ?? "";
+    if (trimmed !== "") return trimmed;
+  }
+  return "";
+}
+
+/** runner 用 `AOS_RUNNER_TLS_*` 连中心；Artemis 的 Python LLM 客户端走中心代理，
+ * 需要同一套 CA/客户端证书。只透传给与中心 host 匹配的 httpx 客户端，
+ * 避免把中心 mTLS 证书套到 OCR 等外部调用上。 */
+function applyCenterTlsEnv(
+  env: Record<string, string>,
+  args: {
+    baseEnv: NodeJS.ProcessEnv;
+    dotenv?: () => Record<string, string>;
+    centerHost: string;
+  }
+): void {
+  if (args.centerHost === "") return;
+  const dotenv = args.dotenv?.() ?? {};
+  const ca = firstNonEmpty(dotenv.AOS_RUNNER_TLS_CA, args.baseEnv.AOS_RUNNER_TLS_CA);
+  const cert = firstNonEmpty(dotenv.AOS_RUNNER_TLS_CERT, args.baseEnv.AOS_RUNNER_TLS_CERT);
+  const key = firstNonEmpty(dotenv.AOS_RUNNER_TLS_KEY, args.baseEnv.AOS_RUNNER_TLS_KEY);
+  if (ca === "" && (cert === "" || key === "")) return;
+  env.AOS_LLM_TLS_HOST = args.centerHost;
+  if (ca !== "") env.AOS_LLM_TLS_CA = path.resolve(ca);
+  if (cert !== "" && key !== "") {
+    env.AOS_LLM_TLS_CERT = path.resolve(cert);
+    env.AOS_LLM_TLS_KEY = path.resolve(key);
+  }
+}
+
 export interface BuildChildEnvArgs {
   config: AosConfig;
   rootDir: string;
@@ -134,6 +167,14 @@ export function buildChildEnv(args: BuildChildEnvArgs): ChildEnvResult {
     env.OPENAI_BASE_URL = baseUrl;
   }
 
+  const legacyCenterUrl = firstNonEmpty(baseEnv.MOBILE_TESTING_RUNNER_CONTROL_URL);
+  if (legacyCenterUrl !== "" && URL.canParse(legacyCenterUrl)) {
+    applyCenterTlsEnv(env, {
+      baseEnv,
+      centerHost: new URL(legacyCenterUrl).hostname.toLowerCase()
+    });
+  }
+
   if (config.artemis.deviceSerial) env.ADB_DEVICE_SERIAL = config.artemis.deviceSerial;
 
   // ADR-0011 远程 Android 设备宿主：进程 env / 项目 .env / config.deviceHosts
@@ -157,7 +198,9 @@ export function buildChildEnv(args: BuildChildEnvArgs): ChildEnvResult {
         baseUrl: baseUrl ?? null,
         configDir,
         tracesDir: env.ARTEMIS_TRACES_DIR,
-        deviceSerial: config.artemis.deviceSerial ?? null
+        deviceSerial: config.artemis.deviceSerial ?? null,
+        centerTlsCa: env.AOS_LLM_TLS_CA ?? null,
+        centerTlsCert: env.AOS_LLM_TLS_CERT ?? null
       })
     )
     .digest("hex")
@@ -357,28 +400,34 @@ export function buildChildEnvForEntry(args: EntryChildEnvArgs): ChildEnvResult {
     args.dotenv?.().MOBILE_TESTING_RUNNER_CONTROL_URL ??
     baseEnv.MOBILE_TESTING_RUNNER_CONTROL_URL ??
     "";
-  if (centerUrl.trim() !== "") {
+  const centerHost =
+    centerUrl.trim() !== "" && URL.canParse(centerUrl)
+      ? new URL(centerUrl).hostname.toLowerCase()
+      : "";
+  if (centerUrl.trim() !== "" && centerHost !== "") {
     try {
-      const centerHost = new URL(centerUrl).hostname;
-      if (centerHost !== "") {
-        env.NO_PROXY = "*";
-        env.no_proxy = "*";
-        for (const name of [
-          "HTTP_PROXY",
-          "HTTPS_PROXY",
-          "ALL_PROXY",
-          "http_proxy",
-          "https_proxy",
-          "all_proxy"
-        ]) {
-          env[name] = "";
-        }
-        // runner 上 LLM 只走中心代理；禁用 SDK 自动重试，避免把真实异常
-        // （401/404/连接错误）吞成重复的 Retrying request 日志。
-        if (!env.OPENAI_MAX_RETRIES) env.OPENAI_MAX_RETRIES = "0";
-        if (!env.OPENAI_LOG) env.OPENAI_LOG = "info";
-        if (!env.HTTPX_LOG_LEVEL) env.HTTPX_LOG_LEVEL = "info";
+      env.NO_PROXY = "*";
+      env.no_proxy = "*";
+      for (const name of [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy"
+      ]) {
+        env[name] = "";
       }
+      // runner 上 LLM 只走中心代理；禁用 SDK 自动重试，避免把真实异常
+      // （401/404/连接错误）吞成重复的 Retrying request 日志。
+      if (!env.OPENAI_MAX_RETRIES) env.OPENAI_MAX_RETRIES = "0";
+      if (!env.OPENAI_LOG) env.OPENAI_LOG = "info";
+      if (!env.HTTPX_LOG_LEVEL) env.HTTPX_LOG_LEVEL = "info";
+      applyCenterTlsEnv(env, {
+        baseEnv,
+        dotenv: args.dotenv,
+        centerHost
+      });
     } catch {
       /* 非 URL 的中心地址不阻断子进程 */
     }
@@ -409,7 +458,9 @@ export function buildChildEnvForEntry(args: EntryChildEnvArgs): ChildEnvResult {
         tracesDir: env.ARTEMIS_TRACES_DIR,
         deviceSerial: config.artemis.deviceSerial ?? null,
         llmHooks: env.AOS_LLM_HOOKS ?? null,
-        llmSecretFile: env.AOS_LLM_SECRET_FILE ?? null
+        llmSecretFile: env.AOS_LLM_SECRET_FILE ?? null,
+        centerTlsCa: env.AOS_LLM_TLS_CA ?? null,
+        centerTlsCert: env.AOS_LLM_TLS_CERT ?? null
       })
     )
     .digest("hex")

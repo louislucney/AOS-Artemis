@@ -22,7 +22,7 @@ function validWinFiles() {
         "set /p CENTER_URL=Center URL: ",
         "set /p CENTER_TOKEN=Runner token: ",
         "set /p HOST_ID=Host ID: ",
-        'findstr /v /b /c:"MOBILE_TESTING_RUNNER_CONTROL_URL=" "project\\.env" > "project\\.env.tmp"',
+        "node scripts\\runner-write-env.mjs",
         ""
       ].join("\r\n")
     ],
@@ -61,7 +61,18 @@ function validWinFiles() {
       [
         "MOBILE_TESTING_RUNNER_CONTROL_URL=http://center.example:8765",
         "MOBILE_TESTING_RUNNER_JOB_TOKEN=",
-        "MOBILE_TESTING_HOST_ID=win-runner-01",
+        "MOBILE_TESTING_HOST_ID=",
+        ""
+      ].join("\n")
+    ],
+    [
+      "scripts/runner-write-env.mjs",
+      [
+        "const keys = [",
+        '  "MOBILE_TESTING_RUNNER_CONTROL_URL",',
+        '  "MOBILE_TESTING_RUNNER_JOB_TOKEN",',
+        '  "MOBILE_TESTING_HOST_ID"',
+        "];",
         ""
       ].join("\n")
     ],
@@ -177,7 +188,7 @@ test("runner bundle contract: valid macOS package passes", () => {
         "read CENTER_URL",
         "printf \"Runner token: \"",
         "read CENTER_TOKEN",
-        "grep -vE '^(MOBILE_TESTING_RUNNER_CONTROL_URL|MOBILE_TESTING_RUNNER_JOB_TOKEN|MOBILE_TESTING_HOST_ID)=' project/.env",
+        "CENTER_URL=\"$CENTER_URL\" CENTER_TOKEN=\"$CENTER_TOKEN\" HOST_ID=\"$HOST_ID\" node scripts/runner-write-env.mjs",
         ""
       ].join("\n")
     ],
@@ -199,7 +210,18 @@ test("runner bundle contract: valid macOS package passes", () => {
       [
         "MOBILE_TESTING_RUNNER_CONTROL_URL=http://center.example:8765",
         "MOBILE_TESTING_RUNNER_JOB_TOKEN=",
-        "MOBILE_TESTING_HOST_ID=mac-runner-01",
+        "MOBILE_TESTING_HOST_ID=",
+        ""
+      ].join("\n")
+    ],
+    [
+      "scripts/runner-write-env.mjs",
+      [
+        "const keys = [",
+        '  "MOBILE_TESTING_RUNNER_CONTROL_URL",',
+        '  "MOBILE_TESTING_RUNNER_JOB_TOKEN",',
+        '  "MOBILE_TESTING_HOST_ID"',
+        "];",
         ""
       ].join("\n")
     ],

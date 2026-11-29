@@ -1,9 +1,9 @@
 diff --git a/AOS-PATCHES.md b/AOS-PATCHES.md
 new file mode 100644
-index 0000000..a626b6e
+index 0000000..bc4481e
 --- /dev/null
 +++ b/AOS-PATCHES.md
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,47 @@
 +# AOS patches
 +
 +This file records downstream patches applied to the ARTEMIS submodule by the
@@ -42,6 +42,15 @@ index 0000000..a626b6e
 +- AOS sets this only for non-Google entries; Google entries keep upstream
 +  behavior. `GOOGLE_API_KEY`/`GEMINI_API_KEY` are cleared in the child env so
 +  native `genai` paths cannot silently use Gemini.
++
++## 2026-11-29 · center mTLS for Python LLM clients
++
++- `artemis/security/install.py` — `_patch_center_tls()` injects the runner's
++  center CA and client certificate into `httpx.Client` / `httpx.AsyncClient`
++  instances whose `base_url` host matches `AOS_LLM_TLS_HOST`. Other httpx
++  clients (OCR/third-party) keep the system trust store and no client cert.
++- AOS sets `AOS_LLM_TLS_HOST/CA/CERT/KEY` from `AOS_RUNNER_TLS_*` +
++  `MOBILE_TESTING_RUNNER_CONTROL_URL` before starting the ARTEMIS child.
 diff --git a/artemis/security/__init__.py b/artemis/security/__init__.py
 new file mode 100644
 index 0000000..05f6e9c
@@ -75,10 +84,10 @@ index 0000000..05f6e9c
 +)
 diff --git a/artemis/security/install.py b/artemis/security/install.py
 new file mode 100644
-index 0000000..9fa9038
+index 0000000..8c53295
 --- /dev/null
 +++ b/artemis/security/install.py
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,357 @@
 +# Copyright 2026 Google LLC
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -375,11 +384,58 @@ index 0000000..9fa9038
 +        config_llm.lightweight_judge_default = lightweight_judge_default
 +
 +
++def _patch_center_tls() -> None:
++    """PATCH (aos-mcp): apply the runner's center CA/client cert to LLM httpx clients.
++
++    ``AOS_LLM_TLS_HOST`` scopes the injection to the center host so OCR or other
++    third-party httpx calls keep the system trust store and no client cert.
++    """
++    ca = os.environ.get("AOS_LLM_TLS_CA", "").strip()
++    cert = os.environ.get("AOS_LLM_TLS_CERT", "").strip()
++    key = os.environ.get("AOS_LLM_TLS_KEY", "").strip()
++    host = os.environ.get("AOS_LLM_TLS_HOST", "").strip().lower()
++    if host == "" or (ca == "" and (cert == "" or key == "")):
++        return
++    try:
++        import httpx
++        from urllib.parse import urlsplit
++    except Exception:  # pragma: no cover - httpx is an Artemis dependency
++        return
++
++    def wrap(cls: Any) -> None:
++        original = cls.__init__
++        if getattr(original, "_aos_center_tls", False):
++            return
++
++        @functools.wraps(original)
++        def __init__(self: Any, *args: Any, **kwargs: Any) -> None:
++            raw = kwargs.get("base_url")
++            if raw is None and args:
++                raw = args[0]
++            try:
++                request_host = (urlsplit(str(raw)).hostname or "").lower()
++            except Exception:
++                request_host = ""
++            if request_host == host:
++                if ca:
++                    kwargs.setdefault("verify", ca)
++                if cert and key:
++                    kwargs.setdefault("cert", (cert, key))
++            original(self, *args, **kwargs)
++
++        __init__._aos_center_tls = True  # type: ignore[attr-defined]
++        cls.__init__ = __init__
++
++    wrap(httpx.Client)
++    wrap(httpx.AsyncClient)
++
++
 +def install() -> None:
 +    global _installed
 +    if _installed:
 +        return
 +    _installed = True
++    _patch_center_tls()
 +    if os.environ.get("AOS_LLM_REDIRECT_GOOGLE") == "1":
 +        _patch_llm_redirect()
 +    if not hooks_enabled():
@@ -673,14 +729,15 @@ index 0000000..1c8f1f3
 +    except OSError:
 +        return
 diff --git a/mcp_server/__main__.py b/mcp_server/__main__.py
-index e21ee80..a12059b 100644
+index e21ee80..b024f0f 100644
 --- a/mcp_server/__main__.py
 +++ b/mcp_server/__main__.py
-@@ -14,6 +14,11 @@
+@@ -14,6 +14,12 @@
  
  """Direct execution entrypoint for mcp_server."""
  
-+# PATCH (aos-mcp): web LLM secret hooks (AOS_LLM_HOOKS=1); no-op otherwise.
++# PATCH (aos-mcp): web LLM secret hooks (AOS_LLM_HOOKS=1) and center TLS
++# client injection (AOS_LLM_TLS_*); no-op when the env vars are absent.
 +from artemis.security.install import install as _aos_install_security_hooks
 +
 +_aos_install_security_hooks()

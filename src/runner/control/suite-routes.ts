@@ -63,6 +63,12 @@ export function resolveSuiteResource(
     if (parts[0] === "tasks" && parts.length === 2 && parts[1] !== "stopping" && root) {
       return { op: "getTask", args: { rootPath: root, taskId: parts[1] } };
     }
+    if (parts[0] === "tasks" && parts.length === 1 && root) {
+      return {
+        op: "listTasks",
+        args: { rootPath: root, ...(limit(url) ? { limit: limit(url) } : {}) }
+      };
+    }
     if (parts[0] === "tasks" && parts[1] === "stopping" && parts.length === 2 && root) {
       return {
         op: "listStopping",
@@ -90,8 +96,20 @@ export function resolveSuiteResource(
       if (limit(url)) query.limit = limit(url);
       return { op: "listRuns", args: { rootPath: root, query } };
     }
+    if (parts[0] === "runs" && parts[1] === "manifest-paths" && parts.length === 2 && root) {
+      return { op: "listRegisteredManifestPaths", args: { rootPath: root } };
+    }
+    if (parts[0] === "runs" && parts[1] === "by-manifest" && parts.length === 2 && root) {
+      return {
+        op: "getRunByManifestPath",
+        args: { rootPath: root, manifestPath: q(url, "manifestPath") ?? "" }
+      };
+    }
     if (parts[0] === "runs" && parts.length === 2 && root) {
       return { op: "getRun", args: { rootPath: root, runId: parts[1] } };
+    }
+    if (parts[0] === "registrations" && parts[1] === "earliest" && parts.length === 2 && root) {
+      return { op: "getEarliestRegistration", args: { rootPath: root } };
     }
     if (parts[0] === "projects" && parts.length === 1 && root) {
       return { op: "getProject", args: { rootPath: root } };
@@ -174,6 +192,15 @@ export function resolveSuiteResource(
     return null;
   }
   if (parts[0] === "runs" && parts.length === 1) return { op: "recordRun", args: { input } };
+  if (parts[0] === "case-sets" && parts.length === 1) {
+    return { op: "recordCaseSet", args: { input: input.input ?? input } };
+  }
+  if (parts[0] === "runs" && parts[1] === "verdict" && parts.length === 2) {
+    return { op: "updateCaseVerdict", args: { input: input.input ?? input } };
+  }
+  if (parts[0] === "runs" && parts[1] === "issue-key" && parts.length === 2) {
+    return { op: "setCaseIssueKey", args: { input: input.input ?? input } };
+  }
   if (parts[0] === "projects" && parts.length === 1) {
     return { op: "upsertProject", args: { input } };
   }
