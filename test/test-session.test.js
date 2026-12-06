@@ -1,0 +1,406 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import {
+  SessionStore,
+  evaluateSessionGate,
+  sessionEventsFile,
+  sessionFile,
+  sessionPlanFile
+} from "../dist/figma/test-session.js";
+
+const intent = { goal: "登录并查看首页", platforms: ["ios"] };
+
+function makeStore(t, overrides = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aos-session-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let tick = 0;
+  const store = new SessionStore(root, {
+    ownerId: "owner-a",
+    now: () => new Date(Date.UTC(2026, 0, 1, 0, 0, ++tick)),
+    newId: () => "s1",
+    ...overrides
+  });
+  return { root, store };
+}
+
+async function createSession(store, overrides = {}) {
+  return store.create({
+    id: "s1",
+    projectId: "proj",
+    intent,
+    planId: "p1",
+    platform: "ios",
+    deviceSerial: "SIM-1",
+    ...overrides
+  });
+}
+
+function attempt(overrides = {}) {
+  return {
+    attemptId: "a1",
+    sessionId: "s1",
+    planId: "p1",
+    planRevision: 1,
+    kind: "initial",
+    status: "completed",
+    verdict: "failed",
+    assertionFailures: { hard: 1, soft: 0 },
+    startedAt: "2026-01-01T00:00:00.000Z",
+    finishedAt: "2026-01-01T00:00:10.000Z",
+    steps: [],
+    ...overrides
+  };
+}
+
+function plan(revision, stepId = "s1") {
+  return {
+    id: "p1",
+    revision,
+    source: { intent: "登录并查看首页" },
+    steps: [{ id: stepId, kind: "wait", condition: { timeoutMs: 1000 } }]
+  };
+}
+
+test("SessionStore: revision 不可变、attempt 追加、重试不洗首次 gate", async (t) => {
+  const { root, store } = makeStore(t);
+  await createSession(store);
+  await store.recordAttempt(attempt());
+  await assert.rejects(
+    () =>
+      store.recordAttempt(
+        attempt({
+          attemptId: "a1",
+          verdict: "passed",
+          assertionFailures: { hard: 0, soft: 0 }
+        })
+      ),
+    /attempt-exists/
+  );
+  await store.recordAttempt(
+    attempt({
+      attemptId: "a2",
+      kind: "retry-case",
+      verdict: "passed",
+      assertionFailures: { hard: 0, soft: 0 },
+      startedAt: "2026-01-01T00:01:00.000Z",
+      finishedAt: "2026-01-01T00:01:10.000Z"
+    })
+  );
+
+  const snapshot = await store.readSnapshot("s1");
+  assert.equal(snapshot.attempts.length, 2);
+  assert.equal(snapshot.result.verdict, "passed");
+  assert.equal(snapshot.result.attemptId, "a2");
+  assert.deepEqual(snapshot.result.gate, {
+    attemptId: "a1",
+    result: "fail",
+    reasons: ["failed:1"]
+  });
+  assert.equal(snapshot.status, "completed");
+  assert.equal(snapshot.finishedAt, "2026-01-01T00:01:10.000Z");
+
+  const reloaded = new SessionStore(root, { ownerId: "owner-b" });
+  const reloadedSnapshot = await reloaded.readSnapshot("s1");
+  assert.equal(reloadedSnapshot.attempts.length, 2);
+  assert.deepEqual(reloadedSnapshot.result.gate, snapshot.result.gate);
+  assert.ok(fs.existsSync(sessionFile(root, "s1")));
+  assert.ok(fs.existsSync(sessionEventsFile(root, "s1")));
+});
+
+test("SessionStore: Plan 快照按 revision 不可变，陈旧 expectedRevision 不覆盖", async (t) => {
+  const { root, store } = makeStore(t);
+  await createSession(store);
+  await store.savePlan({ sessionId: "s1", plan: plan(1), expectedRevision: 1 });
+  const firstPath = path.join(
+    root,
+    ".artemis",
+    "design",
+    "session-plans",
+    "p1",
+    "1.json"
+  );
+  assert.equal(sessionPlanFile(root, "p1", 1), firstPath);
+  assert.equal(JSON.parse(fs.readFileSync(firstPath, "utf8")).revision, 1);
+
+  await assert.rejects(
+    () => store.savePlan({ sessionId: "s1", plan: plan(1, "s2"), expectedRevision: 1 }),
+    /plan-revision-immutable/
+  );
+  await store.savePlan({ sessionId: "s1", plan: plan(2, "s2"), expectedRevision: 1 });
+  assert.equal((await store.get("s1")).planRevision, 2);
+
+  await assert.rejects(
+    () => store.savePlan({ sessionId: "s1", plan: plan(3, "s3"), expectedRevision: 1 }),
+    /stale-plan/
+  );
+  assert.equal(fs.existsSync(sessionPlanFile(root, "p1", 3)), false);
+
+  const snapshot = await store.readSnapshot("s1");
+  assert.equal(snapshot.plan.revision, 2);
+  assert.deepEqual(snapshot.plan.steps.map((step) => step.id), ["s2"]);
+});
+
+test("SessionStore: completed/error/cancelled/needs-input 的 verdict 与 gate 映射", async (t) => {
+  const { store } = makeStore(t);
+  await createSession(store, { status: "needs-input" });
+  assert.equal((await store.get("s1")).result, null);
+  await store.updateSession("s1", { status: "ready" });
+
+  await store.recordAttempt(
+    attempt({
+      attemptId: "a1",
+      status: "completed",
+      verdict: "passed",
+      assertionFailures: { hard: 0, soft: 0 }
+    })
+  );
+  let snapshot = await store.readSnapshot("s1");
+  assert.equal(snapshot.status, "completed");
+  assert.equal(snapshot.result.verdict, "passed");
+  assert.deepEqual(snapshot.result.gate, {
+    attemptId: "a1",
+    result: "pass",
+    reasons: []
+  });
+
+  await store.recordAttempt(
+    attempt({
+      attemptId: "a2",
+      kind: "retry-case",
+      status: "completed",
+      verdict: "passed-with-warnings",
+      assertionFailures: { hard: 0, soft: 1 }
+    })
+  );
+  snapshot = await store.readSnapshot("s1");
+  assert.equal(snapshot.result.verdict, "passed-with-warnings");
+  assert.deepEqual(snapshot.result.gate, {
+    attemptId: "a1",
+    result: "pass",
+    reasons: []
+  });
+  assert.equal(snapshot.attempts[1].assertionFailures.soft, 1);
+
+  await createSession(store, { id: "s2" });
+  await store.recordAttempt(
+    attempt({
+      attemptId: "e1",
+      sessionId: "s2",
+      status: "error",
+      verdict: "unverified",
+      assertionFailures: { hard: 0, soft: 0 },
+      reason: "process-restarted"
+    })
+  );
+  snapshot = await store.readSnapshot("s2");
+  assert.equal(snapshot.status, "error");
+  assert.equal(snapshot.result.verdict, "unverified");
+  assert.deepEqual(snapshot.result.gate, {
+    attemptId: "e1",
+    result: "fail",
+    reasons: ["process-restarted"]
+  });
+
+  await createSession(store, { id: "s3" });
+  await store.recordAttempt(
+    attempt({
+      attemptId: "c1",
+      sessionId: "s3",
+      status: "cancelled",
+      verdict: "unverified",
+      assertionFailures: { hard: 0, soft: 0 },
+      reason: "no-executed"
+    })
+  );
+  snapshot = await store.readSnapshot("s3");
+  assert.equal(snapshot.status, "cancelled");
+  assert.deepEqual(snapshot.result.gate, {
+    attemptId: "c1",
+    result: "fail",
+    reasons: ["no-executed"]
+  });
+
+  await createSession(store, { id: "s4" });
+  await store.recordAttempt(
+    attempt({
+      attemptId: "u1",
+      sessionId: "s4",
+      status: "completed",
+      verdict: "unverified",
+      assertionFailures: { hard: 0, soft: 0 },
+      reason: "adherence-unresolved"
+    })
+  );
+  snapshot = await store.readSnapshot("s4");
+  assert.equal(snapshot.status, "completed");
+  assert.equal(snapshot.result.verdict, "unverified");
+  assert.deepEqual(snapshot.result.gate, {
+    attemptId: "u1",
+    result: "pass",
+    reasons: []
+  });
+
+  await createSession(store, { id: "s5" });
+  await store.recordAttempt(
+    attempt({
+      attemptId: "m1",
+      sessionId: "s5",
+      status: "completed",
+      verdict: "unverified",
+      assertionFailures: { hard: 0, soft: 0 },
+      reason: "manual-required-skipped"
+    })
+  );
+  assert.deepEqual((await store.readSnapshot("s5")).result.gate, {
+    attemptId: "m1",
+    result: "fail",
+    reasons: ["manual-required-skipped"]
+  });
+
+  const strict = evaluateSessionGate(
+    attempt({
+      attemptId: "w1",
+      verdict: "passed-with-warnings",
+      assertionFailures: { hard: 0, soft: 2 }
+    }),
+    { failOnSoftAssertions: true }
+  );
+  assert.deepEqual(strict, {
+    attemptId: "w1",
+    result: "fail",
+    reasons: ["soft-assertions:2"]
+  });
+
+  await createSession(store, { id: "s6" });
+  await store.recordAttempt(
+    attempt({
+      attemptId: "w2",
+      sessionId: "s6",
+      verdict: "passed-with-warnings",
+      assertionFailures: { hard: 0, soft: 2 }
+    }),
+    { failOnSoftAssertions: true }
+  );
+  assert.deepEqual((await store.readSnapshot("s6")).result.gate, {
+    attemptId: "w2",
+    result: "fail",
+    reasons: ["soft-assertions:2"]
+  });
+});
+
+test("SessionStore: JSONL 事件追加；损坏行显式降级不改历史", async (t) => {
+  const { root, store } = makeStore(t);
+  await createSession(store);
+  const created = (await store.readSnapshot("s1")).events;
+  assert.equal(created.length, 1);
+  assert.equal(created[0].type, "session.created");
+
+  const first = await store.appendEvent("s1", {
+    type: "step",
+    attemptId: "a1",
+    payload: { stepId: "s1", status: "passed" }
+  });
+  const second = await store.appendEvent("s1", {
+    type: "control",
+    payload: { commandId: "c1", kind: "stop" }
+  });
+  assert.equal(first.seq, 2);
+  assert.equal(second.seq, 3);
+
+  fs.appendFileSync(sessionEventsFile(root, "s1"), "{not-json\n");
+  const snapshot = await store.readSnapshot("s1");
+  assert.equal(snapshot.events.length, 3);
+  assert.equal(snapshot.events.at(-1).type, "control");
+  assert.ok(snapshot.warnings.includes("event-line:4:invalid-json"));
+
+  const next = await store.appendEvent("s1", {
+    type: "control",
+    payload: { kind: "retry-case" }
+  });
+  assert.equal(next.seq, 4);
+});
+
+test("SessionStore: 重启恢复其他 owner 的 running/paused 为 error/unverified/process-restarted", async (t) => {
+  const { root, store } = makeStore(t, { ownerId: "owner-a" });
+  await createSession(store);
+  await createSession(store, { id: "s2" });
+  await store.updateSession("s1", {
+    status: "running",
+    startedAt: "2026-01-01T00:00:00.000Z"
+  });
+  await store.updateSession("s2", { status: "paused" });
+
+  const next = new SessionStore(root, {
+    ownerId: "owner-b",
+    now: () => new Date("2026-01-02T00:00:00.000Z")
+  });
+  assert.deepEqual(await next.recoverInterrupted("owner-a"), []);
+
+  const recovered = await next.recoverInterrupted("owner-b");
+  assert.deepEqual(
+    recovered.map((session) => session.id),
+    ["s1", "s2"]
+  );
+  for (const session of recovered) {
+    assert.equal(session.status, "error");
+    assert.equal(session.result.verdict, "unverified");
+    assert.equal(session.result.gate.result, "fail");
+    assert.deepEqual(session.result.gate.reasons, ["process-restarted"]);
+    assert.equal(session.finishedAt, "2026-01-02T00:00:00.000Z");
+  }
+  const snapshot = await next.readSnapshot("s1");
+  assert.equal(snapshot.attempts.length, 1);
+  assert.equal(snapshot.attempts[0].recovered, true);
+  assert.equal(snapshot.attempts[0].reason, "process-restarted");
+  assert.deepEqual(await next.recoverInterrupted("owner-b"), []);
+});
+
+test("SessionStore: 恢复不洗掉已有首次完整 attempt 的 gate", async (t) => {
+  const { root, store } = makeStore(t);
+  await createSession(store);
+  await store.recordAttempt(attempt());
+  await store.updateSession("s1", {
+    status: "running",
+    startedAt: "2026-01-01T00:01:00.000Z"
+  });
+
+  const next = new SessionStore(root, { ownerId: "owner-b" });
+  const [recovered] = await next.recoverInterrupted("owner-b");
+  assert.equal(recovered.status, "error");
+  assert.equal(recovered.result.verdict, "unverified");
+  assert.deepEqual(recovered.result.gate, {
+    attemptId: "a1",
+    result: "fail",
+    reasons: ["failed:1"]
+  });
+
+  const snapshot = await next.readSnapshot("s1");
+  assert.equal(snapshot.attempts.length, 2);
+  assert.equal(snapshot.attempts[1].recovered, true);
+});
+
+test("SessionStore: create/get 持久化与非法 id 拒绝", async (t) => {
+  const { store } = makeStore(t);
+  assert.equal(await store.get("missing"), null);
+  const session = await createSession(store);
+  assert.equal(session.status, "planning");
+  assert.equal(session.result, null);
+  assert.equal(session.sessionGroupId, "s1");
+  assert.equal((await store.get("s1")).id, "s1");
+  await assert.rejects(() => createSession(store), /session-exists/);
+  await assert.rejects(
+    () =>
+      store.create({
+        id: "../escape",
+        intent,
+        planId: "p1",
+        platform: "ios",
+        deviceSerial: "SIM-1"
+      }),
+    /invalid-session-id/
+  );
+});
