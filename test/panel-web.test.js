@@ -5,6 +5,8 @@ import path from "node:path";
 import test from "node:test";
 
 import { MemoryStore } from "../dist/db/memory.js";
+import { SessionService } from "../dist/figma/session-service.js";
+import { SessionStore } from "../dist/figma/test-session.js";
 import { buildRunManifest, saveRunManifest } from "../dist/figma/run-manifest.js";
 import {
   createPanelWebCache,
@@ -2868,4 +2870,204 @@ test("panel web: 失败证据入口——目录不存在显示未上传，存在
   assert.match(present.body, /查看失败证据/);
   assert.match(present.body, /remote-evidence/);
   assert.doesNotMatch(present.body, /失败证据未上传/);
+});
+
+function fakeSessionView() {
+  const capabilities = {
+    schemaVersion: 1,
+    observation: "case",
+    stepControl: "case",
+    pause: false,
+    resume: false,
+    stop: "current-case",
+    retryStep: false,
+    retryCase: true,
+    takeover: false,
+    resumeFrom: "none"
+  };
+  const session = {
+    id: "s1",
+    sessionGroupId: "g1",
+    projectId: "p1",
+    taskId: null,
+    status: "needs-input",
+    intent: { goal: "登录", platforms: ["android"] },
+    planId: "plan-s1",
+    planRevision: 1,
+    platform: "android",
+    deviceSerial: "emulator-1",
+    sourceSnapshot: null,
+    startedAt: null,
+    finishedAt: null,
+    result: null
+  };
+  return {
+    schemaVersion: 1,
+    session,
+    plan: {
+      id: "plan-s1",
+      revision: 1,
+      source: { intent: "登录", taskDesc: "打开应用并登录" },
+      steps: [
+        {
+          id: "s1",
+          kind: "action",
+          action: { instruction: "点击登录" },
+          confidence: 1
+        }
+      ]
+    },
+    result: null,
+    attempts: [
+      {
+        attemptId: "attempt-1",
+        sessionId: "s1",
+        planId: "plan-s1",
+        planRevision: 1,
+        kind: "initial",
+        status: "completed",
+        verdict: "failed",
+        assertionFailures: { hard: 1, soft: 0 },
+        startedAt: "2026-12-06T10:00:00.000Z",
+        finishedAt: "2026-12-06T10:01:00.000Z",
+        steps: [{ stepId: "s1", index: 1, status: "failed", severity: "hard" }],
+        reason: "断言未命中"
+      }
+    ],
+    events: [
+      {
+        seq: 1,
+        sessionId: "s1",
+        at: "2026-12-06T09:59:00.000Z",
+        type: "precondition.evaluated",
+        payload: { status: "needs-input", issues: [{ kind: "manual", instruction: "先登录" }] }
+      },
+      {
+        seq: 2,
+        sessionId: "s1",
+        at: "2026-12-06T09:59:30.000Z",
+        type: "session.warning",
+        payload: { code: "proxy-assertions-unresolved", planRevision: 1 }
+      }
+    ],
+    warnings: ["loss:proxy-assertions-unresolved"],
+    capabilities,
+    triage: {
+      schemaVersion: 1,
+      generatedBy: "deterministic",
+      verdict: "failed",
+      gate: null,
+      assertionFailures: { hard: 1, soft: 0 },
+      domain: "case-defect",
+      confidence: "high",
+      summary: "硬断言失败",
+      reason: "断言未命中",
+      evidence: [],
+      nextSteps: [{ kind: "edit-plan", label: "调整计划", available: true }],
+      notes: [],
+      advisory: null,
+      sideEffects: { llm: false, jira: false, flaky: false }
+    }
+  };
+}
+
+test("panel web: session 视图 HTML 与 JSON 同源（plan/status/capabilities/losses/triage）", async () => {
+  const { deps, projectDir } = await makeHarness();
+  const detail = fakeSessionView();
+  const scoped = {
+    ...deps,
+    runtimeFor: async () => ({ project: { rootDir: projectDir } }),
+    sessionServiceFor: () => ({
+      async export(sessionId) {
+        if (sessionId !== "s1") throw new Error(`session-not-found:${sessionId}`);
+        return detail;
+      }
+    })
+  };
+  const jsonUrl = new URL(
+    `http://x/panel.json?project=${encodeURIComponent(projectDir)}&section=session&id=s1`
+  );
+  const htmlUrl = new URL(
+    `http://x/panel?project=${encodeURIComponent(projectDir)}&section=session&id=s1`
+  );
+
+  const json = await handlePanelRequest(jsonUrl, scoped);
+  assert.equal(json.status, 200);
+  const payload = JSON.parse(json.body);
+  assert.equal(payload.view, "session");
+  assert.equal(payload.session.id, "s1");
+  assert.equal(payload.capabilities.stop, "current-case");
+  assert.equal(payload.plan.revision, 1);
+  assert.deepEqual(payload.lossCodes, ["proxy-assertions-unresolved"]);
+  assert.equal(payload.preconditions.status, "needs-input");
+  assert.equal(payload.attempts.length, 1);
+  assert.equal(payload.triage.summary, "硬断言失败");
+
+  const html = await handlePanelRequest(htmlUrl, scoped);
+  assert.equal(html.status, 200);
+  assert.match(html.body, /完成后停止|停止当前用例/);
+  assert.match(html.body, /点击登录/);
+  assert.match(html.body, /proxy-assertions-unresolved/);
+  assert.match(html.body, /s1/);
+  assert.match(html.body, /硬断言失败/);
+
+  const unavailable = await handlePanelRequest(htmlUrl, deps);
+  assert.equal(unavailable.status, 503);
+
+  const missing = await handlePanelRequest(
+    new URL(`http://x/panel.json?project=${encodeURIComponent(projectDir)}&section=session&id=nope`),
+    scoped
+  );
+  assert.equal(missing.status, 404);
+});
+
+test("panel web: sessions 列表读取本机会话快照（HTML/JSON 同源）", async () => {
+  const { deps, projectDir } = await makeHarness();
+  const service = new SessionService(projectDir, {
+    store: new SessionStore(projectDir, { ownerId: "test-owner" }),
+    newId: () => "s-list",
+    hostChecks: async () => ({ checks: [], devicePresent: true })
+  });
+  await service.createSession({
+    plan: {
+      id: "plan-list",
+      revision: 1,
+      source: { intent: "列表用例" },
+      steps: [
+        {
+          id: "s1",
+          kind: "action",
+          action: { instruction: "点击登录" },
+          confidence: 1
+        }
+      ]
+    },
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy"
+  });
+
+  const json = await handlePanelRequest(
+    new URL(`http://x/panel.json?project=${encodeURIComponent(projectDir)}&section=sessions`),
+    { ...deps, runtimeFor: async () => ({ project: { rootDir: projectDir } }) }
+  );
+  assert.equal(json.status, 200);
+  const payload = JSON.parse(json.body);
+  assert.equal(payload.view, "sessions");
+  assert.equal(payload.sessions[0].id, "s-list");
+  assert.equal(payload.sessions[0].status, "ready");
+
+  const html = await handlePanelRequest(
+    new URL(`http://x/panel?project=${encodeURIComponent(projectDir)}&section=sessions`),
+    { ...deps, runtimeFor: async () => ({ project: { rootDir: projectDir } }) }
+  );
+  assert.equal(html.status, 200);
+  assert.match(html.body, /s-list/);
+  assert.match(html.body, /引导会话|会话/);
+
+  const unavailable = await handlePanelRequest(
+    new URL(`http://x/panel.json?project=${encodeURIComponent(projectDir)}&section=sessions`),
+    deps
+  );
+  assert.equal(unavailable.status, 503);
 });

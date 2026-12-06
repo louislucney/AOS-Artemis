@@ -6,6 +6,7 @@ export type PanelRole = "viewer" | "dispatcher" | "maintainer" | "admin";
 export type PanelActionScope =
   | "dispatch"
   | "tasks"
+  | "sessions"
   | "verdicts"
   | "issues"
   | "library"
@@ -58,6 +59,7 @@ export function panelRequiredRoleForPath(pathname: string): PanelRole | null {
     pathname === "/panel/api/tasks/stop" ||
     pathname === "/panel/api/tasks/release" ||
     pathname === "/panel/api/tasks/rerun" ||
+    pathname === "/panel/api/sessions" ||
     pathname === "/panel/api/jobs" ||
     pathname === "/panel/api/queue/pause" ||
     pathname === "/panel/api/queue/resume"
@@ -90,6 +92,7 @@ export function panelRoleScopes(role: PanelRole): Record<PanelActionScope, boole
   return {
     dispatch: dispatcher,
     tasks: dispatcher,
+    sessions: dispatcher,
     export: dispatcher,
     verdicts: maintainer,
     library: maintainer,

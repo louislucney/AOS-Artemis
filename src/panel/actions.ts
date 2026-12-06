@@ -22,6 +22,7 @@ import { aosConfigure } from "../tools/configure.js";
 import { llmEntryKey } from "../llm/catalog.js";
 import { syncFigmaTokenEnv } from "../figma/token.js";
 import { createRunCaseIssues, MAX_ISSUE_ITEMS, normalizeLabels, retryIssueEvidence } from "./issues.js";
+import { runPanelSessionAction } from "./sessions.js";
 import { sameOriginAllowed } from "./http-guard.js";
 import {
   assertProjectActive,
@@ -659,6 +660,32 @@ export async function handlePanelActionRequest(
       );
       if (response.status === 200) scopedDeps.cache?.clear();
       await auditPanel(scopedDeps, resolved.rootPath, "action.tasks", response);
+      return response;
+    }
+    if (request.url.pathname === "/panel/api/sessions") {
+      const outcome = await runPanelSessionAction({
+        deps: scopedDeps,
+        rootPath: resolved.rootPath,
+        payload,
+        actor
+      });
+      const response = json(outcome.status, outcome.body);
+      if (response.status === 200) scopedDeps.cache?.clear();
+      const auditRefs: Record<string, string | undefined> = { ...outcome.refs };
+      if (auditRefs.sessionId === undefined) {
+        const requested =
+          typeof payload.sessionId === "string"
+            ? payload.sessionId
+            : typeof payload.id === "string"
+              ? payload.id
+              : "";
+        if (requested !== "") auditRefs.sessionId = requested;
+      }
+      await auditPanel(scopedDeps, resolved.rootPath, outcome.auditAction, response, auditRefs, {
+        actor,
+        actorHostId: resolved.hostId,
+        channel: "panel"
+      });
       return response;
     }
     const manualStatusMatch = /^\/panel\/api\/jobs\/([^/]+)\/cases\/([^/]+)\/status$/.exec(
