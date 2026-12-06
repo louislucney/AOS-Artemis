@@ -118,6 +118,9 @@ export interface PlanEdit {
 }
 
 const text = z.string().trim().min(1);
+const exactText = z.string().min(1);
+const preservedText = z.string().refine((value) => value.trim() !== "", "文本不能为空白");
+const timeoutMsSchema = z.number().finite().positive();
 
 const resetModeSchema = z.enum(["fresh", "app-internal-reset", "reuse", "none"]);
 const severitySchema = z.enum(["hard", "soft"]);
@@ -150,7 +153,7 @@ const structuredTargetSchema = z.strictObject({
 });
 
 const structuredActionInputSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("text"), text: text }),
+  z.strictObject({ kind: z.literal("text"), text: exactText }),
   z.strictObject({ kind: z.literal("secretRef"), ref: text })
 ]);
 
@@ -161,7 +164,7 @@ const structuredActionSchema: z.ZodType<
   target: structuredTargetSchema.optional(),
   fallbackTargets: z.array(structuredTargetSchema).optional(),
   input: structuredActionInputSchema.optional(),
-  timeoutMs: z.number().int().positive().optional(),
+  timeoutMs: timeoutMsSchema.optional(),
   optional: z.boolean().optional(),
   verify: z.boolean().optional(),
   clear: z.boolean().optional(),
@@ -175,13 +178,13 @@ export const appActionSchema: z.ZodType<AppAction> = z.strictObject({
 
 const structuredExpectSchema: z.ZodType<StructuredActionExpect> = z.strictObject({
   screen: text.optional(),
-  hints: z.array(text).optional(),
-  absent: z.array(text).optional(),
-  timeoutMs: z.number().int().positive().optional()
+  hints: z.array(preservedText).optional(),
+  absent: z.array(preservedText).optional(),
+  timeoutMs: timeoutMsSchema.optional()
 });
 
 const waitConditionSchema: z.ZodType<WaitCondition> = z.strictObject({
-  timeoutMs: z.number().int().positive().optional(),
+  timeoutMs: timeoutMsSchema.optional(),
   expect: structuredExpectSchema.optional()
 });
 
