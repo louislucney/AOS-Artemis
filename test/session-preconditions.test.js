@@ -194,6 +194,35 @@ test("preconditions: 显式 resetPolicy 的优先级与校验", () => {
   assert.equal(invalid.issues[0].code, "invalid-precondition");
 });
 
+test("preconditions: manual 指令中的 secret 脱敏后仍可匹配且不回显", () => {
+  const instruction = "输入 s3cr3t-value 后确认";
+  const missing = evaluateSessionPreconditions({
+    currentPlanRevision: 1,
+    preconditions: [{ kind: "manual", instruction }],
+    secrets,
+    manualConfirmations: []
+  });
+  assert.equal(missing.status, "needs-input");
+  const message = missing.issues[0].message;
+  assert.ok(!message.includes("s3cr3t-value"), "issue 不回显 secret");
+  assert.match(message, /输入 \*\*\* 后确认/);
+
+  const ready = evaluateSessionPreconditions({
+    currentPlanRevision: 1,
+    preconditions: [{ kind: "manual", instruction }],
+    secrets,
+    manualConfirmations: [
+      {
+        instruction,
+        planRevision: 1,
+        actor: "alice",
+        at: "2026-12-07T00:00:00Z"
+      }
+    ]
+  });
+  assert.deepEqual(ready, { status: "ready", resetPolicy: null });
+});
+
 test("preconditions: 未声明 appReset 时沿用项目复位策略", () => {
   assert.deepEqual(
     evaluateSessionPreconditions({

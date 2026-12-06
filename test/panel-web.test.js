@@ -17,6 +17,10 @@ import {
   schedulePlatforms,
   trendPassRateSvg
 } from "../dist/panel/web.js";
+import {
+  listSessionSummaries,
+  PANEL_SESSION_LIST_MAX
+} from "../dist/panel/sessions.js";
 import { baseConfig, makeTempDir } from "./helpers.js";
 
 function makeReadyRepo() {
@@ -3021,6 +3025,47 @@ test("panel web: session 视图 HTML 与 JSON 同源（plan/status/capabilities/
   assert.equal(missing.status, 404);
 });
 
+function writeSessionSnapshot(projectDir, id, options = {}) {
+  const directory = path.join(projectDir, ".artemis", "design", "sessions");
+  fs.mkdirSync(directory, { recursive: true });
+  const result =
+    options.result === undefined
+      ? {
+          attemptId: "attempt-1",
+          verdict: "passed",
+          assertionFailures: { hard: 0, soft: 0 },
+          gate: { attemptId: "attempt-1", result: "pass", reasons: [] }
+        }
+      : options.result;
+  const document = {
+    schemaVersion: 1,
+    ownerId: "test-owner",
+    updatedAt: options.updatedAt ?? "2026-12-06T10:01:00.000Z",
+    session: {
+      id,
+      sessionGroupId: id,
+      projectId: "demo",
+      taskId: null,
+      status: options.status ?? "completed",
+      intent: { goal: "会话", platforms: ["android"] },
+      planId: `plan-${id}`,
+      planRevision: 1,
+      platform: "android",
+      deviceSerial: "emulator-1",
+      sourceSnapshot: null,
+      startedAt: "2026-12-06T10:00:00.000Z",
+      finishedAt: "2026-12-06T10:01:00.000Z",
+      result
+    },
+    attempts: options.attempts ?? [{ attemptId: "attempt-1" }]
+  };
+  fs.writeFileSync(
+    path.join(directory, `${options.fileId ?? id}.json`),
+    `${JSON.stringify(document, null, 2)}\n`,
+    "utf-8"
+  );
+}
+
 test("panel web: sessions 列表读取本机会话快照（HTML/JSON 同源）", async () => {
   const { deps, projectDir } = await makeHarness();
   const service = new SessionService(projectDir, {
@@ -3056,6 +3101,8 @@ test("panel web: sessions 列表读取本机会话快照（HTML/JSON 同源）",
   assert.equal(payload.view, "sessions");
   assert.equal(payload.sessions[0].id, "s-list");
   assert.equal(payload.sessions[0].status, "ready");
+  assert.equal(payload.total, 1);
+  assert.equal(payload.truncated, false);
 
   const html = await handlePanelRequest(
     new URL(`http://x/panel?project=${encodeURIComponent(projectDir)}&section=sessions`),
@@ -3070,4 +3117,188 @@ test("panel web: sessions 列表读取本机会话快照（HTML/JSON 同源）",
     deps
   );
   assert.equal(unavailable.status, 503);
+  assert.equal(JSON.parse(unavailable.body).error, "会话服务不可用");
+});
+
+test("panel web: sessions 列表安全投影、文件名校验、损坏跳过与截断", async () => {
+  const { deps, projectDir } = await makeHarness();
+  const scoped = {
+    ...deps,
+    runtimeFor: async () => ({ project: { rootDir: projectDir } })
+  };
+  writeSessionSnapshot(projectDir, "s-safe", {
+    result: {
+      attemptId: "attempt-secret",
+      verdict: "failed",
+      assertionFailures: { hard: 2, soft: 1 },
+      gate: { attemptId: "attempt-secret", result: "fail", reasons: ["secret-gate-reason"] }
+    }
+  });
+  writeSessionSnapshot(projectDir, "s-mismatch", { fileId: "wrong-file" });
+  writeSessionSnapshot(projectDir, "s-bad-status", { status: "not-a-status" });
+  const directory = path.join(projectDir, ".artemis", "design", "sessions");
+  fs.writeFileSync(path.join(directory, "corrupt.json"), "{ not json", "utf-8");
+
+  const json = await handlePanelRequest(
+    new URL(`http://x/panel.json?project=${encodeURIComponent(projectDir)}&section=sessions`),
+    scoped
+  );
+  assert.equal(json.status, 200);
+  const payload = JSON.parse(json.body);
+  assert.deepEqual(
+    payload.sessions.map((session) => session.id),
+    ["s-safe"]
+  );
+  assert.deepEqual(payload.sessions[0].result, {
+    verdict: "failed",
+    assertionFailures: { hard: 2, soft: 1 },
+    gateResult: "fail"
+  });
+  assert.ok(!json.body.includes("secret-gate-reason"), "列表不转发 gate reasons");
+  assert.ok(!json.body.includes("attempt-secret"), "列表不转发 attemptId");
+  assert.equal(payload.total, 1);
+  assert.equal(payload.truncated, false);
+
+  writeSessionSnapshot(projectDir, "s-second");
+  const truncated = listSessionSummaries(projectDir, 1);
+  assert.equal(truncated.total, 2);
+  assert.equal(truncated.truncated, true);
+  assert.equal(truncated.sessions.length, 1);
+  assert.ok(PANEL_SESSION_LIST_MAX >= 200);
+
+  for (let index = 0; index < 199; index += 1) {
+    writeSessionSnapshot(projectDir, `s-bulk-${String(index).padStart(3, "0")}`);
+  }
+  const bulk = await handlePanelRequest(
+    new URL(`http://x/panel.json?project=${encodeURIComponent(projectDir)}&section=sessions`),
+    scoped
+  );
+  assert.equal(bulk.status, 200);
+  const bulkPayload = JSON.parse(bulk.body);
+  assert.equal(bulkPayload.total, 201);
+  assert.equal(bulkPayload.truncated, true);
+  assert.equal(bulkPayload.sessions.length, PANEL_SESSION_LIST_MAX);
+  const bulkHtml = await handlePanelRequest(
+    new URL(`http://x/panel?project=${encodeURIComponent(projectDir)}&section=sessions`),
+    scoped
+  );
+  assert.match(bulkHtml.body, /仅显示最近 200 个会话（共 201 个）/);
+});
+
+test("panel web: session 详情非法 id=400、损坏=500 通用文案、事件不转发 payload", async () => {
+  const { deps, projectDir } = await makeHarness();
+  const detail = fakeSessionView();
+  detail.events.push({
+    seq: 3,
+    sessionId: "s1",
+    at: "2026-12-06T09:59:45.000Z",
+    type: "precondition.confirmed",
+    payload: {
+      instruction: "输入 super-secret-token",
+      actor: "alice",
+      at: "2026-12-06T09:59:45.000Z",
+      planRevision: 1
+    }
+  });
+  const scoped = (exportImpl) => ({
+    ...deps,
+    runtimeFor: async () => ({ project: { rootDir: projectDir } }),
+    sessionServiceFor: () => ({ export: exportImpl })
+  });
+  const url = (id) =>
+    new URL(
+      `http://x/panel.json?project=${encodeURIComponent(projectDir)}&section=session&id=${encodeURIComponent(id)}`
+    );
+
+  const ok = await handlePanelRequest(url("s1"), scoped(async () => detail));
+  assert.equal(ok.status, 200);
+  const payload = JSON.parse(ok.body);
+  assert.equal(payload.events.at(-1).type, "precondition.confirmed");
+  assert.equal(payload.events.at(-1).payload, undefined, "事件 payload 不转发");
+  assert.ok(!ok.body.includes("super-secret-token"));
+
+  const html = await handlePanelRequest(
+    new URL(
+      `http://x/panel?project=${encodeURIComponent(projectDir)}&section=session&id=s1`
+    ),
+    scoped(async () => detail)
+  );
+  assert.ok(!html.body.includes("super-secret-token"), "HTML 不回显事件 payload");
+
+  const malformed = await handlePanelRequest(
+    url("bad/id"),
+    scoped(async () => {
+      throw new Error("invalid-session-id: bad/id");
+    })
+  );
+  assert.equal(malformed.status, 400);
+  assert.equal(JSON.parse(malformed.body).code, "invalid_session_id");
+
+  const missingId = await handlePanelRequest(
+    new URL(`http://x/panel.json?project=${encodeURIComponent(projectDir)}&section=session`),
+    scoped(async () => detail)
+  );
+  assert.equal(missingId.status, 400);
+
+  const corrupt = await handlePanelRequest(
+    url("corrupt"),
+    scoped(async () => {
+      throw new Error("session-corrupt:/tmp/private/sessions/s1.json");
+    })
+  );
+  assert.equal(corrupt.status, 500);
+  assert.equal(JSON.parse(corrupt.body).error, "会话数据损坏或不可读");
+  assert.ok(!corrupt.body.includes("/tmp/private"), "损坏会话不泄露文件路径");
+});
+
+test("panel web: 人工确认里的 secret 不进入 snapshot/JSON/HTML", async () => {
+  const { deps, projectDir } = await makeHarness();
+  const secret = "s3cr3t-manual-value";
+  const service = new SessionService(projectDir, {
+    store: new SessionStore(projectDir, { ownerId: "test-owner" }),
+    newId: () => "s-secret",
+    hostChecks: async () => ({ checks: [], devicePresent: true }),
+    secrets: [{ alias: "buyer", value: secret, kind: "account" }]
+  });
+  await service.createSession({
+    plan: {
+      id: "plan-secret",
+      revision: 1,
+      source: { intent: "人工确认" },
+      steps: [{ id: "s1", kind: "manual", instruction: "先完成短信验证" }]
+    },
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy"
+  });
+  await service.resolvePrecondition("s-secret", {
+    instruction: `已输入 ${secret}`,
+    actor: "alice"
+  });
+  const snapshot = await service.readSnapshot("s-secret");
+  assert.ok(!JSON.stringify(snapshot).includes(secret), "snapshot 不落 secret");
+  const confirmed = snapshot.events.find((event) => event.type === "precondition.confirmed");
+  assert.equal(confirmed.payload.instruction, "已输入 ***");
+
+  const scoped = {
+    ...deps,
+    runtimeFor: async () => ({ project: { rootDir: projectDir } }),
+    sessionServiceFor: () => service
+  };
+  const json = await handlePanelRequest(
+    new URL(
+      `http://x/panel.json?project=${encodeURIComponent(projectDir)}&section=session&id=s-secret`
+    ),
+    scoped
+  );
+  assert.equal(json.status, 200);
+  assert.ok(!json.body.includes(secret), "JSON 不出现 secret");
+  const html = await handlePanelRequest(
+    new URL(
+      `http://x/panel?project=${encodeURIComponent(projectDir)}&section=session&id=s-secret`
+    ),
+    scoped
+  );
+  assert.equal(html.status, 200);
+  assert.ok(!html.body.includes(secret), "HTML 不出现 secret");
 });

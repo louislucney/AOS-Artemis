@@ -1,4 +1,5 @@
 import { parseResetPolicy, resolveResetPolicy, type ResetPolicy } from "../device/reset-policy.js";
+import { redactSecretValues } from "../redaction.js";
 import type { SecretEntry } from "../web/llm/secrets.js";
 
 export interface HttpRequest {
@@ -71,13 +72,14 @@ function hasSecret(secrets: readonly SecretEntry[], alias: string): boolean {
 function manualConfirmationIssue(
   confirmations: readonly ManualConfirmation[],
   instruction: string,
-  currentPlanRevision: number
+  currentPlanRevision: number,
+  secretValues: readonly string[]
 ): PreconditionIssue | null {
   const matching = confirmations.filter(
     (entry) =>
       entry !== null &&
       typeof entry === "object" &&
-      trimmedText(entry.instruction) === instruction
+      redactSecretValues(trimmedText(entry.instruction), secretValues) === instruction
   );
   const unconfirmed = (message: string): PreconditionIssue => ({
     code: "manual-unconfirmed",
@@ -137,6 +139,15 @@ export function evaluateSessionPreconditions(
     issues.push(invalidPrecondition("preconditions 必须是数组"));
   }
   const secrets = Array.isArray(input.secrets) ? input.secrets : [];
+  const secretValues = secrets
+    .filter(
+      (entry): entry is SecretEntry =>
+        entry !== null &&
+        typeof entry === "object" &&
+        typeof entry.value === "string" &&
+        entry.value !== ""
+    )
+    .map((entry) => entry.value);
   const confirmations = Array.isArray(input.manualConfirmations)
     ? input.manualConfirmations
     : [];
@@ -170,7 +181,10 @@ export function evaluateSessionPreconditions(
         break;
       }
       case "manual": {
-        const instruction = trimmedText((raw as { instruction?: unknown }).instruction);
+        const instruction = redactSecretValues(
+          trimmedText((raw as { instruction?: unknown }).instruction),
+          secretValues
+        );
         if (instruction === "") {
           issues.push(invalidPrecondition("manual 前置条件缺少 instruction", "manual"));
           break;
@@ -179,7 +193,8 @@ export function evaluateSessionPreconditions(
           const issue = manualConfirmationIssue(
             confirmations,
             instruction,
-            input.currentPlanRevision
+            input.currentPlanRevision,
+            secretValues
           );
           if (issue !== null) {
             reportedManual.add(instruction);

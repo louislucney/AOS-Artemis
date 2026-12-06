@@ -100,14 +100,17 @@ import {
 } from "./compare.js";
 import {
   buildSessionDetail,
+  classifySessionFailure,
   listSessionSummaries,
-  PanelSessionNotFoundError,
-  PanelSessionUnavailableError,
+  PanelSessionRequestError,
+  projectSessionEvents,
   resolveSessionService,
   requireSessionRuntime,
   sessionLossCodes,
   sessionPreconditions,
-  type PanelSessionSummary
+  type PanelSessionList,
+  type PanelSessionSummary,
+  type SessionFailure
 } from "./sessions.js";
 import type { SessionExport, SessionService } from "../figma/session-service.js";
 import type { TestPlan } from "../figma/test-plan.js";
@@ -265,6 +268,8 @@ type PanelView =
       hostId: string | null;
       rootLabel: string;
       sessions: PanelSessionSummary[];
+      total: number;
+      truncated: boolean;
     }
   | {
       kind: "session";
@@ -424,24 +429,43 @@ function ambiguousProjectResponse(error: AmbiguousProjectError, asJson: boolean)
   return { status: 409, contentType: HTML_CONTENT_TYPE, body: html };
 }
 
-function serviceUnavailableResponse(message: string, asJson: boolean): PanelWebResponse {
+function sessionFailureResponse(failure: SessionFailure, asJson: boolean): PanelWebResponse {
   if (asJson) {
     return {
-      status: 503,
+      status: failure.status,
       contentType: JSON_CONTENT_TYPE,
-      body: JSON.stringify({ ok: false, error: message, code: "session_unavailable" }, null, 2)
+      body: JSON.stringify(
+        {
+          ok: false,
+          error: failure.message,
+          code: failure.code,
+          ...(failure.lossCodes === undefined ? {} : { lossCodes: failure.lossCodes })
+        },
+        null,
+        2
+      )
     };
   }
+  const title =
+    failure.status === 404
+      ? "未找到"
+      : failure.status === 409
+        ? "会话状态冲突"
+        : failure.status === 400
+          ? "请求不合法"
+          : failure.status === 503
+            ? "会话服务不可用"
+            : "服务内部错误";
   const html = renderConsoleShell({
-    title: "会话服务不可用",
+    title,
     active: null,
     body: [
-      "<h1>会话服务不可用</h1>",
-      `<p>${escapeHtml(message)}</p>`,
+      `<h1>${escapeHtml(title)}</h1>`,
+      `<p>${escapeHtml(failure.message)}</p>`,
       '<p><a class="c-button c-button-primary" href="/panel">← 多项目总览</a></p>'
     ].join("\n")
   });
-  return { status: 503, contentType: HTML_CONTENT_TYPE, body: html };
+  return { status: failure.status, contentType: HTML_CONTENT_TYPE, body: html };
 }
 
 function normalizeSince(raw: string | null): string | null {
@@ -857,28 +881,34 @@ async function buildView(url: URL, deps: PanelWebDeps): Promise<PanelView> {
     };
   }
   if (section === "sessions") {
-    const runtime = await requireSessionRuntime(deps, resolved.rootPath);
-    resolveSessionService(deps, runtime);
+    let list: PanelSessionList;
+    try {
+      const runtime = await requireSessionRuntime(deps, resolved.rootPath);
+      resolveSessionService(deps, runtime);
+      list = listSessionSummaries(resolved.rootPath);
+    } catch (error) {
+      throw new PanelSessionRequestError(classifySessionFailure(error));
+    }
     return {
       kind: "sessions",
       rootPath: resolved.rootPath,
       hostId: resolved.hostId,
       rootLabel: resolved.name,
-      sessions: listSessionSummaries(resolved.rootPath)
+      sessions: list.sessions,
+      total: list.total,
+      truncated: list.truncated
     };
   }
   if (section === "session") {
     const sessionId = trimmed(url.searchParams.get("id"));
-    if (sessionId === null) throw new PanelNotFoundError("缺少会话 id");
-    let detail: SessionExport;
-    try {
-      detail = await buildSessionDetail(deps, resolved.rootPath, sessionId);
-    } catch (error) {
-      if (error instanceof PanelSessionNotFoundError) {
-        throw new PanelNotFoundError(error.message);
-      }
-      throw error;
+    if (sessionId === null) {
+      throw new PanelSessionRequestError({
+        status: 400,
+        code: "invalid_payload",
+        message: "缺少会话 id"
+      });
     }
+    const detail = await buildSessionDetail(deps, resolved.rootPath, sessionId);
     return {
       kind: "session",
       rootPath: resolved.rootPath,
@@ -1281,6 +1311,8 @@ function toJsonView(view: PanelView): Record<string, unknown> {
       ok: true,
       view: "sessions",
       project: view.rootPath,
+      total: view.total,
+      truncated: view.truncated,
       sessions: view.sessions
     };
   }
@@ -1295,7 +1327,7 @@ function toJsonView(view: PanelView): Record<string, unknown> {
       plan: detail.plan,
       result: detail.result,
       attempts: detail.attempts,
-      events: detail.events,
+      events: projectSessionEvents(detail.events),
       warnings,
       lossCodes: sessionLossCodes(warnings),
       capabilities: detail.capabilities,
@@ -1654,8 +1686,8 @@ export async function handlePanelRequest(
     if (error instanceof AmbiguousProjectError) {
       return ambiguousProjectResponse(error, url.pathname.endsWith(".json"));
     }
-    if (error instanceof PanelSessionUnavailableError) {
-      return serviceUnavailableResponse(error.message, url.pathname.endsWith(".json"));
+    if (error instanceof PanelSessionRequestError) {
+      return sessionFailureResponse(error.failure, url.pathname.endsWith(".json"));
     }
     throw error;
   }
@@ -4473,12 +4505,18 @@ function renderSessionsPage(view: Extract<PanelView, { kind: "sessions" }>): str
     escapeHtml(session.startedAt ?? "—"),
     escapeHtml(session.finishedAt ?? "—")
   ]);
+  const truncationNote = view.truncated
+    ? `<p class="muted">仅显示最近 ${String(
+        view.sessions.length
+      )} 个会话（共 ${String(view.total)} 个）；完整审计请用会话快照/服务接口。</p>`
+    : "";
   return page(
     "引导会话",
     [
       "<header>",
       `<h1>引导会话</h1>`,
-      `<p class="muted">项目 <code>${escapeHtml(view.rootLabel)}</code> · 共 ${String(view.sessions.length)} 个会话。</p>`,
+      `<p class="muted">项目 <code>${escapeHtml(view.rootLabel)}</code> · 共 ${String(view.total)} 个会话。</p>`,
+      truncationNote,
       "</header>",
       cCard({
         title: "会话列表",
@@ -4589,7 +4627,7 @@ function renderSessionPage(view: Extract<PanelView, { kind: "session" }>): strin
         title: "执行能力",
         body: cTable({
           columns: ["能力", "值"],
-          rows: [
+          rowsText: [
             ["观察", observationLabel(capabilities.observation)],
             ["步骤控制", stepControlLabel(capabilities.stepControl)],
             ["暂停", yesNo(capabilities.pause)],

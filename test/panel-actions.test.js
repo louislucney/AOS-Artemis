@@ -1395,9 +1395,12 @@ function fakeSessionService() {
   const service = {
     async createSession(input) {
       state.created = input;
+      if (input.id === "exists") throw new Error("session-exists:exists");
       return snapshot;
     },
-    async updatePlan() {
+    async updatePlan(sessionId, input) {
+      if (input.expectedRevision === 66) throw new Error("session-not-editable:running");
+      if (input.expectedRevision === 77) throw new Error("plan-revision-gap: 当前 1，提交 3");
       return snapshot;
     },
     async regenerateStep() {
@@ -1417,6 +1420,18 @@ function fakeSessionService() {
       if (options.commandId === "start-needs-loss") {
         throw new Error("accepted-loss-required:lossy-assert,lossy-wait");
       }
+      if (options.commandId === "start-terminal") {
+        throw new Error("session-terminal:completed");
+      }
+      if (options.commandId === "start-preflight") {
+        throw new Error("host-preflight-blocked:insufficient-disk");
+      }
+      if (options.commandId === "start-invalid-id") {
+        throw new Error("invalid-session-id: ../bad");
+      }
+      if (options.commandId === "start-corrupt") {
+        throw new Error("session-corrupt:/tmp/private/sessions/s1.json");
+      }
       const receipt = {
         receiptId: `receipt-${options.commandId}`,
         commandId: options.commandId,
@@ -1433,6 +1448,9 @@ function fakeSessionService() {
     async control(sessionId, request) {
       if (request.command.kind === "pause") {
         throw new Error("unsupported-control:pause");
+      }
+      if (request.commandId === "stop-idle") {
+        throw new Error("session-not-running:ready");
       }
       const existing = state.receipts.get(request.commandId);
       if (existing !== undefined) return existing;
@@ -1537,6 +1555,83 @@ test("session API: 角色/跨站/陈旧 revision/能力失败与幂等", async (
   assert.equal(JSON.parse(lossRequired.body).code, "accepted_loss_required");
   assert.deepEqual(JSON.parse(lossRequired.body).lossCodes, ["lossy-assert", "lossy-wait"]);
 
+  const terminal = await post({
+    action: "start",
+    sessionId: "s1",
+    commandId: "start-terminal"
+  });
+  assert.equal(terminal.status, 409);
+  assert.equal(JSON.parse(terminal.body).code, "session_terminal");
+
+  const preflight = await post({
+    action: "start",
+    sessionId: "s1",
+    commandId: "start-preflight"
+  });
+  assert.equal(preflight.status, 409);
+  assert.equal(JSON.parse(preflight.body).code, "host_preflight_blocked");
+
+  const malformedId = await post({
+    action: "start",
+    sessionId: "s1",
+    commandId: "start-invalid-id"
+  });
+  assert.equal(malformedId.status, 400);
+  assert.equal(JSON.parse(malformedId.body).code, "invalid_session_id");
+
+  const corrupt = await post({
+    action: "start",
+    sessionId: "s1",
+    commandId: "start-corrupt"
+  });
+  assert.equal(corrupt.status, 500);
+  const corruptPayload = JSON.parse(corrupt.body);
+  assert.equal(corruptPayload.code, "session_corrupt");
+  assert.equal(corruptPayload.error, "会话数据损坏或不可读");
+  assert.ok(!corrupt.body.includes("/tmp/private"), "损坏会话不泄露 fs 路径");
+
+  const duplicateCreate = await post({
+    action: "create",
+    id: "exists",
+    platform: "android",
+    deviceSerial: "emulator-1",
+    plan: {
+      id: "plan-exists",
+      revision: 1,
+      source: { intent: "登录" },
+      steps: [{ id: "s1", kind: "action", action: { instruction: "点击" }, confidence: 1 }]
+    }
+  });
+  assert.equal(duplicateCreate.status, 409);
+  assert.equal(JSON.parse(duplicateCreate.body).code, "session_exists");
+
+  const notEditable = await post({
+    action: "update-plan",
+    sessionId: "s1",
+    expectedRevision: 66,
+    steps: [{ id: "s1", kind: "action", action: { instruction: "点击" }, confidence: 1 }]
+  });
+  assert.equal(notEditable.status, 409);
+  assert.equal(JSON.parse(notEditable.body).code, "session_not_editable");
+
+  const revisionGap = await post({
+    action: "update-plan",
+    sessionId: "s1",
+    expectedRevision: 77,
+    steps: [{ id: "s1", kind: "action", action: { instruction: "点击" }, confidence: 1 }]
+  });
+  assert.equal(revisionGap.status, 409);
+  assert.equal(JSON.parse(revisionGap.body).code, "plan_revision_gap");
+
+  const notRunning = await post({
+    action: "control",
+    sessionId: "s1",
+    commandId: "stop-idle",
+    command: { kind: "stop" }
+  });
+  assert.equal(notRunning.status, 409);
+  assert.equal(JSON.parse(notRunning.body).code, "session_not_running");
+
   const lossy = await post({
     action: "start",
     sessionId: "s1",
@@ -1632,4 +1727,6 @@ test("session API: 角色/跨站/陈旧 revision/能力失败与幂等", async (
     { ...deps, sessionServiceFor: () => service }
   );
   assert.equal(noRuntime.status, 503);
+  assert.equal(JSON.parse(noRuntime.body).error, "会话服务不可用");
+  assert.equal(JSON.parse(noRuntime.body).code, "session_unavailable");
 });

@@ -1157,12 +1157,13 @@ export class SessionService {
 
   private async appendConfirmation(
     sessionId: string,
-    confirmation: ManualConfirmation
+    confirmation: ManualConfirmation,
+    secrets: readonly string[]
   ): Promise<void> {
     await this.store.appendEvent(sessionId, {
       type: "precondition.confirmed",
       payload: {
-        instruction: confirmation.instruction,
+        instruction: redactSecretValues(confirmation.instruction, secrets),
         planRevision: confirmation.planRevision,
         actor: confirmation.actor,
         at: confirmation.at
@@ -1209,8 +1210,10 @@ export class SessionService {
     };
     await this.store.create(createInput);
     await this.store.savePlan({ sessionId, plan, expectedRevision: 1 });
+    const secrets = await this.loadSecrets(input.secrets);
+    const secretValues = secrets.map((entry) => entry.value).filter((value) => value !== "");
     for (const confirmation of input.manualConfirmations ?? []) {
-      await this.appendConfirmation(sessionId, confirmation);
+      await this.appendConfirmation(sessionId, confirmation, secretValues);
     }
     const config: SessionConfig = {
       engine,
@@ -1225,7 +1228,6 @@ export class SessionService {
     });
     const session = await this.store.get(sessionId);
     if (session === null) throw new Error(`session-not-found:${sessionId}`);
-    const secrets = await this.loadSecrets(input.secrets);
     const confirmations = readConfirmations(await this.store.readSnapshot(sessionId));
     const evaluation = this.evaluatePreconditions(
       session,
@@ -1388,19 +1390,25 @@ export class SessionService {
     }
     const plan = snapshot.plan;
     if (plan === null) throw new Error(`plan-missing:${snapshot.planId}@${String(snapshot.planRevision)}`);
-    await this.appendConfirmation(sessionId, {
-      instruction: parsed.instruction,
-      planRevision: snapshot.planRevision,
-      actor: parsed.actor,
-      at: parsed.at ?? this.nowIso()
-    });
+    const secrets = await this.loadSecrets();
+    const secretValues = secrets.map((entry) => entry.value).filter((value) => value !== "");
+    await this.appendConfirmation(
+      sessionId,
+      {
+        instruction: parsed.instruction,
+        planRevision: snapshot.planRevision,
+        actor: parsed.actor,
+        at: parsed.at ?? this.nowIso()
+      },
+      secretValues
+    );
     const refreshed = await this.store.readSnapshot(sessionId);
     const config = readConfig(refreshed);
     await this.applyReadiness(
       refreshed,
       plan,
       config,
-      await this.loadSecrets(),
+      secrets,
       readConfirmations(refreshed)
     );
     return this.readSnapshot(sessionId);

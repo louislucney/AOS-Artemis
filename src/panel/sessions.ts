@@ -27,30 +27,54 @@ import {
 import {
   sessionsDir,
   type SessionEvent,
-  type SessionResult,
   type SessionSnapshot,
+  type SessionVerdict,
   type TestSession
 } from "../figma/test-session.js";
 import type { PanelWebDeps } from "./web.js";
 
 export type PanelSessionStatus = TestSession["status"];
 
+export interface PanelSessionResultSummary {
+  verdict: SessionVerdict;
+  assertionFailures: { hard: number; soft: number };
+  gateResult: "pass" | "fail" | null;
+}
+
 export interface PanelSessionSummary {
   id: string;
-  sessionGroupId: string;
-  projectId: string;
-  taskId: string | null;
   status: PanelSessionStatus;
   platform: TestSession["platform"];
   deviceSerial: string;
-  planId: string;
   planRevision: number;
   startedAt: string | null;
   finishedAt: string | null;
-  result: SessionResult | null;
   stopRequested: boolean;
   attemptCount: number;
   updatedAt: string | null;
+  result: PanelSessionResultSummary | null;
+}
+
+export interface PanelSessionList {
+  sessions: PanelSessionSummary[];
+  total: number;
+  truncated: boolean;
+}
+
+export interface PanelSessionEventSummary {
+  seq: number;
+  at: string;
+  type: string;
+  attemptId?: string;
+  kind?: string;
+  message?: string;
+}
+
+export interface SessionFailure {
+  status: number;
+  code: string;
+  message: string;
+  lossCodes?: string[];
 }
 
 export interface SessionPreconditionView {
@@ -62,9 +86,16 @@ export interface SessionPreconditionView {
 
 export class PanelSessionUnavailableError extends Error {}
 
-export class PanelSessionNotFoundError extends Error {}
-
 export class PanelSessionPayloadError extends Error {}
+
+export class PanelSessionRequestError extends Error {
+  readonly failure: SessionFailure;
+
+  constructor(failure: SessionFailure) {
+    super(failure.message);
+    this.failure = failure;
+  }
+}
 
 const SESSION_STATUSES = new Set<PanelSessionStatus>([
   "planning",
@@ -103,7 +134,43 @@ function asText(value: unknown): string | null {
   return typeof value === "string" && value.trim() !== "" ? value : null;
 }
 
-function readSummary(file: string): PanelSessionSummary | null {
+const SESSION_VERDICTS = new Set<SessionVerdict>([
+  "passed",
+  "passed-with-warnings",
+  "failed",
+  "unverified"
+]);
+
+function summaryResult(value: unknown): PanelSessionResultSummary | null {
+  const record = asRecord(value);
+  if (record === null) return null;
+  const verdict = asText(record.verdict);
+  const failures = asRecord(record.assertionFailures);
+  const gate = asRecord(record.gate);
+  const hard = failures?.hard;
+  const soft = failures?.soft;
+  if (
+    verdict === null ||
+    !SESSION_VERDICTS.has(verdict as SessionVerdict) ||
+    typeof hard !== "number" ||
+    !Number.isInteger(hard) ||
+    hard < 0 ||
+    typeof soft !== "number" ||
+    !Number.isInteger(soft) ||
+    soft < 0
+  ) {
+    return null;
+  }
+  const gateResult =
+    gate?.result === "pass" || gate?.result === "fail" ? gate.result : null;
+  return {
+    verdict: verdict as SessionVerdict,
+    assertionFailures: { hard, soft },
+    gateResult
+  };
+}
+
+function readSummary(file: string, expectedId: string): PanelSessionSummary | null {
   let raw: unknown;
   try {
     raw = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -114,13 +181,14 @@ function readSummary(file: string): PanelSessionSummary | null {
   const session = asRecord(document?.session);
   if (document === null || session === null) return null;
   const id = asText(session.id);
+  if (id === null || id !== expectedId) return null;
   const status = asText(session.status);
   const platform = asText(session.platform);
   const planId = asText(session.planId);
   const planRevision = session.planRevision;
   const deviceSerial = asText(session.deviceSerial);
+  const attempts = document.attempts;
   if (
-    id === null ||
     status === null ||
     !SESSION_STATUSES.has(status as PanelSessionStatus) ||
     (platform !== "ios" && platform !== "android") ||
@@ -128,44 +196,78 @@ function readSummary(file: string): PanelSessionSummary | null {
     typeof planRevision !== "number" ||
     !Number.isInteger(planRevision) ||
     planRevision <= 0 ||
-    deviceSerial === null
+    deviceSerial === null ||
+    !Array.isArray(attempts) ||
+    (session.stopRequested !== undefined && typeof session.stopRequested !== "boolean")
   ) {
     return null;
   }
+  const rawResult = session.result;
+  let result: PanelSessionResultSummary | null = null;
+  if (rawResult !== null && rawResult !== undefined) {
+    result = summaryResult(rawResult);
+    if (result === null) return null;
+  }
   return {
     id,
-    sessionGroupId: asText(session.sessionGroupId) ?? id,
-    projectId: asText(session.projectId) ?? "",
-    taskId: typeof session.taskId === "string" ? session.taskId : null,
     status: status as PanelSessionStatus,
     platform,
     deviceSerial,
-    planId,
     planRevision,
     startedAt: asText(session.startedAt),
     finishedAt: asText(session.finishedAt),
-    result: asRecord(session.result) === null ? null : (session.result as SessionResult),
     stopRequested: session.stopRequested === true,
-    attemptCount: Array.isArray(document?.attempts) ? document.attempts.length : 0,
-    updatedAt: asText(document?.updatedAt)
+    attemptCount: attempts.length,
+    updatedAt: asText(document.updatedAt),
+    result
   };
 }
 
-export function listSessionSummaries(rootPath: string): PanelSessionSummary[] {
+export const PANEL_SESSION_LIST_MAX = 200;
+
+export function listSessionSummaries(
+  rootPath: string,
+  limit = PANEL_SESSION_LIST_MAX
+): PanelSessionList {
   const directory = sessionsDir(rootPath);
-  if (!fs.existsSync(directory)) return [];
-  const summaries: PanelSessionSummary[] = [];
+  if (!fs.existsSync(directory)) return { sessions: [], total: 0, truncated: false };
+  const byId = new Map<string, PanelSessionSummary>();
   for (const name of fs.readdirSync(directory)) {
     if (!name.endsWith(".json")) continue;
-    const summary = readSummary(path.join(directory, name));
-    if (summary !== null) summaries.push(summary);
+    const sessionId = name.slice(0, -".json".length);
+    const summary = readSummary(path.join(directory, name), sessionId);
+    if (summary === null || byId.has(summary.id)) continue;
+    byId.set(summary.id, summary);
   }
-  summaries.sort((left, right) => {
+  const all = [...byId.values()].sort((left, right) => {
     const leftAt = left.updatedAt ?? left.startedAt ?? "";
     const rightAt = right.updatedAt ?? right.startedAt ?? "";
     return rightAt.localeCompare(leftAt) || right.id.localeCompare(left.id);
   });
-  return summaries.slice(0, 200);
+  const cap = Number.isInteger(limit) && limit > 0 ? limit : PANEL_SESSION_LIST_MAX;
+  return {
+    sessions: all.slice(0, cap),
+    total: all.length,
+    truncated: all.length > cap
+  };
+}
+
+export function projectSessionEvents(
+  events: readonly SessionEvent[]
+): PanelSessionEventSummary[] {
+  return events.map((event) => {
+    const payload = asRecord(event.payload);
+    const kind = asText(payload?.kind);
+    const message = asText(payload?.message);
+    return {
+      seq: event.seq,
+      at: event.at,
+      type: event.type,
+      ...(event.attemptId === undefined ? {} : { attemptId: event.attemptId }),
+      ...(kind === null ? {} : { kind }),
+      ...(message === null ? {} : { message })
+    };
+  });
 }
 
 export function sessionLossCodes(warnings: readonly string[]): string[] {
@@ -227,15 +329,12 @@ export async function buildSessionDetail(
   rootPath: string,
   sessionId: string
 ): Promise<SessionExport> {
-  const runtime = await requireSessionRuntime(deps, rootPath);
-  const service = resolveSessionService(deps, runtime);
   try {
+    const runtime = await requireSessionRuntime(deps, rootPath);
+    const service = resolveSessionService(deps, runtime);
     return await service.export(sessionId);
   } catch (error) {
-    if (errorMessage(error).startsWith("session-not-found")) {
-      throw new PanelSessionNotFoundError(`未知会话 "${sessionId}"`);
-    }
-    throw error;
+    throw new PanelSessionRequestError(classifySessionFailure(error));
   }
 }
 
@@ -473,53 +572,49 @@ async function snapshotPayload(
   return payload;
 }
 
-interface FailureMapping {
-  status: number;
-  code: string;
-  lossCodes?: string[];
-}
+const CONFLICT_BASES = new Set([
+  "stale-plan",
+  "unsupported-control",
+  "accepted-loss-required",
+  "session-running",
+  "session-owned-elsewhere",
+  "session-not-ready",
+  "session-terminal",
+  "session-not-terminal",
+  "session-not-editable",
+  "session-not-running",
+  "session-exists",
+  "running-status-immutable",
+  "terminal-status-requires-attempt",
+  "needs-input-after-attempt",
+  "precondition-unmet",
+  "precondition-not-ready",
+  "plan-missing",
+  "plan-id-mismatch",
+  "plan-revision-gap",
+  "plan-revision-immutable",
+  "native-compile-failed",
+  "native-target-unconfirmed",
+  "native-source-not-ready",
+  "source-snapshot-invalid",
+  "host-preflight-blocked",
+  "attempt-exists",
+  "attempt-plan-mismatch"
+]);
 
-function conflictFor(base: string): FailureMapping | null {
-  if (base === "session-not-found") return { status: 404, code: "session_not_found" };
-  if (base === "session-case-not-found") return { status: 404, code: "session_case_not_found" };
-  if (base === "stale-plan") return { status: 409, code: "stale_plan" };
-  if (base === "unsupported-control") return { status: 409, code: "unsupported_control" };
-  if (base === "accepted-loss-required") {
-    return { status: 409, code: "accepted_loss_required" };
-  }
-  if (
-    base === "session-running" ||
-    base === "session-owned-elsewhere" ||
-    base === "session-not-ready" ||
-    base === "session-not-terminal" ||
-    base === "precondition-unmet" ||
-    base === "precondition-not-ready" ||
-    base === "plan-missing" ||
-    base === "plan-id-mismatch" ||
-    base === "plan-generation-invalid" ||
-    base === "native-compile-failed" ||
-    base === "native-target-unconfirmed" ||
-    base === "native-source-not-ready" ||
-    base === "source-snapshot-invalid" ||
-    base === "attempt-exists" ||
-    base === "attempt-plan-mismatch" ||
-    base === "running-status-immutable" ||
-    base === "terminal-status-requires-attempt" ||
-    base === "needs-input-after-attempt"
-  ) {
-    return { status: 409, code: base.replaceAll("-", "_") };
-  }
-  if (
-    base === "invalid-platform" ||
-    base === "invalid-device-serial" ||
-    base === "invalid-engine" ||
-    base === "session-plan-required" ||
-    base === "session-plan-revision"
-  ) {
-    return { status: 400, code: base.replaceAll("-", "_") };
-  }
-  return null;
-}
+const BAD_REQUEST_BASES = new Set([
+  "session-plan-required",
+  "session-plan-revision",
+  "plan-generation-invalid",
+  "attempt-invalid"
+]);
+
+const NOT_FOUND_BASES = new Set(["session-not-found", "session-case-not-found"]);
+
+const UNAVAILABLE_BASES = new Set([
+  "session-runtime-required",
+  "session-host-checks-required"
+]);
 
 function lossCodesFrom(message: string): string[] {
   const rest = message.slice(message.indexOf(":") + 1);
@@ -529,79 +624,96 @@ function lossCodesFrom(message: string): string[] {
     .filter((entry) => entry !== "");
 }
 
+function loggedFailure(failure: SessionFailure, detail: string): SessionFailure {
+  log(`面板会话失败（${String(failure.status)} ${failure.code}）：${detail}`);
+  return failure;
+}
+
+export function classifySessionFailure(error: unknown): SessionFailure {
+  if (error instanceof z.ZodError) {
+    return {
+      status: 400,
+      code: "invalid_payload",
+      message: "请求参数不合法"
+    };
+  }
+  if (error instanceof PanelSessionPayloadError) {
+    return { status: 400, code: "invalid_payload", message: error.message };
+  }
+  if (error instanceof PanelSessionRequestError) return error.failure;
+  if (error instanceof PanelSessionUnavailableError) {
+    return loggedFailure(
+      { status: 503, code: "session_unavailable", message: "会话服务不可用" },
+      error.message
+    );
+  }
+  const message = errorMessage(error);
+  const base = message.split(":")[0]?.trim() ?? "";
+  if (base === "session-corrupt") {
+    return loggedFailure(
+      { status: 500, code: "session_corrupt", message: "会话数据损坏或不可读" },
+      message
+    );
+  }
+  if (NOT_FOUND_BASES.has(base)) {
+    return {
+      status: 404,
+      code: base.replaceAll("-", "_"),
+      message: base === "session-not-found" ? "未知会话" : "未知用例"
+    };
+  }
+  if (base.startsWith("invalid-")) {
+    return { status: 400, code: base.replaceAll("-", "_"), message: "会话或计划标识非法" };
+  }
+  if (BAD_REQUEST_BASES.has(base)) {
+    const simple =
+      base === "session-plan-required"
+        ? "缺少测试目标或计划"
+        : base === "session-plan-revision"
+          ? "计划版本非法"
+          : base === "attempt-invalid"
+            ? "执行记录不合法"
+            : message;
+    return { status: 400, code: base.replaceAll("-", "_"), message: simple };
+  }
+  if (CONFLICT_BASES.has(base)) {
+    const lossCodes =
+      base === "accepted-loss-required" ? lossCodesFrom(message) : undefined;
+    return {
+      status: 409,
+      code: base.replaceAll("-", "_"),
+      message,
+      ...(lossCodes === undefined ? {} : { lossCodes })
+    };
+  }
+  if (UNAVAILABLE_BASES.has(base)) {
+    return loggedFailure(
+      { status: 503, code: "session_unavailable", message: "会话服务不可用" },
+      message
+    );
+  }
+  return loggedFailure(
+    {
+      status: 500,
+      code: "session_action_failed",
+      message: "服务内部错误（已写日志）"
+    },
+    message
+  );
+}
+
 function failureOutcome(
   error: unknown,
   auditAction: string
 ): PanelSessionActionOutcome {
-  if (error instanceof z.ZodError) {
-    return {
-      status: 400,
-      body: {
-        ok: false,
-        error: "请求参数不合法",
-        code: "invalid_payload",
-        issues: error.issues.map((issue) => ({
-          path: issue.path.join("."),
-          message: issue.message
-        }))
-      },
-      auditAction,
-      refs: {}
-    };
-  }
-  if (error instanceof PanelSessionPayloadError) {
-    return {
-      status: 400,
-      body: { ok: false, error: error.message, code: "invalid_payload" },
-      auditAction,
-      refs: {}
-    };
-  }
-  if (error instanceof PanelSessionUnavailableError) {
-    return {
-      status: 503,
-      body: {
-        ok: false,
-        error: error.message,
-        code: "session_unavailable"
-      },
-      auditAction,
-      refs: {}
-    };
-  }
-  if (error instanceof PanelSessionNotFoundError) {
-    return {
-      status: 404,
-      body: { ok: false, error: error.message, code: "session_not_found" },
-      auditAction,
-      refs: {}
-    };
-  }
-  const message = errorMessage(error);
-  const base = message.split(":")[0]?.trim() ?? "";
-  const mapping = conflictFor(base);
-  if (mapping !== null) {
-    const lossCodes =
-      mapping.code === "accepted_loss_required" ? lossCodesFrom(message) : undefined;
-    return {
-      status: mapping.status,
-      body: {
-        ok: false,
-        error: message,
-        code: mapping.code,
-        ...(lossCodes === undefined ? {} : { lossCodes })
-      },
-      auditAction,
-      refs: {}
-    };
-  }
-  log(`面板会话动作失败：${message}`);
+  const failure = classifySessionFailure(error);
   return {
-    status: 500,
+    status: failure.status,
     body: {
       ok: false,
-      error: "服务内部错误（已写日志）",
-      code: "session_action_failed"
+      error: failure.message,
+      code: failure.code,
+      ...(failure.lossCodes === undefined ? {} : { lossCodes: failure.lossCodes })
     },
     auditAction,
     refs: {}
