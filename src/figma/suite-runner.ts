@@ -71,6 +71,7 @@ export interface SuiteStepEvent {
   status?: string;
   screenshotPath?: string;
   axSummary?: string;
+  axPath?: string;
 }
 
 /** Session 执行上下文：证据步骤按 planStepIdByIndex 反查 Plan step。 */
@@ -137,6 +138,8 @@ export interface SuiteRunReport {
   failed: number;
   /** 带软断言警告的用例数（status 仍为 passed）。 */
   warned?: number;
+  /** 断言计数缺失/非法的非隔离用例数；严格软门禁据此 fail closed。 */
+  unknownAssertionCounters?: number;
   /** UI 核验计数（与功能通过/失败分开）。 */
   ui: UiSummary;
   /** 访问屏/契约屏 UI 覆盖账本；未跑 UI diff 时省略。 */
@@ -226,17 +229,37 @@ export interface SuiteRunOptions {
   iosLogCollector?: (request: IosLogWindowRequest) => Promise<LogcatWindowResult>;
 }
 
-/** 非隔离软断言失败数：只接受显式数字，不以缺省 0 掩盖缺失计数。 */
-export function countSoftFailures(cases: readonly SuiteCaseResult[]): number {
-  let total = 0;
+export interface SoftFailureCounts {
+  /** 合法 soft 计数之和（非隔离用例）。 */
+  soft: number;
+  /** 断言计数缺失/非法的非隔离用例数；严格门禁必须 fail closed。 */
+  unknown: number;
+}
+
+function isCounter(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+/** 非隔离软断言计数：只接受非负整数；缺失/非法计入 unknown，不以缺省 0 掩盖。 */
+export function countSoftFailures(cases: readonly SuiteCaseResult[]): SoftFailureCounts {
+  let soft = 0;
+  let unknown = 0;
   for (const entry of cases) {
     if (entry.quarantined === true) continue;
-    const soft = entry.assertionFailures?.soft;
-    if (typeof soft === "number" && Number.isFinite(soft) && soft > 0) {
-      total += Math.trunc(soft);
+    const failures = entry.assertionFailures;
+    if (
+      failures === null ||
+      typeof failures !== "object" ||
+      Array.isArray(failures) ||
+      !isCounter((failures as { hard?: unknown }).hard) ||
+      !isCounter((failures as { soft?: unknown }).soft)
+    ) {
+      unknown += 1;
+      continue;
     }
+    soft += failures.soft;
   }
-  return total;
+  return { soft, unknown };
 }
 
 interface FlowHintMeta {
@@ -569,6 +592,7 @@ function emptySuiteReport(testsPath: string, error: string): SuiteRunReport {
     passed: 0,
     failed: 0,
     warned: 0,
+    unknownAssertionCounters: 0,
     ui: { passed: 0, failed: 0, unverified: 0, notApplicable: 0 },
     preflight: null,
     apiErrorCatalog: null,
@@ -762,6 +786,7 @@ export async function runGeneratedTests(
   const warned = results.filter(
     (entry) => entry.executionVerdict === "passed-with-warnings"
   ).length;
+  const softCounters = countSoftFailures(results);
   const ok = submitted > 0;
   const uiCoverage = summarizeUiCoverage(results, uiContractScreens(runtime));
   const report: SuiteRunReport = {
@@ -773,6 +798,7 @@ export async function runGeneratedTests(
     passed,
     failed,
     warned,
+    unknownAssertionCounters: softCounters.unknown,
     ui: summarizeUi(results),
     ...(uiCoverage === null ? {} : { uiCoverage }),
     preflight,

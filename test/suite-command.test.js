@@ -80,6 +80,86 @@ function writeStatus(runtime, traceId, payload) {
   fs.writeFileSync(path.join(traceDir, "status.json"), JSON.stringify(payload));
 }
 
+const SOFT_SIM = "11111111-1111-1111-1111-111111111111";
+
+function nativeSoftCase() {
+  return {
+    id: "case-native-soft",
+    name: "Native soft assertion",
+    screens: ["Home"],
+    steps: ["点击「登录」"],
+    preconditions: [],
+    taskDesc: "native soft case",
+    engine: "native",
+    engineReason: null,
+    exploreSteps: [],
+    hintScreens: [],
+    scriptProvenance: { asserts: 1, explores: 0 },
+    actions: [
+      {
+        stepIndex: 0,
+        action: "tap",
+        target: { kind: "resource-id", value: "login_button" },
+        expect: { screen: "首页", hints: ["首页"], severity: "soft" }
+      }
+    ]
+  };
+}
+
+function installNativeSoftDevice(runtime) {
+  let showHome = false;
+  runtime.iosDevice = async () => ({
+    serial: SOFT_SIM,
+    platform: "ios",
+    capabilities: { back: "none" },
+    async size() {
+      return { width: 402, height: 874 };
+    },
+    async nodes() {
+      return showHome
+        ? [
+            {
+              id: "home_title",
+              label: "错误页",
+              value: "",
+              type: "Text",
+              rect: { x: 20, y: 40, width: 120, height: 44 }
+            }
+          ]
+        : [
+            {
+              id: "login_button",
+              label: "登录",
+              value: "",
+              type: "Button",
+              rect: { x: 20, y: 200, width: 120, height: 44 }
+            }
+          ];
+    },
+    async tap() {
+      showHome = true;
+    },
+    async inputText() {},
+    async swipe() {},
+    async launch() {},
+    async terminate() {
+      return true;
+    },
+    async openUrl() {},
+    async screenshot() {
+      return Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+    },
+    async handleAlerts() {
+      return { handled: 0, tapped: [] };
+    }
+  });
+  return {
+    reset: () => {
+      showHome = false;
+    }
+  };
+}
+
 test("suite run: all cases pass → exit 0 with preflight and per-case lines", async () => {
   const { runtime } = await setupRun({
     cases: [caseEntry(1), caseEntry(2)],
@@ -2872,70 +2952,19 @@ test("suite parity --task --fail-on-not-comparable: 不可比时 exit 1", async 
 });
 
 test("suite run: --fail-on-soft-assertions 严格软门禁 exit 1，默认 exit 0", async () => {
-  const sim = "11111111-1111-1111-1111-111111111111";
-  const nativeCase = {
-    id: "case-native-soft",
-    name: "Native soft assertion",
-    screens: ["Home"],
-    steps: ["点击「登录」"],
-    preconditions: [],
-    taskDesc: "native soft case",
-    engine: "native",
-    engineReason: null,
-    exploreSteps: [],
-    hintScreens: [],
-    scriptProvenance: { asserts: 1, explores: 0 },
-    actions: [
-      {
-        stepIndex: 0,
-        action: "tap",
-        target: { kind: "resource-id", value: "login_button" },
-        expect: { screen: "首页", hints: ["首页"], severity: "soft" }
-      }
-    ]
-  };
-  const { runtime } = await setupRun({ cases: [nativeCase] });
-  let showHome = false;
-  runtime.iosDevice = async () => ({
-    serial: sim,
-    platform: "ios",
-    capabilities: { back: "none" },
-    async size() {
-      return { width: 402, height: 874 };
-    },
-    async nodes() {
-      return showHome
-        ? [{ id: "home_title", label: "错误页", value: "", type: "Text", rect: { x: 20, y: 40, width: 120, height: 44 } }]
-        : [{ id: "login_button", label: "登录", value: "", type: "Button", rect: { x: 20, y: 200, width: 120, height: 44 } }];
-    },
-    async tap() {
-      showHome = true;
-    },
-    async inputText() {},
-    async swipe() {},
-    async launch() {},
-    async terminate() {
-      return true;
-    },
-    async openUrl() {},
-    async screenshot() {
-      return Buffer.from([0x89, 0x50, 0x4e, 0x47]);
-    },
-    async handleAlerts() {
-      return { handled: 0, tapped: [] };
-    }
-  });
+  const { runtime } = await setupRun({ cases: [nativeSoftCase()] });
+  const device = installNativeSoftDevice(runtime);
 
-  const defaultRun = await runCli(runtime, ["run", "--device", sim]);
+  const defaultRun = await runCli(runtime, ["run", "--device", SOFT_SIM]);
   assert.equal(defaultRun.code, 0, defaultRun.errors.join("\n"));
   assert.ok(defaultRun.logs.some((line) => line.startsWith("[PASS]") && line.includes("case-native-soft")));
   assert.ok(defaultRun.logs.some((line) => line.includes("软断言警告")));
 
-  showHome = false;
+  device.reset();
   const strictRun = await runCli(runtime, [
     "run",
     "--device",
-    sim,
+    SOFT_SIM,
     "--fail-on-soft-assertions"
   ]);
   assert.equal(strictRun.code, 1);
@@ -2952,4 +2981,61 @@ test("suite run: --fail-on-soft-assertions 严格软门禁 exit 1，默认 exit 
   const defaultManifest = manifests.find((read) => read !== strictManifest);
   assert.ok(defaultManifest);
   assert.deepEqual(defaultManifest.manifest.gate.reasons, []);
+});
+
+test("suite run --task: 严格软门禁使任务聚合 exit 1", async () => {
+  const { runtime, store } = await setupRun({ cases: [nativeSoftCase()] });
+  installNativeSoftDevice(runtime);
+  const designDir = path.join(runtime.configDirAbs, "design");
+  const set = await store.recordCaseSet({
+    rootPath: runtime.project.rootDir,
+    source: "test",
+    basename: "soft-task",
+    features: [
+      {
+        key: "f-soft",
+        name: "软断言功能",
+        caseCount: 1,
+        screens: [],
+        jsonPath: path.join(designDir, "tests.json"),
+        mdPath: "",
+        xlsxPath: ""
+      }
+    ]
+  });
+  const task = await store.createRegressionTask({
+    rootPath: runtime.project.rootDir,
+    refs: [{ caseSetId: set.id, featureKey: "f-soft" }],
+    platforms: ["ios"],
+    baseline: "none",
+    createdBy: "test"
+  });
+  const { code, errors } = await runCli(runtime, [
+    "run",
+    "--task",
+    task.id,
+    "--device",
+    SOFT_SIM,
+    "--fail-on-soft-assertions"
+  ]);
+  assert.equal(code, 1, errors.join("\n"));
+  const manifest = runManifestFileNames(runtime.configDirAbs)
+    .map((name) => loadRunManifest(runtime.configDirAbs, name))
+    .find((read) => read.kind === "ok" && read.manifest.options.failOnSoftAssertions === true);
+  assert.ok(manifest);
+  assert.match(manifest.manifest.gate.reasons.join(","), /soft-assertions:1/);
+});
+
+test("suite loop: 严格软门禁 exit 1", async () => {
+  const { runtime } = await setupRun({ cases: [nativeSoftCase()] });
+  installNativeSoftDevice(runtime);
+  const { code, errors } = await runCli(runtime, [
+    "loop",
+    "--device",
+    SOFT_SIM,
+    "--allow-uncovered",
+    "--fail-on-soft-assertions"
+  ]);
+  assert.equal(code, 1, errors.join("\n"));
+  assert.ok(errors.some((line) => line.includes("soft-assertions")));
 });

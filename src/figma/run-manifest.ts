@@ -17,7 +17,12 @@ import {
 import type { UiCoverageSummary, UiSummary, UiVerification } from "../ui/verification.js";
 import { designDir } from "./design-store.js";
 import type { ApiReviewSnapshot } from "../db/types.js";
-import { countSoftFailures, type SuiteCaseResult, type SuiteRunReport } from "./suite-runner.js";
+import {
+  countSoftFailures,
+  type SuiteCaseResult,
+  type SoftFailureCounts,
+  type SuiteRunReport
+} from "./suite-runner.js";
 
 /** 批次清单（run manifest，DESIGN §13.95）：一次 suite run/loop 的一等实体，
  * 一批次一文件、append-only、永不覆写；面板以清单为权威源。
@@ -134,6 +139,8 @@ export interface RunManifest {
     quarantinedFailed: number;
     /** 软断言警告用例数；旧清单没有该字段。 */
     warned?: number;
+    /** 断言计数缺失/非法的非隔离用例数；旧清单没有该字段。 */
+    unknownAssertionCounters?: number;
     /** UI 核验计数；旧清单没有该字段。 */
     ui?: UiSummary;
     /** UI 访问屏/契约屏覆盖；旧清单/未跑 UI diff 没有该字段。 */
@@ -302,6 +309,12 @@ export function apiReviewSnapshot(testsPath: string): ApiReviewSnapshot | null {
   }
 }
 
+function softGateReason(counters: SoftFailureCounts): string | null {
+  if (counters.soft > 0) return `soft-assertions:${counters.soft}`;
+  if (counters.unknown > 0) return "soft-assertions:unknown";
+  return null;
+}
+
 export function buildRunManifest(input: BuildRunManifestInput): RunManifest {
   const { report } = input;
   const quarantinedFailed = report.cases.filter(
@@ -309,7 +322,8 @@ export function buildRunManifest(input: BuildRunManifestInput): RunManifest {
   ).length;
   const flaky = report.cases.filter((entry) => entry.retry?.flaky === true).length;
   const failedRemaining = report.failed - quarantinedFailed;
-  const softFailures = countSoftFailures(report.cases);
+  const softCounters = countSoftFailures(report.cases);
+  const softReason = softGateReason(softCounters);
   const warned = report.cases.filter(
     (entry) => entry.executionVerdict === "passed-with-warnings"
   ).length;
@@ -327,8 +341,8 @@ export function buildRunManifest(input: BuildRunManifestInput): RunManifest {
   } else {
     if (input.coverageIssue !== null) reasons.push("preflight-gate");
     if (failedRemaining > 0) reasons.push(`failed:${failedRemaining}`);
-    if (input.options.failOnSoftAssertions === true && softFailures > 0) {
-      reasons.push(`soft-assertions:${softFailures}`);
+    if (input.options.failOnSoftAssertions === true && softReason !== null) {
+      reasons.push(softReason);
     }
   }
 
@@ -367,6 +381,7 @@ export function buildRunManifest(input: BuildRunManifestInput): RunManifest {
       flaky,
       quarantinedFailed,
       ...(typeof report.warned === "number" ? { warned: report.warned } : warned > 0 ? { warned } : {}),
+      unknownAssertionCounters: softCounters.unknown,
       ...(report.ui ? { ui: report.ui } : {}),
       ...(report.uiCoverage ? { uiCoverage: report.uiCoverage } : {})
     },

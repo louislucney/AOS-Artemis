@@ -1770,9 +1770,10 @@ async function suiteRunTask(
         if (baseOptions.failOnUiWeight === true && uiWeightFailures > 0) {
           anyUiWeightFailure = true;
         }
-        const softFailures = countSoftFailures(report.cases);
+        const softCounters = countSoftFailures(report.cases);
         const softGateFailed =
-          baseOptions.failOnSoftAssertions === true && softFailures > 0;
+          baseOptions.failOnSoftAssertions === true &&
+          (softCounters.soft > 0 || softCounters.unknown > 0);
         if (softGateFailed) anySoftGateFailure = true;
         const exitCode = !report.ok
           ? 2
@@ -1788,9 +1789,10 @@ async function suiteRunTask(
         } else if (exitCode !== 0) {
           anyFailure = true;
         }
-        if (softFailures > 0) {
+        if (softCounters.soft > 0 || softCounters.unknown > 0) {
           say(
-            `[${platform}] ${ref.featureName}: 软断言警告 ${softFailures} 个` +
+            `[${platform}] ${ref.featureName}: 软断言警告 ${softCounters.soft} 个` +
+              (softCounters.unknown > 0 ? `，计数缺失/非法 ${softCounters.unknown} 例` : "") +
               (softGateFailed ? "（严格门禁未通过）" : "（默认不计门禁）")
           );
         }
@@ -2160,12 +2162,24 @@ async function suiteRun(
         `软断言警告: ${report.warned} 例 passed-with-warnings（默认不计门禁；--fail-on-soft-assertions 可升级）`
       );
     }
+    if ((report.unknownAssertionCounters ?? 0) > 0) {
+      io.log(
+        `软断言计数缺失: ${report.unknownAssertionCounters} 例（严格模式 fail closed）`
+      );
+    }
     if (flags.bool("fail-on-soft-assertions")) {
-      const softFailures = countSoftFailures(report.cases);
-      io.log(`软断言门禁: ${softFailures > 0 ? "未通过" : "通过"}（soft ${softFailures}）`);
-      if (softFailures > 0) {
+      const softCounters = countSoftFailures(report.cases);
+      const softGateFailed = softCounters.soft > 0 || softCounters.unknown > 0;
+      io.log(
+        `软断言门禁: ${softGateFailed ? "未通过" : "通过"}（soft ${softCounters.soft}` +
+          (softCounters.unknown > 0 ? ` / unknown ${softCounters.unknown}` : "") +
+          "）"
+      );
+      if (softGateFailed) {
         io.errorLog(
-          `--fail-on-soft-assertions：${softFailures} 个非隔离软断言失败（soft-assertions:${softFailures}）。`
+          softCounters.soft > 0
+            ? `--fail-on-soft-assertions：${softCounters.soft} 个非隔离软断言失败（soft-assertions:${softCounters.soft}）。`
+            : `--fail-on-soft-assertions：${softCounters.unknown} 例断言计数缺失/非法（soft-assertions:unknown）。`
         );
       }
     }
@@ -2743,6 +2757,11 @@ async function suiteLoop(
     if (report && (report.warned ?? 0) > 0) {
       io.log(`软断言警告: ${report.warned} 例 passed-with-warnings（默认不计门禁）`);
     }
+    if (report && (report.unknownAssertionCounters ?? 0) > 0) {
+      io.log(
+        `软断言计数缺失: ${report.unknownAssertionCounters} 例（严格模式 fail closed）`
+      );
+    }
     if (report?.ui) {
       io.log(
         `UI: pass ${report.ui.passed} / fail ${report.ui.failed} / 未验证 ${report.ui.unverified}` +
@@ -2830,10 +2849,15 @@ async function suiteLoop(
     );
     return 2;
   }
-  const softFailures = countSoftFailures(report.cases);
-  if (flags.bool("fail-on-soft-assertions") && softFailures > 0) {
+  const softCounters = countSoftFailures(report.cases);
+  if (
+    flags.bool("fail-on-soft-assertions") &&
+    (softCounters.soft > 0 || softCounters.unknown > 0)
+  ) {
     io.errorLog(
-      `--fail-on-soft-assertions：${softFailures} 个非隔离软断言失败（soft-assertions:${softFailures}）。`
+      softCounters.soft > 0
+        ? `--fail-on-soft-assertions：${softCounters.soft} 个非隔离软断言失败（soft-assertions:${softCounters.soft}）。`
+        : `--fail-on-soft-assertions：${softCounters.unknown} 例断言计数缺失/非法（soft-assertions:unknown）。`
     );
     return 1;
   }

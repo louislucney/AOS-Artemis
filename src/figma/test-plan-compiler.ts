@@ -29,6 +29,7 @@ export type PlanCompileIssueCode =
   | "native-explore-unsupported"
   | "native-source-incomplete"
   | "native-launch-order"
+  | "dependency-unresolved"
   | "launch-context-conflict";
 
 export interface PlanCompileIssue {
@@ -380,8 +381,15 @@ export function compileNativePlan(
   const pending: PendingAction[] = [];
   const dependencies: StructuredStepDependency[] = [];
   const stepIndexById: Record<string, number> = {};
+  const planStepIndexById = new Map(plan.steps.map((entry, index) => [entry.id, index]));
 
-  for (const step of plan.steps) {
+  for (const [stepIndex, step] of plan.steps.entries()) {
+    for (const dependency of step.dependsOn ?? []) {
+      const dependencyIndex = planStepIndexById.get(dependency);
+      if (dependencyIndex === undefined || dependencyIndex >= stepIndex) {
+        addIssue(issues, { code: "dependency-unresolved", stepId: step.id });
+      }
+    }
     if (step.kind === "launch") continue;
     if (step.kind === "manual") {
       if (!completedManual.has(step.id)) {

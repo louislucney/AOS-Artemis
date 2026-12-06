@@ -285,7 +285,8 @@ test("case-runner: iOS native 软失败保持 passed，计数/汇总/证据不�
 
 test("case-runner: session native finish 截图/AX 证据安全，截图失败只降级", async () => {
   const login = [node("login_button", "登录", "", 20, 200)];
-  const home = [node("home_title", "首页", "SecretPass123", 20, 40)];
+  const spacedSecret = "Pwd12345".split("").join("\u2006");
+  const home = [node("home_title", "首页", `${spacedSecret} abc`, 20, 40)];
   const device = fakeDevice(login, () => home);
   device.screenshot = async () => Buffer.from([0x89, 0x50, 0x4e, 0x47]);
   const { runtime, root } = runtimeStub(device);
@@ -304,7 +305,8 @@ test("case-runner: session native finish 截图/AX 证据安全，截图失败�
       contextStub(runtime, {
         session,
         secrets: [
-          { alias: "pwd", label: "密码", value: "SecretPass123", kind: "password" }
+          { alias: "pwd", label: "密码", value: "Pwd12345", kind: "password" },
+          { alias: "short", label: "短密钥", value: "abc", kind: "other" }
         ],
         onStepEvent: (event) => {
           events.push(event);
@@ -318,8 +320,11 @@ test("case-runner: session native finish 截图/AX 证据安全，截图失败�
     assert.equal(finish.traceId, outcome.result.traceId);
     assert.equal(finish.status, "passed");
     assert.equal(finish.screenshotPath, "session-steps/step-0.png");
+    assert.equal(finish.axPath, "session-steps/step-0-ax.json");
     assert.ok(finish.axSummary.includes("首页"));
-    assert.equal(finish.axSummary.includes("SecretPass123"), false, "事件不落 secret");
+    assert.equal(finish.axSummary.includes("Pwd12345"), false, "事件不落 secret");
+    assert.equal(finish.axSummary.includes(spacedSecret), false, "事件不落逐字分隔 secret");
+    assert.equal(finish.axSummary.includes("abc"), false, "短 secret 也不落事件");
     assert.equal("input" in finish, false);
     assert.equal("target" in finish, false);
     const traceDir = runtime.traceDir(outcome.result.traceId);
@@ -333,8 +338,13 @@ test("case-runner: session native finish 截图/AX 证据安全，截图失败�
     assert.equal(evidence.steps[0].stepId, "step-login");
     assert.equal(evidence.steps[0].planRevision, 2);
     assert.equal(evidence.steps[0].screenshot, "session-steps/step-0.png");
-    assert.ok(evidence.steps[0].axPath.startsWith("session-steps/"));
-    assert.equal(JSON.stringify(evidence).includes("SecretPass123"), false, "证据不落 secret");
+    assert.equal(evidence.steps[0].axPath, finish.axPath);
+    const evidenceJson = JSON.stringify(evidence);
+    const axJson = fs.readFileSync(path.join(traceDir, finish.axPath), "utf8");
+    for (const secret of ["Pwd12345", spacedSecret, "abc"]) {
+      assert.equal(evidenceJson.includes(secret), false, `证据不落 secret: ${secret}`);
+      assert.equal(axJson.includes(secret), false, `AX 不落 secret: ${secret}`);
+    }
 
     const degradedDevice = fakeDevice(login, () => home);
     degradedDevice.screenshot = async () => {

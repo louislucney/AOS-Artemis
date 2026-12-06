@@ -304,8 +304,10 @@ export async function executeSuiteBatch(
     (options.failOnUi === true && uiFailures > 0) ||
     (options.failOnUiWeight === true && uiWeightFailures > 0) ||
     (options.failOnUnresolved === true && unresolvedFailures > 0);
-  const softFailures = countSoftFailures(report.cases);
-  const softGateFailed = options.failOnSoftAssertions === true && softFailures > 0;
+  const softCounters = countSoftFailures(report.cases);
+  const softGateFailed =
+    options.failOnSoftAssertions === true &&
+    (softCounters.soft > 0 || softCounters.unknown > 0);
   const exitCode =
     !report.ok
       ? 2

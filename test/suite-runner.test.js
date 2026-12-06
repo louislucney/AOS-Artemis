@@ -7,7 +7,7 @@ import test from "node:test";
 import { MemoryStore } from "../dist/db/memory.js";
 import { taskDescForTarget } from "../dist/figma/case-runner.js";
 import { buildRunReport } from "../dist/figma/run-report.js";
-import { runGeneratedTests } from "../dist/figma/suite-runner.js";
+import { countSoftFailures, runGeneratedTests } from "../dist/figma/suite-runner.js";
 import { baseConfig, loadTestRuntime, makeTempProject, SuiteProxy } from "./helpers.js";
 
 function caseEntry(index, overrides = {}) {
@@ -61,6 +61,135 @@ async function setup({
     });
   return { dir, runtime, store, proxy, resetCalls, resetOptions, run };
 }
+
+function nativeDevice(serial) {
+  let nodes = [
+    {
+      id: "login_button",
+      label: "登录",
+      value: "",
+      type: "Button",
+      rect: { x: 20, y: 200, width: 120, height: 44 }
+    }
+  ];
+  return {
+    serial,
+    platform: "ios",
+    capabilities: { back: "none" },
+    async size() {
+      return { width: 402, height: 874 };
+    },
+    async nodes() {
+      return nodes;
+    },
+    async tap() {
+      nodes = [
+        {
+          id: "home_title",
+          label: "首页",
+          value: "",
+          type: "Text",
+          rect: { x: 20, y: 40, width: 120, height: 44 }
+        }
+      ];
+    },
+    async inputText() {},
+    async swipe() {},
+    async launch() {},
+    async terminate() {
+      return true;
+    },
+    async openUrl() {},
+    async screenshot() {
+      return Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+    },
+    async handleAlerts() {
+      return { handled: 0, tapped: [] };
+    }
+  };
+}
+
+function nativeCase(overrides = {}) {
+  return caseEntry(1, {
+    screens: ["Home"],
+    steps: ["点击「登录」"],
+    preconditions: [],
+    engine: "native",
+    engineReason: null,
+    exploreSteps: [],
+    hintScreens: [],
+    scriptProvenance: { asserts: 1, explores: 0 },
+    actions: [
+      {
+        stepIndex: 0,
+        action: "tap",
+        target: { kind: "resource-id", value: "login_button" },
+        expect: { screen: "首页", hints: ["首页"] }
+      }
+    ],
+    ...overrides
+  });
+}
+
+test("suite runner: countSoftFailures 区分 soft 与缺失/非法计数", () => {
+  assert.deepEqual(
+    countSoftFailures([
+      { quarantined: false, assertionFailures: { hard: 0, soft: 2 } },
+      { quarantined: true, assertionFailures: { hard: 0, soft: 9 } },
+      { quarantined: false, assertionFailures: { hard: 0, soft: 0 } }
+    ]),
+    { soft: 2, unknown: 0 }
+  );
+  assert.deepEqual(
+    countSoftFailures([
+      {},
+      { assertionFailures: { hard: 0 } },
+      { assertionFailures: { hard: 0, soft: -1 } },
+      { assertionFailures: { hard: 0, soft: 1.5 } },
+      { assertionFailures: "2" },
+      { quarantined: true }
+    ]),
+    { soft: 0, unknown: 5 }
+  );
+});
+
+test("suite runner: onStepEvent 抛错只记观察降级，批次仍 ok", async () => {
+  const { runtime, run } = await setup({ cases: [nativeCase()] });
+  const device = nativeDevice("11111111-1111-1111-1111-111111111111");
+  runtime.iosDevice = async () => device;
+  const report = await run({
+    deviceSerial: device.serial,
+    onStepEvent: () => {
+      throw new Error("event-sink-down");
+    }
+  });
+  assert.equal(report.ok, true);
+  assert.equal(report.passed, 1);
+  assert.equal(report.failed, 0);
+  assert.equal(report.warned, 0);
+  assert.equal(report.unknownAssertionCounters, 0);
+  const traceId = report.cases[0].traceId;
+  const native = JSON.parse(
+    fs.readFileSync(path.join(runtime.traceDir(traceId), "native-ios.json"), "utf8")
+  );
+  assert.ok(native.observationErrors.some((entry) => entry.includes("event-sink-down")));
+});
+
+test("suite runner: onTracePoll 抛错只记日志，批次仍 ok", async () => {
+  const { run } = await setup({
+    cases: [caseEntry(1)],
+    statuses: { "trace-1": { status: "completed" } }
+  });
+  const report = await run({
+    deviceSerial: "emulator-5554",
+    onTracePoll: () => {
+      throw new Error("poll-sink-down");
+    }
+  });
+  assert.equal(report.ok, true);
+  assert.equal(report.passed, 1);
+  assert.equal(report.failed, 0);
+});
 
 test("suite runner: Android 提交前剔除 iOS 脚本断言块，iOS 保留", async () => {
   const taskDesc =

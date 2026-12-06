@@ -50,6 +50,7 @@ function makeCase(index, overrides = {}) {
     apiErrorsDegraded: null,
     evidence: { notesDir: null, stderrLog: null, stdoutLog: null },
     reset: null,
+    assertionFailures: { hard: 0, soft: 0 },
     ...overrides
   };
 }
@@ -187,7 +188,8 @@ test("buildRunManifest：字段映射、汇总、gate 与 failureDomains", () =>
     passed: 1,
     failed: 2,
     flaky: 1,
-    quarantinedFailed: 1
+    quarantinedFailed: 1,
+    unknownAssertionCounters: 0
   });
   assert.deepEqual(manifest.gate, {
     result: "fail",
@@ -544,6 +546,39 @@ test("run manifest: 重试转绿不冲掉首跑硬失败/软断言门禁原因",
   });
 });
 
+test("run manifest: 严格软门禁在计数缺失/非法时 fail closed", () => {
+  for (const [label, assertionFailures] of [
+    ["missing", undefined],
+    ["negative", { hard: 0, soft: -1 }],
+    ["non-integer", { hard: 0, soft: 1.5 }],
+    ["string", { hard: 0, soft: "1" }]
+  ]) {
+    const manifest = makeManifest(
+      "2026-10-13T08:15:00.000Z",
+      {
+        warned: 1,
+        cases: [
+          makeCase(1, {
+            executionVerdict: "passed-with-warnings",
+            assertionFailures
+          })
+        ]
+      },
+      {
+        exitCode: 1,
+        options: { ...BASE_OPTIONS, failOnSoftAssertions: true }
+      }
+    );
+    assert.deepEqual(
+      manifest.gate,
+      { result: "fail", exitCode: 1, reasons: ["soft-assertions:unknown"] },
+      label
+    );
+    assert.equal(manifest.summary.unknownAssertionCounters, 1, label);
+    assert.equal(manifest.summary.warned, 1, label);
+  }
+});
+
 test("run manifest: source=session 与 registration 的 sessionId/attemptId 原样保留", () => {
   const manifest = makeManifest(
     "2026-10-13T08:15:00.000Z",
@@ -614,4 +649,59 @@ test("suite soft gate: 默认软警告 exit 0，--fail-on-soft-assertions exit 1
   assert.match(strictManifest.gate.reasons.join(","), /soft-assertions:1/);
   assert.equal(strictManifest.options.failOnSoftAssertions, true);
   assert.equal(strictManifest.summary.warned, 1);
+
+  const unknownReport = makeReport([
+    makeCase(1, { executionVerdict: "passed-with-warnings", assertionFailures: undefined })
+  ]);
+  unknownReport.warned = 1;
+  const unknownExecute = async () => unknownReport;
+  const defaultUnknown = await executeSuiteBatch(
+    runtime,
+    {
+      options: {},
+      source: "suite-run",
+      quarantine: "skip",
+      persist: false,
+      execute: unknownExecute
+    },
+    { log: () => {} }
+  );
+  assert.equal(defaultUnknown.exitCode, 0, "默认模式不因未知计数改变退出码");
+  const strictUnknown = await executeSuiteBatch(
+    runtime,
+    {
+      options: { failOnSoftAssertions: true },
+      source: "suite-run",
+      quarantine: "skip",
+      persist: true,
+      logRegistration: false,
+      execute: unknownExecute
+    },
+    { log: () => {} }
+  );
+  assert.equal(strictUnknown.exitCode, 1);
+  assert.ok(strictUnknown.manifestPath);
+  const unknownManifest = JSON.parse(fs.readFileSync(strictUnknown.manifestPath, "utf8"));
+  assert.deepEqual(unknownManifest.gate.reasons, ["soft-assertions:unknown"]);
+  assert.equal(unknownManifest.summary.unknownAssertionCounters, 1);
+
+  const malformedReport = makeReport([
+    makeCase(1, {
+      executionVerdict: "passed-with-warnings",
+      assertionFailures: { hard: 0, soft: "1" }
+    })
+  ]);
+  malformedReport.warned = 1;
+  const strictMalformed = await executeSuiteBatch(
+    runtime,
+    {
+      options: { failOnSoftAssertions: true },
+      source: "suite-run",
+      quarantine: "skip",
+      persist: false,
+      execute: async () => malformedReport
+    },
+    { log: () => {} }
+  );
+  assert.equal(strictMalformed.exitCode, 1);
 });

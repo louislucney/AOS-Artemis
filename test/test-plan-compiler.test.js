@@ -388,6 +388,24 @@ test("Plan compiler: 未编辑 source 的 dependencies 在 fast path 与物化�
   }
 });
 
+test("Plan compiler: 绕过 schema 的未知/前向依赖 ID 显式拒绝，不静默丢弃", () => {
+  const missing = structuredClone(launchActionAssertPlan());
+  missing.steps[2].dependsOn = ["missing-step"];
+  const unresolved = compileNativePlan(missing, {});
+  assert.equal(unresolved.ok, false);
+  assert.deepEqual(unresolved.issues, [
+    { code: "dependency-unresolved", stepId: "s3" }
+  ]);
+
+  const forward = structuredClone(launchActionAssertPlan());
+  forward.steps[1].dependsOn = ["s3"];
+  const forwardResult = compileNativePlan(forward, {});
+  assert.equal(forwardResult.ok, false);
+  assert.deepEqual(forwardResult.issues, [
+    { code: "dependency-unresolved", stepId: "s2" }
+  ]);
+});
+
 test("Plan compiler: 组内 assert 各占唯一下标并显式生成依赖", () => {
   const sourceCase = nativeCase();
   const plan = planFromGeneratedCase(sourceCase, { planId: "plan-projected" });

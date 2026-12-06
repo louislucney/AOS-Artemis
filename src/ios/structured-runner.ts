@@ -7,6 +7,7 @@ import type {
   StructuredStepDependency,
   StructuredTarget
 } from "../figma/structured-actions.js";
+import { redactSecretValues } from "../redaction.js";
 import { normalizeMatchText } from "./script-plan.js";
 
 export type StructuredIosStepStatus = "passed" | "failed" | "error" | "warning" | "skipped";
@@ -178,27 +179,6 @@ function textsOf(nodes: IosUiNode[]): string[] {
     }
   }
   return [...new Set(out)];
-}
-
-const INVISIBLE_BETWEEN = "[\\u2000-\\u200f\\u2028-\\u202f\\u205f-\\u206f\\ufeff]*";
-
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function redactValue(value: string, secrets: Set<string>): string {
-  let out = value;
-  for (const secret of secrets) {
-    if (secret === "") continue;
-    out = out.split(secret).join("***");
-    if (secret.length < 4) continue;
-    const spaced = new RegExp(
-      secret.split("").map(escapeRegExp).join(INVISIBLE_BETWEEN),
-      "g"
-    );
-    out = out.replace(spaced, "***");
-  }
-  return out;
 }
 
 function expectError(
@@ -507,16 +487,16 @@ export async function runStructuredIosCase(
       );
       base.actual = {
         texts: textsOf(observed)
-          .map((text) => redactValue(text, secretValues))
+          .map((text) => redactSecretValues(text, secretValues))
           .slice(0, 30),
         screen,
         ...(input.captureAx === true
           ? {
               nodes: observed.slice(0, 500).map((node) => ({
                 type: node.type,
-                id: redactValue(node.id, secretValues),
-                label: redactValue(node.label, secretValues),
-                value: redactValue(node.value, secretValues),
+                id: redactSecretValues(node.id, secretValues),
+                label: redactSecretValues(node.label, secretValues),
+                value: redactSecretValues(node.value, secretValues),
                 rect: node.rect
               }))
             }

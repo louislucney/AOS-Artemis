@@ -46,6 +46,7 @@ import type { ResetPolicy } from "../device/reset-policy.js";
 import type { Runtime } from "../runtime.js";
 import { logWarn } from "../log.js";
 import { errorMessage, writeFileAtomic } from "../util.js";
+import { redactSecretValues } from "../redaction.js";
 import type { GeneratedCase } from "./design-store.js";
 import {
   buildExecutionPlan,
@@ -313,15 +314,6 @@ interface ExecutionEvidenceInput {
   session?: SuiteSessionContext | null;
 }
 
-function redactAxText(text: string, secrets: readonly SecretEntry[]): string {
-  let out = text;
-  for (const secret of secrets) {
-    if (secret.value.length < 3) continue;
-    out = out.split(secret.value).join("***");
-  }
-  return out;
-}
-
 /** Android proxy 的 data_engine.db 有完整 ui_tree 时，把最后失败屏落成同构 AX。 */
 async function writeAndroidProxyAxFinal(
   context: CaseRunContext,
@@ -333,12 +325,12 @@ async function writeAndroidProxyAxFinal(
   if (observations === null) return false;
   const last = [...observations.steps].reverse().find((step) => (step.postTree?.length ?? 0) > 0);
   if (last?.postTree === undefined) return false;
-  const secrets = context.secrets ?? [];
+  const secretValues = (context.secrets ?? []).map((entry) => entry.value);
   const nodes = last.postTree.slice(0, 500).map((node) => ({
     type: node.type,
-    id: redactAxText(node.id, secrets),
-    label: redactAxText(node.label, secrets),
-    value: redactAxText(node.value, secrets),
+    id: redactSecretValues(node.id, secretValues),
+    label: redactSecretValues(node.label, secretValues),
+    value: redactSecretValues(node.value, secretValues),
     rect: node.rect
   }));
   writeFileAtomic(
@@ -420,11 +412,12 @@ async function captureNativeStepArtifact(input: {
   }
   try {
     const nodes = await input.device.nodes();
+    const secretValues = input.secrets.map((entry) => entry.value);
     const safeNodes = nodes.slice(0, 500).map((node) => ({
       type: node.type,
-      id: redactAxText(node.id, input.secrets),
-      label: redactAxText(node.label, input.secrets),
-      value: redactAxText(node.value, input.secrets),
+      id: redactSecretValues(node.id, secretValues),
+      label: redactSecretValues(node.label, secretValues),
+      value: redactSecretValues(node.value, secretValues),
       rect: node.rect
     }));
     artifact.axSummary = axSummaryOf(safeNodes);
@@ -799,7 +792,8 @@ async function executeNativeCase(
       await context.onStepEvent({
         ...base,
         ...(artifact.screenshot === undefined ? {} : { screenshotPath: artifact.screenshot }),
-        ...(artifact.axSummary === undefined ? {} : { axSummary: artifact.axSummary })
+        ...(artifact.axSummary === undefined ? {} : { axSummary: artifact.axSummary }),
+        ...(artifact.axPath === undefined ? {} : { axPath: artifact.axPath })
       });
     } catch (error) {
       wrapperObservationErrors.push(
