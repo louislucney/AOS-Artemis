@@ -4,7 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { readTestsDocument, toGeneratedCase } from "../dist/figma/design-store.js";
+import {
+  loadGeneratedCases,
+  readTestsDocument,
+  toGeneratedCase
+} from "../dist/figma/design-store.js";
 import { preflightGeneratedTests } from "../dist/figma/preflight.js";
 import {
   compileNativePlan,
@@ -339,6 +343,51 @@ test("Plan compiler: 非 native/不完整 source 不进入 fast path，显式 na
   assert.deepEqual(nativeCompiled.generatedCase.actions, nativeSource.actions);
 });
 
+test("Plan compiler: 未编辑 source 的 dependencies 在 fast path 与物化中保留", () => {
+  const dependencies = [{ stepIndex: 1, dependsOn: [0] }];
+  const sourceCase = toGeneratedCase(
+    sourceRecord({
+      expectations: [
+        { kind: "assert", screen: "登录页", hints: ["登录"] },
+        { kind: "assert", screen: "首页", hints: ["欢迎回来"] }
+      ],
+      actions: [
+        {
+          stepIndex: 0,
+          action: "tap",
+          target: { kind: "text", value: "进入登录" },
+          expect: { screen: "登录页", hints: ["登录"] }
+        },
+        {
+          stepIndex: 1,
+          action: "tap",
+          target: { kind: "text", value: "登录" },
+          expect: { screen: "首页", hints: ["欢迎回来"] }
+        }
+      ],
+      steps: ["进入登录页", "点击登录"],
+      dependencies
+    })
+  );
+  assert.deepEqual(sourceCase.dependencies, dependencies);
+  const compiled = compileNativePlan(
+    planFromGeneratedCase(sourceCase, { planId: "plan-source-deps" }),
+    { sourceCase }
+  );
+  assert.equal(compiled.ok, true);
+  assert.deepEqual(compiled.dependencies, dependencies);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aos-test-plan-deps-"));
+  try {
+    materializeCompiledCase(compiled, path.join(tmp, "design"));
+    const loaded = loadGeneratedCases(tmp);
+    assert.ok(loaded);
+    assert.deepEqual(loaded[0].dependencies, dependencies);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("Plan compiler: 组内 assert 各占唯一下标并显式生成依赖", () => {
   const sourceCase = nativeCase();
   const plan = planFromGeneratedCase(sourceCase, { planId: "plan-projected" });
@@ -481,11 +530,15 @@ test("Plan compiler: 物化写入 attempt 目录，源 tests.json 保持不变",
     assert.equal(record.engine, "native");
     assert.equal(record.taskDesc, "完成登录");
     assert.deepEqual(record.actions, compiled.generatedCase.actions);
+    assert.deepEqual(record.dependencies, compiled.dependencies);
     assert.equal(record.steps.length, record.expectations.length);
     assert.equal(record.steps.length, compiled.generatedCase.actions.length);
     assert.deepEqual(record.expectations[0], { kind: "assert" });
     assert.equal(record.expectations[1].kind, "assert");
     assert.equal(record.expectations[1].screen, "首页");
+    const loaded = loadGeneratedCases(attemptConfigDir);
+    assert.ok(loaded);
+    assert.deepEqual(loaded[0].dependencies, compiled.dependencies);
 
     assert.throws(
       () => materializeCompiledCase(compiled, path.join(attemptConfigDir, "design")),

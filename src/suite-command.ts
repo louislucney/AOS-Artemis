@@ -138,6 +138,7 @@ import type {
 import { deviceLeaseTtlMs } from "./db/types.js";
 import { recordAuditSafe } from "./db/audit-event.js";
 import {
+  countSoftFailures,
   runGeneratedTests,
   type SuiteCaseResult,
   type SuiteRunOptions,
@@ -348,6 +349,7 @@ function suiteRunOptions(
     failOnUi: flags.bool("fail-on-ui"),
     failOnUiWeight: flags.bool("fail-on-ui-weight"),
     failOnUnresolved: flags.bool("fail-on-unresolved"),
+    failOnSoftAssertions: flags.bool("fail-on-soft-assertions"),
     pollTimeoutMs: intOrNull(flags.get("poll-timeout")) ?? undefined,
     apiErrors: !flags.bool("no-api-errors"),
     failOnApiErrors: flags.get("fail-on") === "api-error",
@@ -478,6 +480,7 @@ run:    [--tests <path>] [--case <caseId|semanticId|displayId>]... [--max <n>] [
         [--fail-on-ui]（窄门禁：非隔离用例 ui.status=failed → exit 2；unverified 不阻断）
         [--fail-on-ui-weight]（窄门禁：非隔离用例高置信字重 heavier → exit 2；默认关闭，待样本校准）
         [--fail-on-unresolved]（脚本硬断言门禁：非隔离用例存在未命中的 【AOS-EXPECT】断言 → exit 2；iOS/Android OCR 同口径）
+        [--fail-on-soft-assertions]（严格软门禁：非隔离用例软断言失败 → exit 1；默认只报告不计门禁）
         [--allow-pending-api]（API 说明 pending 时仍执行；默认 check/run 阻断）
         [--no-api-errors] [--fail-on api-error] [--fail-on-uncovered] [--retry <n>] [--no-quarantine] [--strict] [--no-save]
         [--task <id>（回归任务：与 --tests 互斥；--device 可重复，按端展开设备运行）]
@@ -485,7 +488,7 @@ check:  [--tests <path>] [--strict] [--allow-pending-api] [--semantics <path>]
         [--fail-on-dynamic] [--dynamic-baseline <json>] [--update-dynamic-baseline]
 calibrate: [--report <json|junit.xml>|--xcresult <bundle>] [--tests <path>] [--limit <n>] [--no-sync] [--no-save] [--out <dir>] [--fail-on-miss]
 loop:   [--tests <path>] [--skip-run] [--calibration <json>] [--retry <n>] [--max <n>]
-        [--device <serial>] [--app <package>] [--app-path <apk|ipa|url>] [--model Flash|Pro] [--ui-diff] [--fail-on-ui] [--fail-on-ui-weight] [--fail-on-unresolved]
+        [--device <serial>] [--app <package>] [--app-path <apk|ipa|url>] [--model Flash|Pro] [--ui-diff] [--fail-on-ui] [--fail-on-ui-weight] [--fail-on-unresolved] [--fail-on-soft-assertions]
         [--allow-uncovered] [--no-quarantine] [--no-save] [--out <dir>]
 flake:  --cases <caseId|semanticId|displayId,...> [--runs <n>] [--tests <path>] [--device <serial>] [--app <package>]
         [--model Flash|Pro] [--poll-timeout <ms>] [--no-api-errors] [--fail-on-flaky] [--no-save] [--out <dir>]
@@ -1697,6 +1700,7 @@ async function suiteRunTask(
     let anyExecuted = false;
     let anyUiFailure = false;
     let anyUiWeightFailure = false;
+    let anySoftGateFailure = false;
     let aborted = false;
 
     outer: for (const device of devices) {
@@ -1766,17 +1770,29 @@ async function suiteRunTask(
         if (baseOptions.failOnUiWeight === true && uiWeightFailures > 0) {
           anyUiWeightFailure = true;
         }
+        const softFailures = countSoftFailures(report.cases);
+        const softGateFailed =
+          baseOptions.failOnSoftAssertions === true && softFailures > 0;
+        if (softGateFailed) anySoftGateFailure = true;
         const exitCode = !report.ok
           ? 2
           : uiGate
             ? 2
-            : report.failed - quarantinedFailures === 0
-              ? 0
-              : 1;
+            : report.failed - quarantinedFailures > 0
+              ? 1
+              : softGateFailed
+                ? 1
+                : 0;
         if (!report.ok) {
           anyExecError = true;
         } else if (exitCode !== 0) {
           anyFailure = true;
+        }
+        if (softFailures > 0) {
+          say(
+            `[${platform}] ${ref.featureName}: 软断言警告 ${softFailures} 个` +
+              (softGateFailed ? "（严格门禁未通过）" : "（默认不计门禁）")
+          );
         }
         const comparison = compareRuns(
           task.baseline === "none"
@@ -1873,7 +1889,11 @@ async function suiteRunTask(
 
     const finalStatus: "completed" | "partial" | "failed" = !anyExecuted
       ? "failed"
-      : anyFailure || anyExecError || anyUiFailure || anyUiWeightFailure
+      : anyFailure ||
+          anyExecError ||
+          anyUiFailure ||
+          anyUiWeightFailure ||
+          anySoftGateFailure
         ? "partial"
         : "completed";
     const duringRun = await runtime.store
@@ -1924,7 +1944,19 @@ async function suiteRunTask(
       ...(lastCaseId === null ? {} : { caseId: lastCaseId }),
       ...(lastTraceId === null ? {} : { traceId: lastTraceId })
     });
-    const exitCode = !anyExecuted ? 2 : anyExecError ? 2 : anyUiFailure ? 2 : anyUiWeightFailure ? 2 : anyFailure ? 1 : 0;
+    const exitCode = !anyExecuted
+      ? 2
+      : anyExecError
+        ? 2
+        : anyUiFailure
+          ? 2
+          : anyUiWeightFailure
+            ? 2
+            : anySoftGateFailure
+              ? 1
+              : anyFailure
+                ? 1
+                : 0;
     const readiness = integrationReadinessFromFailures(readinessFailures);
     if (jsonMode) {
       io.log(
@@ -2123,6 +2155,20 @@ async function suiteRun(
     io.log(
       `结果: pass ${report.passed} / fail ${report.failed} / skipped ${report.skipped}（executed ${report.executed}）`
     );
+    if ((report.warned ?? 0) > 0) {
+      io.log(
+        `软断言警告: ${report.warned} 例 passed-with-warnings（默认不计门禁；--fail-on-soft-assertions 可升级）`
+      );
+    }
+    if (flags.bool("fail-on-soft-assertions")) {
+      const softFailures = countSoftFailures(report.cases);
+      io.log(`软断言门禁: ${softFailures > 0 ? "未通过" : "通过"}（soft ${softFailures}）`);
+      if (softFailures > 0) {
+        io.errorLog(
+          `--fail-on-soft-assertions：${softFailures} 个非隔离软断言失败（soft-assertions:${softFailures}）。`
+        );
+      }
+    }
     if (report.ui) {
       io.log(
         `UI: pass ${report.ui.passed} / fail ${report.ui.failed} / 未验证 ${report.ui.unverified}` +
@@ -2694,6 +2740,9 @@ async function suiteLoop(
           : "未执行（--skip-run）"
       }`
     );
+    if (report && (report.warned ?? 0) > 0) {
+      io.log(`软断言警告: ${report.warned} 例 passed-with-warnings（默认不计门禁）`);
+    }
     if (report?.ui) {
       io.log(
         `UI: pass ${report.ui.passed} / fail ${report.ui.failed} / 未验证 ${report.ui.unverified}` +
@@ -2780,6 +2829,13 @@ async function suiteLoop(
       `--fail-on-ui-weight：${weightFailures} 例命中高置信字重 heavier（confidence ≥0.7）。`
     );
     return 2;
+  }
+  const softFailures = countSoftFailures(report.cases);
+  if (flags.bool("fail-on-soft-assertions") && softFailures > 0) {
+    io.errorLog(
+      `--fail-on-soft-assertions：${softFailures} 个非隔离软断言失败（soft-assertions:${softFailures}）。`
+    );
+    return 1;
   }
   return report.failed - quarantinedFailures === 0 ? 0 : 1;
 }

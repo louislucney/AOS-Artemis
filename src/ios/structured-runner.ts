@@ -50,11 +50,11 @@ export interface StructuredIosRunResult {
   steps: StructuredIosStepResult[];
   error?: string;
   /** 软断言失败数；仅 expect mismatch 计入。 */
-  softFailures?: number;
+  softFailures: number;
   /** 硬断言失败数；target/secret/设备错误不在此列。 */
-  hardFailures?: number;
+  hardFailures: number;
   /** 观察/事件回调降级，不改变 verdict。 */
-  observationErrors?: string[];
+  observationErrors: string[];
 }
 
 export interface StructuredSecretField {

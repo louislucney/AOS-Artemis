@@ -348,11 +348,12 @@ function compileFastPath(
         hints: [...entry.hints]
       })),
       actions: structuredClone(sourceCase.actions),
+      dependencies: structuredClone(sourceCase.dependencies ?? []),
       engine: "native",
       engineReason: null
     },
     steps,
-    dependencies: [],
+    dependencies: structuredClone(sourceCase.dependencies ?? []),
     stepIndexById,
     ...context
   };
@@ -494,6 +495,7 @@ export function compileNativePlan(
         explores: 0
       },
       actions,
+      dependencies: structuredClone(dependencies),
       engine: "native",
       engineReason: null
     },
@@ -626,6 +628,7 @@ export function compileProxyPlan(
           hints: [...entry.hints]
         })),
         actions: [],
+        dependencies: [],
         engine: "artemis",
         engineReason: null
       },
@@ -663,6 +666,7 @@ export function compileProxyPlan(
         explores: sourceCase?.exploreSteps.length ?? 0
       },
       actions: [],
+      dependencies: [],
       engine: "artemis",
       engineReason: null
     },
@@ -725,6 +729,9 @@ function materializedFlow(compiled: CompiledPlan): Record<string, unknown> {
     steps,
     expectations,
     actions,
+    ...(compiled.engine === "native"
+      ? { dependencies: structuredClone(compiled.dependencies) }
+      : {}),
     engine: compiled.engine === "native" ? "native" : "artemis",
     engineReason: generatedCase.engineReason
   };

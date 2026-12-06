@@ -199,6 +199,27 @@ export function validateStructuredActions(
   return { actions, errors };
 }
 
+function isStepIndex(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+/** Parse optional `dependencies[]`; invalid entries are dropped rather than
+ * promoted into execution semantics. Runner execution remains fail-open for
+ * legacy artifacts without the field. */
+export function validateStepDependencies(raw: unknown): StructuredStepDependency[] {
+  if (!Array.isArray(raw)) return [];
+  const dependencies: StructuredStepDependency[] = [];
+  for (const entry of raw) {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as { stepIndex?: unknown; dependsOn?: unknown };
+    if (!isStepIndex(record.stepIndex)) continue;
+    if (!Array.isArray(record.dependsOn)) continue;
+    const dependsOn = [...new Set(record.dependsOn.filter(isStepIndex))];
+    dependencies.push({ stepIndex: record.stepIndex, dependsOn });
+  }
+  return dependencies;
+}
+
 /** Missing actions for assert steps → not native-ready. A wait action with a
  * meaningful expect covers its own step and the immediately preceding step
  * (compiled Plan: action followed by its independent assert). Explore steps

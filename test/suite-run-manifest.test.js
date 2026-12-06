@@ -17,7 +17,8 @@ import {
   testsFingerprint
 } from "../dist/figma/run-manifest.js";
 import { RETENTION_CATEGORIES } from "../dist/figma/retention.js";
-import { baseConfig, makeTempProject } from "./helpers.js";
+import { executeSuiteBatch } from "../dist/figma/suite-batch.js";
+import { baseConfig, loadTestRuntime, makeTempProject } from "./helpers.js";
 
 const STARTED = Date.parse("2026-10-13T08:15:00.000Z");
 
@@ -473,4 +474,144 @@ test("testsFingerprint：sha256 + mtime；缺失文件降级 null", () => {
     sha256: null,
     generatedAt: null
   });
+});
+
+test("run manifest: warned/executionVerdict/assertionFailures 与严格软门禁原因", () => {
+  const manifest = makeManifest(
+    "2026-10-13T08:15:00.000Z",
+    {
+      warned: 1,
+      cases: [
+        makeCase(1, {
+          executionVerdict: "passed-with-warnings",
+          assertionFailures: { hard: 0, soft: 1 }
+        })
+      ]
+    },
+    {
+      exitCode: 1,
+      options: { ...BASE_OPTIONS, failOnSoftAssertions: true }
+    }
+  );
+  assert.equal(manifest.summary.warned, 1);
+  assert.deepEqual(manifest.cases[0].executionVerdict, "passed-with-warnings");
+  assert.deepEqual(manifest.cases[0].assertionFailures, { hard: 0, soft: 1 });
+  assert.deepEqual(manifest.gate, {
+    result: "fail",
+    exitCode: 1,
+    reasons: ["soft-assertions:1"]
+  });
+  assert.equal(manifest.options.failOnSoftAssertions, true);
+});
+
+test("run manifest: 重试转绿不冲掉首跑硬失败/软断言门禁原因", () => {
+  const manifest = makeManifest(
+    "2026-10-13T08:15:00.000Z",
+    {
+      passed: 0,
+      failed: 1,
+      warned: 0,
+      cases: [
+        makeCase(1, {
+          status: "failed",
+          executionVerdict: "failed",
+          assertionFailures: { hard: 1, soft: 1 },
+          retry: {
+            attempts: 1,
+            finalStatus: "passed",
+            finalTraceId: "trace-1b",
+            flaky: true
+          }
+        })
+      ]
+    },
+    {
+      exitCode: 1,
+      options: { ...BASE_OPTIONS, failOnSoftAssertions: true }
+    }
+  );
+  assert.deepEqual(manifest.gate, {
+    result: "fail",
+    exitCode: 1,
+    reasons: ["failed:1", "soft-assertions:1"]
+  });
+  assert.equal(manifest.summary.flaky, 1);
+  assert.deepEqual(manifest.cases[0].retry, {
+    attempts: 1,
+    finalStatus: "passed",
+    finalTraceId: "trace-1b",
+    flaky: true
+  });
+});
+
+test("run manifest: source=session 与 registration 的 sessionId/attemptId 原样保留", () => {
+  const manifest = makeManifest(
+    "2026-10-13T08:15:00.000Z",
+    {},
+    {
+      source: "session",
+      registration: {
+        sessionId: "sess-1",
+        attemptId: "attempt-1",
+        runner: "runner-1",
+        testsPath: "/x/design/tests.json"
+      }
+    }
+  );
+  assert.equal(manifest.source, "session");
+  assert.deepEqual(manifest.registration, {
+    sessionId: "sess-1",
+    attemptId: "attempt-1",
+    runner: "runner-1",
+    testsPath: "/x/design/tests.json"
+  });
+});
+
+test("suite soft gate: 默认软警告 exit 0，--fail-on-soft-assertions exit 1 且清单保留原因", async () => {
+  const dir = makeTempProject({ config: baseConfig() });
+  const { runtime } = await loadTestRuntime(dir);
+  const report = makeReport([
+    makeCase(1, {
+      executionVerdict: "passed-with-warnings",
+      assertionFailures: { hard: 0, soft: 1 }
+    })
+  ]);
+  report.warned = 1;
+  const execute = async () => report;
+
+  const defaultBatch = await executeSuiteBatch(
+    runtime,
+    {
+      options: {},
+      source: "suite-run",
+      quarantine: "skip",
+      persist: true,
+      logRegistration: false,
+      execute
+    },
+    { log: () => {} }
+  );
+  assert.equal(defaultBatch.exitCode, 0, "默认软警告不改变退出码");
+  assert.ok(defaultBatch.manifestPath);
+  const defaultManifest = JSON.parse(fs.readFileSync(defaultBatch.manifestPath, "utf8"));
+  assert.deepEqual(defaultManifest.gate.reasons, []);
+
+  const strictBatch = await executeSuiteBatch(
+    runtime,
+    {
+      options: { failOnSoftAssertions: true },
+      source: "suite-run",
+      quarantine: "skip",
+      persist: true,
+      logRegistration: false,
+      execute
+    },
+    { log: () => {} }
+  );
+  assert.equal(strictBatch.exitCode, 1);
+  assert.ok(strictBatch.manifestPath);
+  const strictManifest = JSON.parse(fs.readFileSync(strictBatch.manifestPath, "utf8"));
+  assert.match(strictManifest.gate.reasons.join(","), /soft-assertions:1/);
+  assert.equal(strictManifest.options.failOnSoftAssertions, true);
+  assert.equal(strictManifest.summary.warned, 1);
 });

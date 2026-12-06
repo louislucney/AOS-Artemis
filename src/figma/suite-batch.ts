@@ -23,6 +23,7 @@ import {
   type RunManifestSource
 } from "./run-manifest.js";
 import {
+  countSoftFailures,
   runGeneratedTests,
   type SuiteCaseResult,
   type SuiteRunOptions,
@@ -179,6 +180,7 @@ export async function persistSuiteRunManifest(
         failOnApiErrors: input.options.failOnApiErrors === true,
         failOnUi: input.options.failOnUi === true,
         failOnUiWeight: input.options.failOnUiWeight === true,
+        failOnSoftAssertions: input.options.failOnSoftAssertions === true,
         strict: input.strict,
         failOnUncovered: input.failOnUncovered,
         retry: input.retry,
@@ -302,14 +304,18 @@ export async function executeSuiteBatch(
     (options.failOnUi === true && uiFailures > 0) ||
     (options.failOnUiWeight === true && uiWeightFailures > 0) ||
     (options.failOnUnresolved === true && unresolvedFailures > 0);
+  const softFailures = countSoftFailures(report.cases);
+  const softGateFailed = options.failOnSoftAssertions === true && softFailures > 0;
   const exitCode =
     !report.ok
       ? 2
       : coverageIssue !== null || uiGateFailed
         ? 2
-        : report.failed - quarantinedFailures === 0
-          ? 0
-          : 1;
+        : report.failed - quarantinedFailures > 0
+          ? 1
+          : softGateFailed
+            ? 1
+            : 0;
 
   let manifestPath: string | null = null;
   let runId: string | null = null;

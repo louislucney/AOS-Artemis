@@ -245,6 +245,8 @@ test("android native: engine=native executes structured runner without Artemis",
     );
     assert.equal(outcome.submitted, true);
     assert.equal(outcome.result.status, "passed", JSON.stringify(outcome.result));
+    assert.equal(outcome.result.executionVerdict, "passed");
+    assert.deepEqual(outcome.result.assertionFailures, { hard: 0, soft: 0 });
     assert.equal(outcome.result.engine, "native-android");
     assert.equal(calls.length, 0, "must not submit mobile_run_task");
     assert.ok(fs.existsSync(path.join(traceDir, "native-android.json")));
@@ -258,6 +260,89 @@ test("android native: engine=native executes structured runner without Artemis",
     assert.equal(evidence.plan.engine, "native-android");
     assert.equal(evidence.stepsAvailable, true);
     assert.ok(evidence.stepCount >= 1);
+  } finally {
+    fs.rmSync(traceDir, { recursive: true, force: true });
+  }
+});
+
+test("android native: 软断言失败 passed-with-warnings，硬失败仍失败", async () => {
+  const calls = [];
+  const submissions = [];
+  const traceDir = fs.mkdtempSync(path.join(os.tmpdir(), "aos-native-soft-"));
+  const runtime = runtimeStub(calls, submissions, traceDir);
+  const baseNode = {
+    id: "com.example:id/search",
+    label: "搜索",
+    value: "",
+    type: "android.widget.EditText",
+    rect: { x: 20, y: 100, width: 300, height: 60 }
+  };
+  const device = {
+    serial: ANDROID,
+    platform: "android",
+    capabilities: { back: "keyevent" },
+    async size() {
+      return { width: 1080, height: 2400 };
+    },
+    async nodes() {
+      return [baseNode];
+    },
+    async tap() {},
+    async inputText() {},
+    async swipe() {},
+    async launch() {},
+    async terminate() {
+      return true;
+    },
+    async openUrl() {},
+    async screenshot() {
+      return Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+    },
+    async handleAlerts() {
+      return { handled: 0, tapped: [] };
+    }
+  };
+
+  try {
+    const soft = await executeCase(
+      androidCase({
+        engine: "native",
+        actions: [
+          {
+            stepIndex: 0,
+            action: "tap",
+            target: { kind: "resource-id", value: "com.example:id/search" },
+            expect: { hints: ["不存在的文案"], severity: "soft" }
+          }
+        ]
+      }),
+      contextStub(runtime, { androidDevice: device })
+    );
+    assert.equal(soft.result.status, "passed");
+    assert.equal(soft.result.executionVerdict, "passed-with-warnings");
+    assert.deepEqual(soft.result.assertionFailures, { hard: 0, soft: 1 });
+    const evidence = JSON.parse(
+      fs.readFileSync(path.join(traceDir, "execution-evidence.json"), "utf8")
+    );
+    assert.equal(evidence.steps[0].severity, "soft");
+
+    const hard = await executeCase(
+      androidCase({
+        engine: "native",
+        actions: [
+          {
+            stepIndex: 0,
+            action: "tap",
+            target: { kind: "resource-id", value: "com.example:id/search" },
+            expect: { hints: ["不存在的文案"] }
+          }
+        ]
+      }),
+      contextStub(runtime, { androidDevice: device })
+    );
+    assert.equal(hard.result.status, "failed");
+    assert.equal(hard.result.executionVerdict, "failed");
+    assert.deepEqual(hard.result.assertionFailures, { hard: 1, soft: 0 });
   } finally {
     fs.rmSync(traceDir, { recursive: true, force: true });
   }

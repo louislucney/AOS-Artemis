@@ -7,7 +7,11 @@ import test from "node:test";
 import ExcelJS from "exceljs";
 
 import { MemoryStore } from "../dist/db/memory.js";
-import { loadLatestRunManifest } from "../dist/figma/run-manifest.js";
+import {
+  loadLatestRunManifest,
+  loadRunManifest,
+  runManifestFileNames
+} from "../dist/figma/run-manifest.js";
 import { renderTestsWorkbook } from "../dist/figma/test-xlsx.js";
 import {
   buildTaskExecutionPlan,
@@ -2865,4 +2869,87 @@ test("suite parity --task --fail-on-not-comparable: 不可比时 exit 1", async 
   const text = await runCli(runtime, ["parity", "--task", task.id, "--fail-on-not-comparable"]);
   assert.equal(text.code, 1, "text mode must honor --fail-on-not-comparable");
   assert.ok(text.logs.some((line) => line.includes("not-comparable")));
+});
+
+test("suite run: --fail-on-soft-assertions 严格软门禁 exit 1，默认 exit 0", async () => {
+  const sim = "11111111-1111-1111-1111-111111111111";
+  const nativeCase = {
+    id: "case-native-soft",
+    name: "Native soft assertion",
+    screens: ["Home"],
+    steps: ["点击「登录」"],
+    preconditions: [],
+    taskDesc: "native soft case",
+    engine: "native",
+    engineReason: null,
+    exploreSteps: [],
+    hintScreens: [],
+    scriptProvenance: { asserts: 1, explores: 0 },
+    actions: [
+      {
+        stepIndex: 0,
+        action: "tap",
+        target: { kind: "resource-id", value: "login_button" },
+        expect: { screen: "首页", hints: ["首页"], severity: "soft" }
+      }
+    ]
+  };
+  const { runtime } = await setupRun({ cases: [nativeCase] });
+  let showHome = false;
+  runtime.iosDevice = async () => ({
+    serial: sim,
+    platform: "ios",
+    capabilities: { back: "none" },
+    async size() {
+      return { width: 402, height: 874 };
+    },
+    async nodes() {
+      return showHome
+        ? [{ id: "home_title", label: "错误页", value: "", type: "Text", rect: { x: 20, y: 40, width: 120, height: 44 } }]
+        : [{ id: "login_button", label: "登录", value: "", type: "Button", rect: { x: 20, y: 200, width: 120, height: 44 } }];
+    },
+    async tap() {
+      showHome = true;
+    },
+    async inputText() {},
+    async swipe() {},
+    async launch() {},
+    async terminate() {
+      return true;
+    },
+    async openUrl() {},
+    async screenshot() {
+      return Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+    },
+    async handleAlerts() {
+      return { handled: 0, tapped: [] };
+    }
+  });
+
+  const defaultRun = await runCli(runtime, ["run", "--device", sim]);
+  assert.equal(defaultRun.code, 0, defaultRun.errors.join("\n"));
+  assert.ok(defaultRun.logs.some((line) => line.startsWith("[PASS]") && line.includes("case-native-soft")));
+  assert.ok(defaultRun.logs.some((line) => line.includes("软断言警告")));
+
+  showHome = false;
+  const strictRun = await runCli(runtime, [
+    "run",
+    "--device",
+    sim,
+    "--fail-on-soft-assertions"
+  ]);
+  assert.equal(strictRun.code, 1);
+  assert.ok(strictRun.errors.some((line) => line.includes("soft-assertions")));
+  const manifests = runManifestFileNames(runtime.configDirAbs)
+    .map((name) => loadRunManifest(runtime.configDirAbs, name))
+    .filter((read) => read.kind === "ok");
+  const strictManifest = manifests.find(
+    (read) => read.manifest.options.failOnSoftAssertions === true
+  );
+  assert.ok(strictManifest, "严格运行应落盘 failOnSoftAssertions=true 的清单");
+  assert.match(strictManifest.manifest.gate.reasons.join(","), /soft-assertions:1/);
+  assert.equal(strictManifest.manifest.summary.warned, 1);
+  const defaultManifest = manifests.find((read) => read !== strictManifest);
+  assert.ok(defaultManifest);
+  assert.deepEqual(defaultManifest.manifest.gate.reasons, []);
 });

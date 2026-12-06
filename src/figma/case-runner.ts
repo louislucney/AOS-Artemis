@@ -31,7 +31,8 @@ import type { IosLogWindowRequest } from "../device/ios-log.js";
 import { isIosTraceDir } from "../ios/trace-store.js";
 import {
   runStructuredCase,
-  type StructuredIosRunResult
+  type StructuredIosRunResult,
+  type StructuredStepEvent
 } from "../ios/structured-runner.js";
 import { loadWebSecrets, resolvePlaceholders, type SecretEntry } from "../web/llm/secrets.js";
 import { allocateSequencedSecrets } from "../tasks/secret-sequence.js";
@@ -52,7 +53,17 @@ import {
   type ExecutionPlanView,
   type ExecutionPlatform
 } from "./execution-plan.js";
-import type { SuiteCaseResult, SuiteResetFn } from "./suite-runner.js";
+import type {
+  SuiteCaseResult,
+  SuiteExecutionVerdict,
+  SuiteResetFn,
+  SuiteSessionContext,
+  SuiteStepEvent
+} from "./suite-runner.js";
+import {
+  readSafeTraceSteps,
+  type ExecutionEvidenceStepSummary
+} from "./execution-evidence.js";
 
 /** Artemis 子进程异常退出时可能只把错误写到 stderr，status.json 仍保持 running；
  * 套件轮询必须把这个终态信号当成 failed，否则会白等完整超时。 */
@@ -178,6 +189,8 @@ function missingSecretsOutcome(
       ...(context.quarantined ? { quarantined: true } : {}),
       traceId: null,
       engine: "proxy",
+      executionVerdict: "unverified",
+      assertionFailures: { hard: 0, soft: 0 },
       error: `测试资料缺少字段：${aliases.join("、")}`,
       testSummary: null,
       scriptProvenance: testCase.scriptProvenance,
@@ -221,6 +234,12 @@ export interface CaseRunContext {
   pollTimeoutMs: number;
   /** 停止请求：轮询期间检查，命中即停止等待并尝试终止 Artemis 子进程。 */
   shouldAbort?: () => boolean;
+  /** 只读步骤事件（native structured）；回调异常只记观察降级。 */
+  onStepEvent?: (event: SuiteStepEvent) => void | Promise<void>;
+  /** proxy/iOS LLM 轮询快照；回调异常只记日志。 */
+  onTracePoll?: (event: { traceId: string; status: string | null }) => void | Promise<void>;
+  /** Session 证据上下文（截图/AX/stepId/planRevision）。 */
+  session?: SuiteSessionContext;
   collectLogcat: (request: {
     serial: string | null;
     windowStartMs: number;
@@ -272,13 +291,6 @@ function markTraceCancelled(traceDir: string, traceId: string, message: string):
 
 const EXECUTION_EVIDENCE_FILE = "execution-evidence.json";
 
-interface ExecutionEvidenceStep {
-  index: number;
-  action: string;
-  status: string;
-  resolvedBy?: string;
-}
-
 interface ExecutionEvidenceInput {
   traceDir: string;
   traceId: string;
@@ -293,11 +305,14 @@ interface ExecutionEvidenceInput {
   reset: AppResetOutcome | null;
   aliases: string[];
   /** 结构化执行器的安全步骤摘要；LLM/proxy 目前没有同构步骤，明确写 null。 */
-  steps: ExecutionEvidenceStep[] | null;
+  steps: ExecutionEvidenceStepSummary[] | null;
   plan: ExecutionPlanView;
+  executionVerdict?: SuiteExecutionVerdict;
+  assertionFailures?: { hard: number; soft: number };
+  observationErrors?: string[];
+  session?: SuiteSessionContext | null;
 }
 
-/** 从 proxy 的 run.json 提取安全步骤摘要：只保留 index/action/status，不读 params/outcome 文本。 */
 function redactAxText(text: string, secrets: readonly SecretEntry[]): string {
   let out = text;
   for (const secret of secrets) {
@@ -345,54 +360,112 @@ async function writeAndroidProxyAxFinal(
 }
 
 function failedStepOf(run: StructuredIosRunResult): StructuredIosRunResult["steps"][number] | null {
-  return run.steps.find((step) => step.status !== "passed") ?? run.steps[run.steps.length - 1] ?? null;
+  return (
+    run.steps.find((step) => step.status === "failed" || step.status === "error") ??
+    run.steps[run.steps.length - 1] ??
+    null
+  );
 }
 
 function runtimeEnv(runtime: Runtime): NodeJS.ProcessEnv {
   return typeof runtime.iosEnvironment === "function" ? runtime.iosEnvironment() : process.env;
 }
 
-function readProxyExecutionSteps(traceDir: string): ExecutionEvidenceStep[] | null {
-  const file = path.join(traceDir, "run.json");
-  let payload: unknown;
+interface NativeStepArtifact {
+  screenshot?: string;
+  axSummary?: string;
+  axPath?: string;
+}
+
+function axSummaryOf(nodes: ReadonlyArray<{ label: string; value: string }>): string {
+  const texts: string[] = [];
+  for (const node of nodes.slice(0, 80)) {
+    for (const raw of [node.label, node.value]) {
+      const text = raw.trim();
+      if (text !== "" && !texts.includes(text)) texts.push(text);
+      if (texts.length >= 20) break;
+    }
+    if (texts.length >= 20) break;
+  }
+  return texts.join(" | ").slice(0, 500);
+}
+
+/** Session 步骤证据：截图写 trace/session-steps，AX 只写脱敏摘要。失败只记观察降级。 */
+async function captureNativeStepArtifact(input: {
+  device: StructuredDevice;
+  traceDir: string;
+  traceId: string;
+  stepIndex: number;
+  secrets: readonly SecretEntry[];
+}): Promise<{ artifact: NativeStepArtifact; errors: string[] }> {
+  const artifact: NativeStepArtifact = {};
+  const errors: string[] = [];
+  const dir = path.join(input.traceDir, "session-steps");
   try {
-    payload = JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch {
-    return null;
+    fs.mkdirSync(dir, { recursive: true });
+  } catch (error) {
+    return { artifact, errors: [`step ${input.stepIndex}: screenshot-dir-failed: ${errorMessage(error)}`] };
   }
-  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return null;
-  const raw = (payload as { steps?: unknown }).steps;
-  if (!Array.isArray(raw) || raw.length === 0) return null;
-  const steps: ExecutionEvidenceStep[] = [];
-  for (let index = 0; index < raw.length && steps.length < 500; index += 1) {
-    const entry = raw[index];
-    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const record = entry as Record<string, unknown>;
-    const stepNumber =
-      typeof record.step === "number"
-        ? record.step
-        : typeof record.index === "number"
-          ? record.index
-          : index + 1;
-    const action = typeof record.action === "string" && record.action !== "" ? record.action : "unknown";
-    const explicitStatus = typeof record.status === "string" ? record.status : null;
-    const status =
-      explicitStatus ??
-      (record.outcome === "ok" ? "passed" : record.outcome === undefined ? "recorded" : "failed");
-    steps.push({
-      index: stepNumber,
-      action,
-      status,
-      ...(typeof record.resolvedBy === "string" ? { resolvedBy: record.resolvedBy } : {})
-    });
+  try {
+    const screenshot = await input.device.screenshot();
+    if (screenshot.length === 0) {
+      errors.push(`step ${input.stepIndex}: screenshot-empty`);
+    } else {
+      const relative = path.posix.join("session-steps", `step-${input.stepIndex}.png`);
+      fs.writeFileSync(path.join(input.traceDir, relative), screenshot);
+      artifact.screenshot = relative;
+    }
+  } catch (error) {
+    errors.push(`step ${input.stepIndex}: screenshot-failed: ${errorMessage(error)}`);
   }
-  return steps.length === 0 ? null : steps;
+  try {
+    const nodes = await input.device.nodes();
+    const safeNodes = nodes.slice(0, 500).map((node) => ({
+      type: node.type,
+      id: redactAxText(node.id, input.secrets),
+      label: redactAxText(node.label, input.secrets),
+      value: redactAxText(node.value, input.secrets),
+      rect: node.rect
+    }));
+    artifact.axSummary = axSummaryOf(safeNodes);
+    const relative = path.posix.join("session-steps", `step-${input.stepIndex}-ax.json`);
+    writeFileAtomic(
+      path.join(input.traceDir, relative),
+      `${JSON.stringify(
+        {
+          schemaVersion: 1,
+          traceId: input.traceId,
+          step: input.stepIndex,
+          nodes: safeNodes
+        },
+        null,
+        2
+      )}\n`
+    );
+    artifact.axPath = relative;
+  } catch (error) {
+    errors.push(`step ${input.stepIndex}: ax-failed: ${errorMessage(error)}`);
+  }
+  return { artifact, errors };
 }
 
 /** 跨端可比的安全证据：只写标识/状态/计数/别名，不写 taskDesc、输入值或 secret。
  * 目标引擎（iOS/Android）都能产出同名文件，供中心证据页和 parity 读取。 */
 function writeExecutionEvidence(input: ExecutionEvidenceInput): void {
   const summary = input.testSummary;
+  const session = input.session ?? null;
+  const steps =
+    input.steps === null
+      ? null
+      : input.steps.map((step) => {
+          if (session === null) return step;
+          const stepId = session.planStepIdByIndex[step.index];
+          return {
+            ...step,
+            ...(stepId === undefined ? {} : { stepId }),
+            planRevision: session.planRevision
+          };
+        });
   try {
     writeFileAtomic(
       path.join(input.traceDir, EXECUTION_EVIDENCE_FILE),
@@ -407,6 +480,12 @@ function writeExecutionEvidence(input: ExecutionEvidenceInput): void {
           platform: input.platform,
           engine: input.engine,
           status: input.status,
+          ...(input.executionVerdict === undefined
+            ? {}
+            : { executionVerdict: input.executionVerdict }),
+          ...(input.assertionFailures === undefined
+            ? {}
+            : { assertionFailures: input.assertionFailures }),
           failure: input.failure === null ? null : {
             domain: input.failure.domain,
             confidence: input.failure.confidence
@@ -419,11 +498,23 @@ function writeExecutionEvidence(input: ExecutionEvidenceInput): void {
             supported: input.reset.supported ?? null,
             degraded: input.reset.degraded ?? null
           },
+          ...(session === null
+            ? {}
+            : {
+                session: {
+                  sessionId: session.sessionId,
+                  attemptId: session.attemptId,
+                  planId: session.planId
+                }
+              }),
+          ...(input.observationErrors !== undefined && input.observationErrors.length > 0
+            ? { observationErrors: input.observationErrors }
+            : {}),
           data: { aliases: input.aliases },
           plan: input.plan,
-          stepsAvailable: input.steps !== null,
-          stepCount: input.steps === null ? null : input.steps.length,
-          steps: input.steps,
+          stepsAvailable: steps !== null,
+          stepCount: steps === null ? null : steps.length,
+          steps,
           outcome: summary === null ? null : {
             taskStatus: summary.taskStatus,
             passed: summary.passed,
@@ -586,6 +677,8 @@ function nativeSubmitError(
       ...(context.quarantined ? { quarantined: true } : {}),
       traceId: null,
       engine,
+      executionVerdict: "unverified",
+      assertionFailures: { hard: 0, soft: 0 },
       error: message,
       testSummary: null,
       scriptProvenance: testCase.scriptProvenance,
@@ -675,6 +768,45 @@ async function executeNativeCase(
     };
   };
   const runEnv = runtimeEnv(context.runtime);
+  const stepArtifacts = new Map<number, NativeStepArtifact>();
+  const wrapperObservationErrors: string[] = [];
+  const emitStepEvent = async (event: StructuredStepEvent): Promise<void> => {
+    const base: SuiteStepEvent = {
+      caseId: testCase.id,
+      traceId,
+      phase: event.phase,
+      stepIndex: event.stepIndex,
+      action: event.action,
+      ...(event.status === undefined ? {} : { status: event.status })
+    };
+    let artifact: NativeStepArtifact = {};
+    if (event.phase === "finish" && context.session !== undefined) {
+      const captured = await captureNativeStepArtifact({
+        device,
+        traceDir,
+        traceId,
+        stepIndex: event.stepIndex,
+        secrets
+      });
+      artifact = captured.artifact;
+      wrapperObservationErrors.push(...captured.errors);
+      if (artifact.screenshot !== undefined || artifact.axSummary !== undefined) {
+        stepArtifacts.set(event.stepIndex, artifact);
+      }
+    }
+    if (context.onStepEvent === undefined) return;
+    try {
+      await context.onStepEvent({
+        ...base,
+        ...(artifact.screenshot === undefined ? {} : { screenshotPath: artifact.screenshot }),
+        ...(artifact.axSummary === undefined ? {} : { axSummary: artifact.axSummary })
+      });
+    } catch (error) {
+      wrapperObservationErrors.push(
+        `step ${event.stepIndex} ${event.phase}: ${errorMessage(error)}`
+      );
+    }
+  };
   let run: StructuredIosRunResult;
   try {
     run = await runStructuredCase({
@@ -683,14 +815,33 @@ async function executeNativeCase(
       resolveSecret,
       resolveSecretField,
       captureAx: (runEnv.AOS_RUNNER_EVIDENCE_AX ?? "1").trim() !== "0",
+      dependencies: testCase.dependencies,
+      onStepEvent: emitStepEvent,
       ...(context.pollTimeoutMs > 0 ? { stepTimeoutMs: context.pollTimeoutMs } : {})
     });
   } catch (error) {
-    run = { status: "error", steps: [], error: errorMessage(error) };
+    run = {
+      status: "error",
+      steps: [],
+      error: errorMessage(error),
+      softFailures: 0,
+      hardFailures: 0,
+      observationErrors: []
+    };
   }
+  run = {
+    ...run,
+    observationErrors: [...run.observationErrors, ...wrapperObservationErrors]
+  };
   const finishedAt = context.now();
   const passed = run.status === "passed";
-  const failedStep = run.steps.find((step) => step.status !== "passed");
+  const failedSteps = run.steps.filter(
+    (step) => step.status === "failed" || step.status === "error"
+  );
+  const passedSteps = run.steps.filter((step) => step.status === "passed").length;
+  const inconclusiveSteps = run.steps.filter(
+    (step) => step.status === "warning" || step.status === "skipped"
+  ).length;
   const statusPayload = {
     trace_id: traceId,
     status: passed ? "completed" : "failed",
@@ -699,21 +850,16 @@ async function executeNativeCase(
     message: `engine=${engine}`,
     test_summary: {
       task_status: passed ? "completed" : "failed",
-      passed: passed ? run.steps.length : 0,
-      failed: passed ? 0 : Math.max(1, run.steps.filter((step) => step.status !== "passed").length),
-      inconclusive: 0,
+      passed: passed ? passedSteps : 0,
+      failed: passed ? 0 : Math.max(1, failedSteps.length),
+      inconclusive: inconclusiveSteps,
       unchecked: 0,
       synthesized: false,
-      failed_items:
-        failedStep === undefined
-          ? []
-          : [
-              {
-                item_text: failedStep.error ?? `step ${failedStep.index}`,
-                kind: engine,
-                evidence: failedStep.action
-              }
-            ]
+      failed_items: failedSteps.map((step) => ({
+        item_text: step.error ?? `step ${step.index}`,
+        kind: engine,
+        evidence: step.action
+      }))
     },
     start_time: startedAt / 1000,
     end_time: finishedAt / 1000
@@ -743,6 +889,13 @@ async function executeNativeCase(
     lockedAppPackage: context.lockedAppPackage
   });
 
+  const executionVerdict: SuiteExecutionVerdict = passed
+    ? run.softFailures > 0
+      ? "passed-with-warnings"
+      : "passed"
+    : run.status === "error"
+      ? "unverified"
+      : "failed";
   const result: SuiteCaseResult = {
     caseId: testCase.id,
     name: testCase.name,
@@ -750,6 +903,8 @@ async function executeNativeCase(
     ...(context.quarantined ? { quarantined: true } : {}),
     traceId,
     engine,
+    executionVerdict,
+    assertionFailures: { hard: run.hardFailures, soft: run.softFailures },
     error: passed ? null : (run.error ?? `native-${platform}-failed`),
     testSummary: status?.testSummary ?? null,
     scriptProvenance: testCase.scriptProvenance,
@@ -793,6 +948,10 @@ async function executeNativeCase(
     platform,
     engine,
     status: result.status,
+    executionVerdict: result.executionVerdict,
+    assertionFailures: result.assertionFailures,
+    observationErrors: run.observationErrors,
+    session: context.session ?? null,
     testSummary: result.testSummary,
     failure: result.failure,
     reset,
@@ -804,12 +963,19 @@ async function executeNativeCase(
       env: runtimeEnv(context.runtime),
       screenshots: (runtimeEnv(context.runtime).AOS_RUNNER_EVIDENCE_SCREENSHOTS ?? "1").trim() !== "0"
     }),
-    steps: run.steps.map((step) => ({
-      index: step.index,
-      action: step.action,
-      status: step.status,
-      ...(step.resolvedBy === undefined ? {} : { resolvedBy: step.resolvedBy })
-    }))
+    steps: run.steps.map((step) => {
+      const artifact = stepArtifacts.get(step.index);
+      return {
+        index: step.index,
+        action: step.action,
+        status: step.status,
+        ...(step.resolvedBy === undefined ? {} : { resolvedBy: step.resolvedBy }),
+        ...(step.severity === undefined ? {} : { severity: step.severity }),
+        ...(artifact?.screenshot === undefined ? {} : { screenshot: artifact.screenshot }),
+        ...(artifact?.axSummary === undefined ? {} : { axSummary: artifact.axSummary }),
+        ...(artifact?.axPath === undefined ? {} : { axPath: artifact.axPath })
+      };
+    })
   });
   await uploadCaseEvidence(context, testCase.id, traceId, !passed);
   return { result, submitted: true, submitError: null, terminal: true };
@@ -921,6 +1087,8 @@ async function executeCaseInner(
         ...(context.quarantined ? { quarantined: true } : {}),
         traceId: null,
         engine: "proxy",
+        executionVerdict: "unverified",
+        assertionFailures: { hard: 0, soft: 0 },
         error: message,
         testSummary: null,
         scriptProvenance: testCase.scriptProvenance,
@@ -963,6 +1131,8 @@ async function executeCaseInner(
         ...(context.quarantined ? { quarantined: true } : {}),
         traceId: null,
         engine: "proxy",
+        executionVerdict: "unverified",
+        assertionFailures: { hard: 0, soft: 0 },
         error: message,
         testSummary: null,
         scriptProvenance: testCase.scriptProvenance,
@@ -993,6 +1163,15 @@ async function executeCaseInner(
   const traceDir = runtime.traceDir(traceId);
   let aborted = false;
   let status = await runtime.traceStatus(traceId);
+  const pollTrace = async (): Promise<void> => {
+    if (context.onTracePoll === undefined) return;
+    try {
+      await context.onTracePoll({ traceId, status: status?.status ?? null });
+    } catch (error) {
+      logWarn(`trace 轮询回调失败：trace=${traceId} · ${errorMessage(error)}`);
+    }
+  };
+  await pollTrace();
   let terminalError =
     isTerminal(status?.status) === true
       ? null
@@ -1010,6 +1189,7 @@ async function executeCaseInner(
     }
     await sleep(context.pollIntervalMs);
     status = await runtime.traceStatus(traceId);
+    await pollTrace();
     if (!isTerminal(status?.status)) {
       terminalError = status?.error?.trim() || traceTerminalError(traceDir);
     }
@@ -1049,6 +1229,7 @@ async function executeCaseInner(
       endTimeMs: status?.endTimeMs ?? Date.now()
     } satisfies TaskStatus;
   }
+  await pollTrace();
   await runtime.syncTaskStatuses();
   await runtime.flushCrashScans();
 
@@ -1200,6 +1381,15 @@ async function executeCaseInner(
     caseStatus = "failed";
     forcedError = `检测到未处理的 API 错误：${unhandledApiErrors.map((entry) => entry.code).join("、")}`;
   }
+  const unresolvedAssertions = status?.testSummary?.adherence?.unresolved ?? 0;
+  const executionVerdict: SuiteExecutionVerdict =
+    caseStatus === "passed"
+      ? unresolvedAssertions > 0
+        ? "unverified"
+        : "passed"
+      : caseStatus === "failed"
+        ? "failed"
+        : "unverified";
   const caseResult: SuiteCaseResult = {
     caseId: testCase.id,
     name: testCase.name,
@@ -1207,6 +1397,8 @@ async function executeCaseInner(
     ...(context.quarantined ? { quarantined: true } : {}),
     traceId,
     engine: "proxy",
+    executionVerdict,
+    assertionFailures: { hard: 0, soft: 0 },
     error: forcedError ?? status?.error ?? (terminal ? null : "等待任务终态超时"),
     testSummary: status?.testSummary ?? null,
     scriptProvenance: testCase.scriptProvenance,
@@ -1249,6 +1441,9 @@ async function executeCaseInner(
     platform: iosTarget ? "ios" : "android",
     engine: iosTarget ? "ios-llm" : "proxy",
     status: caseResult.status,
+    executionVerdict: caseResult.executionVerdict,
+    assertionFailures: caseResult.assertionFailures,
+    session: context.session ?? null,
     testSummary: caseResult.testSummary,
     failure: caseResult.failure,
     reset,
@@ -1260,7 +1455,7 @@ async function executeCaseInner(
       env: runtimeEnv(context.runtime),
       screenshots: (runtimeEnv(context.runtime).AOS_RUNNER_EVIDENCE_SCREENSHOTS ?? "1").trim() !== "0"
     }),
-    steps: readProxyExecutionSteps(traceDir)
+    steps: readSafeTraceSteps(traceDir)
   });
   await uploadCaseEvidence(context, testCase.id, traceId, caseResult.status !== "passed");
   return { result: caseResult, submitted: true, submitError: null, terminal };
@@ -1281,6 +1476,8 @@ function dataLeaseFailure(
       status: "failed",
       traceId: null,
       engine: "proxy",
+      executionVerdict: "unverified",
+      assertionFailures: { hard: 0, soft: 0 },
       error: error.message,
       testSummary: null,
       scriptProvenance: testCase.scriptProvenance,

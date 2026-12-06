@@ -86,6 +86,25 @@ test("suite runner: Android 提交前剔除 iOS 脚本断言块，iOS 保留", a
   assert.ok(!taskDescForTarget(taskDesc, null).includes("【AOS-EXPECT】"), "无设备缺省按 Android 剔除");
 });
 
+test("suite runner: onTracePoll 只读轮询快照（Session 增量观察）", async () => {
+  const { run } = await setup({
+    cases: [caseEntry(1)],
+    statuses: { "trace-1": { status: "completed" } }
+  });
+  const events = [];
+  const report = await run({
+    deviceSerial: "emulator-5554",
+    onTracePoll: (event) => {
+      events.push(event);
+    }
+  });
+  assert.equal(report.ok, true);
+  assert.equal(report.warned, 0);
+  assert.ok(events.length > 0);
+  assert.equal(events[0].traceId, "trace-1");
+  assert.ok(events.some((event) => event.status === "completed"));
+});
+
 test("suite runner: Android app_path 只在套件开始安装一次，用例不再携带 app_path", async () => {
   const installs = [];
   const { proxy, run } = await setup({
