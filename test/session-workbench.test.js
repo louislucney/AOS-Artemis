@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import vm from "node:vm";
 
 import { MemoryStore } from "../dist/db/memory.js";
 import { handlePanelRequest } from "../dist/panel/web.js";
@@ -9,6 +10,258 @@ import { capabilitiesForEngine } from "../dist/figma/session-control.js";
 import { shouldHandleSessionShortcut } from "../dist/console/session-shortcuts.js";
 import { renderSessionWorkbench } from "../dist/console/session-page.js";
 import { baseConfig, makeTempDir } from "./helpers.js";
+
+function createFakeDom() {
+  const all = [];
+  const byId = new Map();
+  const documentListeners = new Map();
+
+  function matches(node, selector) {
+    const attr = /^([a-zA-Z0-9-]+)?\[([a-zA-Z0-9-]+)(?:="([^"]*)")?\]$/.exec(selector);
+    if (attr !== null) {
+      const tag = attr[1];
+      const name = attr[2];
+      const value = attr[3];
+      if (tag !== undefined && node.tagName !== tag.toUpperCase()) return false;
+      if (!Object.prototype.hasOwnProperty.call(node.attrs, name)) return false;
+      return value === undefined || String(node.attrs[name]) === value;
+    }
+    if (selector.startsWith("#")) return node.id === selector.slice(1);
+    return false;
+  }
+
+  function descendants(node) {
+    const out = [];
+    for (const child of node.children) {
+      if (child.nodeType === 3) continue;
+      out.push(child);
+      out.push(...descendants(child));
+    }
+    return out;
+  }
+
+  function unregisterTree(node) {
+    if (node.nodeType === 3) return;
+    const index = all.indexOf(node);
+    if (index >= 0) all.splice(index, 1);
+    if (node.id !== "" && byId.get(node.id) === node) byId.delete(node.id);
+    for (const child of node.children) unregisterTree(child);
+  }
+
+  function registerTree(node) {
+    if (node.nodeType === 3) return;
+    if (!all.includes(node)) all.push(node);
+    if (node.id !== "") byId.set(node.id, node);
+    for (const child of node.children) registerTree(child);
+  }
+
+  function makeElement(tag, attrs = {}) {
+    const listeners = new Map();
+    const node = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      attrs: { ...attrs },
+      children: [],
+      parentNode: null,
+      className: "",
+      hidden: false,
+      disabled: false,
+      checked: false,
+      isContentEditable: false,
+      _text: "",
+      get textContent() {
+        return this._text;
+      },
+      set textContent(value) {
+        this._text = String(value);
+        for (const child of [...this.children]) unregisterTree(child);
+        this.children = [];
+      },
+      get id() {
+        return this.attrs.id ?? "";
+      },
+      set id(value) {
+        this.attrs.id = String(value);
+        if (this.parentNode !== null) byId.set(this.attrs.id, this);
+      },
+      get name() {
+        return this.attrs.name ?? "";
+      },
+      set name(value) {
+        this.attrs.name = String(value);
+      },
+      get value() {
+        return this.attrs.value ?? "";
+      },
+      set value(value) {
+        this.attrs.value = String(value);
+      },
+      get type() {
+        return this.attrs.type ?? "";
+      },
+      set type(value) {
+        this.attrs.type = String(value);
+      },
+      setAttribute(name, value) {
+        this.attrs[name] = String(value);
+        if (name === "id") byId.set(String(value), this);
+      },
+      getAttribute(name) {
+        return Object.prototype.hasOwnProperty.call(this.attrs, name)
+          ? String(this.attrs[name])
+          : null;
+      },
+      appendChild(child) {
+        child.parentNode = this;
+        this.children.push(child);
+        registerTree(child);
+        return child;
+      },
+      removeChild(child) {
+        const index = this.children.indexOf(child);
+        if (index >= 0) {
+          this.children.splice(index, 1);
+          child.parentNode = null;
+          unregisterTree(child);
+        }
+        return child;
+      },
+      insertBefore(child, reference) {
+        const index = this.children.indexOf(reference);
+        child.parentNode = this;
+        if (index >= 0) this.children.splice(index, 0, child);
+        else this.children.push(child);
+        registerTree(child);
+        return child;
+      },
+      addEventListener(type, handler) {
+        const entries = listeners.get(type) ?? [];
+        entries.push(handler);
+        listeners.set(type, entries);
+      },
+      dispatchEvent(event) {
+        const payload = {
+          ...event,
+          currentTarget: this,
+          target: event.target ?? this,
+          defaultPrevented: false,
+          preventDefault() {
+            this.defaultPrevented = true;
+          }
+        };
+        for (const handler of listeners.get(payload.type) ?? []) handler(payload);
+        return !payload.defaultPrevented;
+      },
+      closest(selector) {
+        let current = this;
+        while (current !== null && current !== undefined) {
+          if (current.nodeType === 1 && matches(current, selector)) return current;
+          current = current.parentNode;
+        }
+        return null;
+      },
+      contains(node) {
+        let current = node;
+        while (current !== null && current !== undefined) {
+          if (current === this) return true;
+          current = current.parentNode;
+        }
+        return false;
+      },
+      querySelector(selector) {
+        return descendants(this).find((entry) => matches(entry, selector)) ?? null;
+      },
+      querySelectorAll(selector) {
+        return descendants(this).filter((entry) => matches(entry, selector));
+      },
+      focus() {
+        document.activeElement = this;
+      }
+    };
+    return node;
+  }
+
+  const body = makeElement("body");
+  const documentElement = makeElement("html");
+  const document = {
+    documentElement,
+    body,
+    hidden: false,
+    activeElement: body,
+    createElement(tag) {
+      return makeElement(tag);
+    },
+    createTextNode(text) {
+      return { nodeType: 3, textContent: String(text), parentNode: null };
+    },
+    getElementById(id) {
+      return byId.get(id) ?? null;
+    },
+    querySelector(selector) {
+      return descendants(body).find((entry) => matches(entry, selector)) ?? null;
+    },
+    querySelectorAll(selector) {
+      return descendants(body).filter((entry) => matches(entry, selector));
+    },
+    addEventListener(type, handler) {
+      const entries = documentListeners.get(type) ?? [];
+      entries.push(handler);
+      documentListeners.set(type, entries);
+    },
+    dispatchEvent(event) {
+      const payload = {
+        ...event,
+        currentTarget: document,
+        target: event.target ?? body,
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        }
+      };
+      for (const handler of documentListeners.get(payload.type) ?? []) handler(payload);
+      return !payload.defaultPrevented;
+    }
+  };
+  registerTree(body);
+  return { document, documentElement, body, makeElement, register: registerTree };
+}
+
+function inlineScripts(html) {
+  return [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((match) => match[1]);
+}
+
+function actionScript(html) {
+  return inlineScripts(html).find((code) => code.includes("var config=")) ?? null;
+}
+
+function pollScript(html) {
+  return /<script id="session-poll-script"[^>]*>([\s\S]*?)<\/script>/.exec(html)?.[1] ?? null;
+}
+
+function runScript(code, dom, overrides = {}) {
+  const context = {
+    document: dom.document,
+    window: {
+      matchMedia: () => ({ matches: false })
+    },
+    location: { search: "?project=%2Ftmp%2Fdemo&section=session&id=s1", reload: () => undefined },
+    fetch: () => Promise.reject(new Error("unexpected fetch")),
+    setInterval: () => 1,
+    clearInterval: () => undefined,
+    setTimeout,
+    clearTimeout,
+    console,
+    ...overrides
+  };
+  vm.createContext(context);
+  vm.runInContext(code, context);
+  return context;
+}
+
+async function flushAsync() {
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+}
 
 const STARTED = "2026-12-06T10:00:00.000Z";
 const FINISHED = "2026-12-06T10:00:05.000Z";
@@ -235,7 +488,8 @@ test("workbench: proxy 无 step 控制且标事后；native P0 只有完成后�
       domain: null,
       confidence: null,
       summary: "执行完成，但代理执行无法核对已声明断言",
-      reason: "代理断言不可解析"
+      reason: "代理断言不可解析",
+      evidence: []
     })
   });
   const proxyHarness = await makeHarness(proxy);
@@ -246,7 +500,12 @@ test("workbench: proxy 无 step 控制且标事后；native P0 只有完成后�
   assert.match(proxyPage.body, /事后步骤/);
   assert.match(proxyPage.body, /重跑该用例/);
   assert.ok(!proxyPage.body.includes("实时画面 (实时)"), "不得伪造实时画面");
-  assert.match(proxyPage.body, /尚未采集/);
+  assert.match(proxyPage.body, /data-evidence-missing="screenshot"/, "代理 case 时间线标记缺失截图");
+  assert.match(proxyPage.body, /data-evidence-missing="screenshot">截图：尚未采集/);
+  assert.match(proxyPage.body, /data-evidence-missing="session"/, "会话级证据缺失有显式标记");
+  assert.match(proxyPage.body, /data-case-evidence-missing/, "case 时间线显式标注缺失证据");
+  assert.ok(!proxyPage.body.includes("缺失时显示「尚未采集」"), "不靠静态文案冒充证据缺失");
+  assert.ok(!proxyPage.body.includes("未采集的截图显示「尚未采集」"));
 
   const native = detailFixture({ capabilities: capabilitiesForEngine("native", "p0") });
   const nativeHarness = await makeHarness(native);
@@ -256,6 +515,8 @@ test("workbench: proxy 无 step 控制且标事后；native P0 只有完成后�
   assert.ok(!nativePage.body.includes("重试当前步骤"));
   assert.match(nativePage.body, /重跑该用例/);
   assertNoIllegalStepControls(nativePage.body);
+  assert.match(nativePage.body, /data-evidence-missing="screenshot"/, "native 步骤缺失截图显式标记");
+  assert.ok(!nativePage.body.includes('data-evidence-missing="session"'), "有证据时不伪造会话级缺失");
 
   const ios = detailFixture({
     capabilities: capabilitiesForEngine("ios-llm", "p0"),
@@ -488,15 +749,249 @@ test("workbench: 有损启动必须内联勾选损失代码，轮询只在 runni
   );
   assert.ok(pollMatch, "轮询脚本单独存在");
   assert.ok(!pollMatch[1].includes("location.reload"), "轮询不得整页刷新");
+  assert.match(pollMatch[1], /stopPolling\(status==="completed"\|\|status==="cancelled"\|\|status==="error"\)/, "仅终态显示结束");
+  assert.match(pollMatch[1], /已暂停：轮询停止/, "暂停不冒充结束");
   assert.match(runningPage.body, /timeline\.addEventListener\("keydown"/, "时间线快捷键接线");
-  assert.match(runningPage.body, /config\.capabilities\.takeover/, "设备接管守卫");
+  assert.match(runningPage.body, /"takeoverActive":false/, "实际接管状态独立于能力位");
+  assert.match(runningPage.body, /var sessionShortcutAction=function sessionShortcutAction/, "内联快捷键复用纯决策函数");
+  assert.match(runningPage.body, /sessionShortcutAction\(\{key:e\.key/, "处理器调用同一决策函数");
+  assert.ok(!runningPage.body.includes("config.capabilities.takeover"), "不使用能力位冒充接管状态");
   assert.match(runningPage.body, /navPending/, "g 导航前缀不冲突");
-  assert.match(runningPage.body, /e\.key===" "/, "Space 仅按能力处理");
+  assert.match(runningPage.body, /key:e\.key/, "处理器把按键交给纯决策函数");
+  assert.match(runningPage.body, /input\.key === " "/, "Space 判定在共享函数内");
+  assert.match(runningPage.body, /takeoverActive:config\.takeoverActive===true/);
 
   const completed = detailFixture({ status: "completed" });
   const completedHarness = await makeHarness(completed);
   const completedPage = await handlePanelRequest(completedHarness.pageUrl(), completedHarness.deps);
   assert.ok(!completedPage.body.includes("/panel.json"), "结束后停止轮询");
+
+  const pausedHarness = await makeHarness(detailFixture({ status: "paused" }));
+  const pausedPage = await handlePanelRequest(pausedHarness.pageUrl(), pausedHarness.deps);
+  assert.ok(!pausedPage.body.includes("/panel.json"), "暂停不轮询");
+  assert.match(pausedPage.body, /已暂停/);
+  assert.ok(!pausedPage.body.includes("会话已结束"), "暂停不冒充结束");
+});
+
+test("workbench: running 轮询更新徽章/当前步骤/耗时（VM）", async () => {
+  const detail = detailFixture({ status: "running", plan: planFixture() });
+  const html = renderSessionWorkbench({ rootPath: "/tmp/demo", rootLabel: "demo", detail });
+  assert.match(html, /data-step-badge data-step-status="pending"/);
+  assert.match(html, /data-step-current hidden>当前步骤/);
+  assert.match(html, /data-step-duration/);
+  const poll = pollScript(html);
+  assert.ok(poll, "running 页面包含轮询脚本");
+  assert.match(poll, /\[data-step-badge\]/);
+  assert.match(poll, /badge\.textContent/);
+  assert.match(poll, /badge\.className/);
+  assert.match(poll, /\[data-step-current\]/);
+  assert.match(poll, /\[data-step-duration\]/);
+
+  const dom = createFakeDom();
+  const timeline = dom.makeElement("ol", { id: "session-timeline" });
+  dom.body.appendChild(timeline);
+  const step = (id, index) => {
+    const item = dom.makeElement("li", {
+      "data-timeline-step": "",
+      "data-step-id": id,
+      "data-step-index": index,
+      "data-step-status": "pending"
+    });
+    const badge = dom.makeElement("span", {
+      "data-step-badge": "",
+      "data-step-status": "pending"
+    });
+    badge.textContent = "未执行";
+    badge.className = "c-badge";
+    const current = dom.makeElement("strong", { "data-step-current": "" });
+    current.hidden = true;
+    const duration = dom.makeElement("span", { "data-step-duration": "" });
+    duration.textContent = "耗时未采集";
+    item.appendChild(badge);
+    item.appendChild(current);
+    item.appendChild(duration);
+    timeline.appendChild(item);
+    return item;
+  };
+  const first = step("s1", "0");
+  const second = step("s2", "1");
+  const statusStat = dom.makeElement("div", { "data-session-stat": "status" });
+  dom.body.appendChild(statusStat);
+  const attemptsStat = dom.makeElement("div", { "data-session-stat": "attempts" });
+  dom.body.appendChild(attemptsStat);
+  let tick = null;
+  const fetch = async () => ({
+    ok: true,
+    json: async () => ({
+      view: "session",
+      session: { status: "running" },
+      attempts: [{ steps: [{ stepId: "s1", index: 0, status: "passed" }] }]
+    })
+  });
+  runScript(poll, dom, {
+    fetch,
+    setInterval: (handler) => {
+      tick = handler;
+      return 1;
+    }
+  });
+  assert.equal(typeof tick, "function");
+  tick();
+  await flushAsync();
+  const firstBadge = first.querySelector("[data-step-badge]");
+  assert.equal(firstBadge.textContent, "通过");
+  assert.match(firstBadge.className, /c-badge-success/);
+  assert.equal(firstBadge.getAttribute("data-step-status"), "passed");
+  assert.equal(first.querySelector("[data-step-current]").hidden, true);
+  assert.equal(second.querySelector("[data-step-current]").hidden, false);
+  assert.equal(second.querySelector("[data-step-duration]").textContent, "进行中");
+  assert.equal(statusStat.textContent, "执行中");
+  assert.equal(dom.documentElement.getAttribute("data-session-status"), "running");
+});
+
+test("workbench: 首次有损 start 409 内联生成勾选并允许重试（VM）", async () => {
+  const detail = detailFixture({
+    status: "ready",
+    capabilities: capabilitiesForEngine("proxy", "p0"),
+    warnings: []
+  });
+  const html = renderSessionWorkbench({ rootPath: "/tmp/demo", rootLabel: "demo", detail });
+  const script = actionScript(html);
+  assert.ok(script, "含操作脚本");
+  assert.ok(
+    !html.includes('<input type="checkbox" name="acceptedLossCode"'),
+    "初始没有已知损失时不预先渲染勾选控件"
+  );
+
+  const dom = createFakeDom();
+  const status = dom.makeElement("p", { id: "session-action-status" });
+  dom.body.appendChild(status);
+  const area = dom.makeElement("fieldset", { id: "session-loss-area" });
+  dom.body.appendChild(area);
+  const start = dom.makeElement("button", { "data-session-start": "" });
+  dom.body.appendChild(start);
+  const calls = [];
+  let reloads = 0;
+  const fetch = async (_url, options) => {
+    calls.push(JSON.parse(options.body));
+    if (calls.length === 1) {
+      return {
+        ok: false,
+        status: 409,
+        json: async () => ({
+          ok: false,
+          code: "accepted_loss_required",
+          error: "accepted-loss-required:loss-a,loss-b",
+          lossCodes: ["loss-a", "loss-b"]
+        })
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  runScript(script, dom, {
+    fetch,
+    location: { search: "", reload: () => (reloads += 1) }
+  });
+  assert.equal(dom.document.querySelectorAll('input[name="acceptedLossCode"]').length, 0);
+  dom.document.dispatchEvent({ type: "click", target: start });
+  await flushAsync();
+  const boxes = dom.document.querySelectorAll('input[name="acceptedLossCode"]');
+  assert.deepEqual(
+    boxes.map((box) => box.value),
+    ["loss-a", "loss-b"],
+    "服务端 409 的 lossCodes 立即渲染为勾选项"
+  );
+  assert.equal(start.disabled, true, "未勾选前禁止重试");
+  for (const box of boxes) {
+    box.checked = true;
+    dom.document.dispatchEvent({ type: "change", target: box });
+  }
+  assert.equal(start.disabled, false, "全部勾选后可重新开始");
+  dom.document.dispatchEvent({ type: "click", target: start });
+  await flushAsync();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1].acceptedLossCodes, ["loss-a", "loss-b"]);
+  assert.equal(reloads, 1);
+});
+
+test("workbench: 内联快捷键处理器与纯决策共享守卫（VM）", async () => {
+  const detail = detailFixture({ status: "completed" });
+  const html = renderSessionWorkbench({ rootPath: "/tmp/demo", rootLabel: "demo", detail });
+  const script = actionScript(html);
+  assert.ok(script);
+  assert.match(script, /var sessionShortcutAction=function sessionShortcutAction/);
+  assert.match(script, /sessionShortcutAction\(\{key:e\.key/);
+  assert.match(html, /"takeoverActive":false/);
+  assert.ok(!script.includes("config.capabilities.takeover"));
+
+  const dom = createFakeDom();
+  const timeline = dom.makeElement("ol", { id: "session-timeline", tabindex: "0" });
+  dom.body.appendChild(timeline);
+  const status = dom.makeElement("p", { id: "session-action-status" });
+  dom.body.appendChild(status);
+  dom.documentElement.setAttribute("data-session-status", "completed");
+  let reloads = 0;
+  const calls = [];
+  const fetch = async (_url, options) => {
+    calls.push(JSON.parse(options.body));
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  runScript(script, dom, {
+    fetch,
+    location: { search: "", reload: () => (reloads += 1) }
+  });
+
+  dom.document.activeElement = dom.body;
+  timeline.dispatchEvent({ type: "keydown", key: "r" });
+  await flushAsync();
+  assert.equal(calls.length, 0, "时间线未聚焦不拦截");
+
+  const input = dom.makeElement("input");
+  dom.body.appendChild(input);
+  dom.document.activeElement = input;
+  timeline.dispatchEvent({ type: "keydown", key: "r" });
+  await flushAsync();
+  assert.equal(calls.length, 0, "输入框内 R 不拦截");
+
+  const button = dom.makeElement("button");
+  dom.body.appendChild(button);
+  dom.document.activeElement = button;
+  timeline.dispatchEvent({ type: "keydown", key: " " });
+  await flushAsync();
+  assert.equal(calls.length, 0, "按钮原生 Space 不拦截");
+
+  const editable = dom.makeElement("div");
+  editable.isContentEditable = true;
+  dom.body.appendChild(editable);
+  dom.document.activeElement = editable;
+  timeline.dispatchEvent({ type: "keydown", key: "r" });
+  await flushAsync();
+  assert.equal(calls.length, 0, "contenteditable 不拦截");
+
+  dom.document.activeElement = timeline;
+  timeline.dispatchEvent({ type: "keydown", key: "r" });
+  await flushAsync();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].command, { kind: "retry-case" });
+  assert.equal(reloads, 1);
+});
+
+test("workbench: 证据索引兼容 0/1 基（index=1 指向第二步骤）", () => {
+  const detail = detailFixture({
+    status: "completed",
+    triage: triageFixture({
+      evidence: [
+        {
+          kind: "screenshot",
+          label: "步骤截图",
+          path: ".artemis/traces/one-based.png",
+          index: 1
+        }
+      ]
+    })
+  });
+  const html = renderSessionWorkbench({ rootPath: "/tmp/demo", rootLabel: "demo", detail });
+  assert.match(html, /one-based\.png/);
 });
 
 test("workbench: 时间线/证据/Triage 不伪造采集且全量转义", async () => {
@@ -541,7 +1036,8 @@ test("workbench: 时间线/证据/Triage 不伪造采集且全量转义", async 
   assert.ok(!page.body.includes(`<script>alert("triage")</script>`));
   assert.match(page.body, /&lt;script&gt;alert\(&quot;triage&quot;\)&lt;\/script&gt;/);
   assert.ok(!page.body.includes(secret), "事件 payload 不回显");
-  assert.match(page.body, /尚未采集/);
+  assert.match(page.body, /data-evidence-missing="screenshot"/);
+  assert.match(page.body, /data-evidence-missing="screenshot">截图：尚未采集/);
   assert.match(page.body, /s3\.png/);
   assert.match(page.body, /s4\.png/, "原始 step 事件里的截图也作为证据");
   assert.match(page.body, /首页标题/, "axSummary 作为 AX 证据");
@@ -638,6 +1134,8 @@ test("workbench: 只读角色不渲染写控件（viewer）", () => {
   assert.ok(!html.includes("data-session-plan-editor"));
   assert.ok(!html.includes("data-session-command"));
   assert.ok(!html.includes("data-session-resolve-precondition"));
+  assert.ok(!html.includes('id="session-loss-area"'), "viewer 无损失勾选区");
+  assert.ok(!html.includes('name="acceptedLossCode"'), "viewer 无损失勾选控件");
 });
 
 test("workbench: 四种能力 profile × 状态均无非法按钮且内联脚本可解析", () => {

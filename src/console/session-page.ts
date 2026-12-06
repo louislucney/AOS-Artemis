@@ -21,6 +21,7 @@ import {
   type ConsoleShellInput
 } from "./shell.js";
 import {
+  sessionShortcutAction,
   sessionShortcutHints,
   type SessionShortcutCapabilities
 } from "./session-shortcuts.js";
@@ -317,6 +318,18 @@ function evidenceKey(link: SessionTriageLink): string | null {
   return null;
 }
 
+function indexedEntry<T>(
+  map: ReadonlyMap<string, T>,
+  step: PlanStep,
+  position: number
+): T | undefined {
+  return (
+    map.get(step.id) ??
+    map.get(`#${String(position)}`) ??
+    map.get(`#${String(position + 1)}`)
+  );
+}
+
 function buildEvidenceIndex(triage: SessionTriage | null): EvidenceIndex {
   const screenshots = new Map<string, SessionTriageLink>();
   const ax = new Map<string, SessionTriageLink>();
@@ -333,14 +346,11 @@ function linkForStep(index: EvidenceIndex, step: PlanStep, position: number): {
   screenshot?: SessionTriageLink;
   ax?: SessionTriageLink;
 } {
-  const key = step.id;
+  const screenshot = indexedEntry(index.screenshots, step, position);
+  const ax = indexedEntry(index.ax, step, position);
   return {
-    ...(index.screenshots.get(key) === undefined && index.screenshots.get(`#${String(position)}`) === undefined
-      ? {}
-      : { screenshot: index.screenshots.get(key) ?? index.screenshots.get(`#${String(position)}`)! }),
-    ...(index.ax.get(key) === undefined && index.ax.get(`#${String(position)}`) === undefined
-      ? {}
-      : { ax: index.ax.get(key) ?? index.ax.get(`#${String(position)}`)! })
+    ...(screenshot === undefined ? {} : { screenshot }),
+    ...(ax === undefined ? {} : { ax })
   };
 }
 
@@ -378,14 +388,39 @@ function evidenceLabel(kind: string): string {
   return labels[kind] ?? kind;
 }
 
+function missingEvidence(
+  kind: "screenshot" | "ax" | "trace" | "session",
+  label: string
+): string {
+  return `<span data-evidence-missing="${kind}">${escapeHtml(label)}：尚未采集</span>`;
+}
+
+function stepBadge(status: SessionStepStatus | null): string {
+  const tone = stepStatusTone(status);
+  const toneClass = tone === "neutral" ? "" : ` c-badge-${tone}`;
+  const state = status ?? "pending";
+  return `<span class="c-badge${toneClass}" data-step-badge data-step-status="${escapeHtml(
+    state
+  )}">${escapeHtml(stepStatusLabel(status))}</span>`;
+}
+
 function renderEvidence(
   links: readonly SessionTriageLink[],
   rootPath: string,
   hostId: string | null
 ): string {
   if (links.length === 0) {
-    return '<p class="empty">尚无证据（运行后采集截图 / AX / 轨迹）</p>';
+    return `<p class="empty" data-evidence-missing="session">尚无证据：${missingEvidence(
+      "screenshot",
+      "截图"
+    )} · ${missingEvidence("ax", "AX")} · ${missingEvidence("trace", "轨迹")}</p>`;
   }
+  const present = new Set(links.map((link) => link.kind));
+  const missing = [
+    present.has("screenshot") ? "" : missingEvidence("screenshot", "截图"),
+    present.has("ax") ? "" : missingEvidence("ax", "AX"),
+    present.has("trace") ? "" : missingEvidence("trace", "轨迹")
+  ].filter((part) => part !== "");
   return `<ul>${links
     .map((link) => {
       const label = `${escapeHtml(evidenceLabel(link.kind))} · ${escapeHtml(link.label)}`;
@@ -398,7 +433,7 @@ function renderEvidence(
           : `<a href="${escapeHtml(href)}"><code>${escapeHtml(link.path)}</code></a>`
       }</li>`;
     })
-    .join("")}</ul>`;
+    .join("")}</ul>${missing.length === 0 ? "" : `<p class="muted">${missing.join(" · ")}</p>`}`;
 }
 
 function preconditionView(detail: SessionExport): {
@@ -612,7 +647,7 @@ export function renderSessionWorkbench(input: SessionWorkbenchData | SessionExpo
         body: [
           `<p><strong>${escapeHtml(session.platform)}</strong> · 设备 <code>${escapeHtml(session.deviceSerial)}</code></p>`,
           `<p class="muted">观察：${escapeHtml(observationLabel(capabilities.observation))} · 接管：${escapeHtml(yesNo(capabilities.takeover))}</p>`,
-          '<p class="muted">面板不伪造实时设备画面；证据只来自执行采集，缺失时显示「尚未采集」。</p>',
+          '<p class="muted">面板不伪造实时设备画面；证据只来自执行采集。</p>',
           capabilities.observation === "case"
             ? '<p><strong>代理执行：</strong>步骤、截图与 AX 均为事后采集，不是实时事件。</p>'
             : "",
@@ -625,7 +660,7 @@ export function renderSessionWorkbench(input: SessionWorkbenchData | SessionExpo
         subtitle:
           capabilities.observation === "case"
             ? "代理执行只显示用例状态；步骤证据在运行结束后采集（事后步骤）。"
-            : "时间线聚焦时可用键盘干预；未采集的截图显示「尚未采集」。",
+            : "时间线聚焦时可用键盘干预；证据缺失会在对应步骤显式标注。",
         body: [
           `<p class="muted" id="session-live-note" role="status">${
             session.status === "running"
@@ -633,7 +668,9 @@ export function renderSessionWorkbench(input: SessionWorkbenchData | SessionExpo
               : "会话未运行：不启用自动轮询。"
           }</p>`,
           `<p class="muted"><span id="session-live-updated"></span></p>`,
-          `<p class="muted" id="session-live-end" hidden>会话已结束，<a href="">刷新查看完整结果</a></p>`,
+          session.status === "running"
+            ? `<p class="muted" id="session-live-end" hidden>会话已结束，<a href="">刷新查看完整结果</a></p>`
+            : "",
           timeline,
           `<p class="muted">点击时间线后按 <span class="c-kbd">?</span> 查看总帮助；${
             hints.length === 0
@@ -704,23 +741,21 @@ function renderTimeline(
   const current = currentStepPosition(detail, attempt);
   const items = plan.steps.map((step, position) => {
     const result = attemptStepFor(attempt, step, position);
-    const observed =
-      eventEvidence.get(step.id) ??
-      eventEvidence.get(`#${String(position)}`) ??
-      eventEvidence.get(`#${String(position + 1)}`);
+    const observed = indexedEntry(eventEvidence, step, position);
     const status = result?.status ?? observed?.status ?? null;
-    const timing =
-      timings.get(step.id) ?? timings.get(`#${String(position)}`) ?? timings.get(`#${String(position + 1)}`);
+    const timing = indexedEntry(timings, step, position);
     const links = linkForStep(evidence, step, position);
     const screenshotPath = links.screenshot?.path ?? observed?.screenshotPath;
     const screenshotHref =
       screenshotPath === undefined ? null : artifactHref(rootPath, screenshotPath, hostId);
     const screenshot =
       screenshotPath === undefined
-        ? "尚未采集"
-        : screenshotHref === null
-          ? `<code>${escapeHtml(path.basename(screenshotPath))}</code>`
-          : `<a href="${escapeHtml(screenshotHref)}"><code>${escapeHtml(path.basename(screenshotPath))}</code></a>`;
+        ? missingEvidence("screenshot", "截图")
+        : `截图：${
+            screenshotHref === null
+              ? `<code>${escapeHtml(path.basename(screenshotPath))}</code>`
+              : `<a href="${escapeHtml(screenshotHref)}"><code>${escapeHtml(path.basename(screenshotPath))}</code></a>`
+          }`;
     const axPath = links.ax?.path ?? observed?.axPath;
     const axHref = axPath === undefined ? null : artifactHref(rootPath, axPath, hostId);
     const axLabel =
@@ -729,20 +764,22 @@ function renderTimeline(
     const ax =
       axPath === undefined
         ? axLabel === undefined
-          ? "尚未采集"
-          : escapeHtml(axLabel)
-        : axHref === null
-          ? `<code>${escapeHtml(path.basename(axPath))}</code>`
-          : `<a href="${escapeHtml(axHref)}"><code>${escapeHtml(path.basename(axPath))}</code></a>`;
+          ? missingEvidence("ax", "AX")
+          : `AX：${escapeHtml(axLabel.replace(/^AX：/, ""))}`
+        : `AX：${
+            axHref === null
+              ? `<code>${escapeHtml(path.basename(axPath))}</code>`
+              : `<a href="${escapeHtml(axHref)}"><code>${escapeHtml(path.basename(axPath))}</code></a>`
+          }`;
     const duration = stepDuration(timing, attempt, detail, now);
     return [
       `<li data-timeline-step data-step-id="${escapeHtml(step.id)}" data-step-index="${String(position)}" data-step-status="${escapeHtml(status ?? "pending")}">`,
-      `<p>${cBadge({ label: stepStatusLabel(status), tone: stepStatusTone(status) })} `,
+      `<p>${stepBadge(status)} `,
       `<strong>Step ${String(position + 1)}</strong> <code>${escapeHtml(step.id)}</code>`,
-      current === position ? ' <strong data-step-current>当前步骤</strong>' : "",
-      ` <span class="muted">${escapeHtml(step.kind)} · ${escapeHtml(duration)}</span></p>`,
+      `<strong data-step-current${current === position ? "" : " hidden"}>当前步骤</strong> `,
+      `<span class="muted">${escapeHtml(step.kind)} · <span data-step-duration>${escapeHtml(duration)}</span></span></p>`,
       `<p>${escapeHtml(stepText(step))}</p>`,
-      `<p class="muted">截图：${screenshot} · AX：${ax}</p>`,
+      `<p class="muted">${screenshot} · ${ax}</p>`,
       "</li>"
     ].join("");
   });
@@ -771,7 +808,14 @@ function renderCaseTimeline(
       tone: event.type === "case.start" ? "accent" : status === "failed" ? "error" : "success"
     })} <strong>用例 <code>${escapeHtml(caseId)}</code></strong>${escapeHtml(progress)} <span class="muted">${escapeHtml(event.at)}</span></p></li>`;
   });
-  const trace = detail.triage?.evidence.find((link) => link.kind === "trace") ?? undefined;
+  const evidence = detail.triage?.evidence ?? [];
+  const present = new Set(evidence.map((link) => link.kind));
+  const trace = evidence.find((link) => link.kind === "trace") ?? undefined;
+  const missing = [
+    present.has("screenshot") ? "" : missingEvidence("screenshot", "截图"),
+    present.has("ax") ? "" : missingEvidence("ax", "AX"),
+    trace === undefined ? missingEvidence("trace", "轨迹") : ""
+  ].filter((part) => part !== "");
   const note =
     capabilities.observation === "case"
       ? `<p class="muted">事后步骤：代理执行不提供实时步骤事件；运行结束后用轨迹查看步骤与截图。</p>`
@@ -779,6 +823,7 @@ function renderCaseTimeline(
   return [
     `<div id="session-timeline" tabindex="0" aria-label="用例时间线">${note}`,
     items.length === 0 ? '<p class="empty">尚无用例事件</p>' : `<ol>${items.join("")}</ol>`,
+    missing.length === 0 ? "" : `<p class="muted" data-case-evidence-missing>${missing.join(" · ")}</p>`,
     trace === undefined
       ? ""
       : `<p class="muted">执行轨迹：<code>${escapeHtml(trace.path ?? trace.label)}</code></p>`,
@@ -951,25 +996,23 @@ function renderControlCard(
       parts.push(
         `<p>计划 r${String(revision)} · 就绪后可开始执行。开始会创建真实运行并写入审计。</p>`
       );
-      if (lossCodes.length > 0) {
-        parts.push(
-          '<fieldset><legend>执行损失（必须逐项勾选后才能开始）</legend>',
-          ...lossCodes.map(
-            (code) =>
-              `<label class="c-form-check"><input type="checkbox" name="acceptedLossCode" value="${escapeHtml(code)}"> 接受损失 <code>${escapeHtml(code)}</code></label>`
-          ),
-          '<p class="muted" id="session-loss-note" role="status">需勾选全部损失后才能开始</p>',
-          "</fieldset>"
-        );
-      } else {
-        parts.push('<p class="muted">无执行损失需要接受。</p>');
-      }
       if (actionsEnabled) {
+        parts.push(
+          `<fieldset id="session-loss-area">${
+            lossCodes.length > 0
+              ? `<legend>执行损失（必须逐项勾选后才能开始）</legend>${lossCodes
+                  .map((code) => lossCheckbox(code))
+                  .join("")}<p class="muted" id="session-loss-note" role="status">需勾选全部损失后才能开始</p>`
+              : '<legend>执行损失</legend><p class="muted">未预见执行损失；如服务端在开始时返回损失，会在此列出并需要逐项确认。</p>'
+          }</fieldset>`
+        );
         parts.push(
           `<p class="c-form-actions"><button class="c-button c-button-primary" type="button" data-session-start${
             lossCodes.length > 0 ? " disabled" : ""
           }>开始执行</button> <span class="muted">需真实设备与运行环境</span></p>`
         );
+      } else {
+        parts.push('<p class="muted">只读角色：不能接受执行损失或开始执行。</p>');
       }
     }
   } else if (session.status === "planning") {
@@ -1111,6 +1154,12 @@ function renderEvents(events: readonly SessionEvent[]): string {
   });
 }
 
+function lossCheckbox(code: string): string {
+  return `<label class="c-form-check"><input type="checkbox" name="acceptedLossCode" value="${escapeHtml(
+    code
+  )}"> 接受损失 <code>${escapeHtml(code)}</code></label>`;
+}
+
 function sessionLossText(warnings: readonly string[], lossCodes: readonly string[]): string {
   if (lossCodes.length === 0 && warnings.length === 0) {
     return '<p class="empty">无损失与警告</p>';
@@ -1176,22 +1225,29 @@ function renderActionScript(
     status: session.status,
     currentStepId,
     actionsEnabled,
+    takeoverActive: false,
     capabilities: {
       pause: detail.capabilities.pause,
       resume: detail.capabilities.resume,
       retryStep: detail.capabilities.retryStep,
       retryCase: detail.capabilities.retryCase,
-      takeover: detail.capabilities.takeover,
       skip: false
     },
     lossCodes,
     attemptId: attempt?.attemptId ?? null
   };
+  const startPrelude = canStart
+    ? `var lossInputs=function(){return Array.prototype.slice.call(document.querySelectorAll('input[name="acceptedLossCode"]'));};
+function showLosses(codes){var area=document.getElementById("session-loss-area");if(!area)return;area.textContent="";var legend=document.createElement("legend");legend.textContent="执行损失（必须逐项勾选后才能开始）";area.appendChild(legend);var seen={};for(var c=0;c<codes.length;c+=1){var code=String(codes[c]||"").trim();if(code===""||seen[code])continue;seen[code]=true;var label=document.createElement("label");label.className="c-form-check";var input=document.createElement("input");input.type="checkbox";input.name="acceptedLossCode";input.value=code;label.appendChild(input);label.appendChild(document.createTextNode(" 接受损失 "));var codeEl=document.createElement("code");codeEl.textContent=code;label.appendChild(codeEl);area.appendChild(label);}var note=document.createElement("p");note.className="muted";note.id="session-loss-note";note.setAttribute("role","status");area.appendChild(note);syncLosses();}
+function syncLosses(){var start=document.querySelector("[data-session-start]");if(!start)return;var boxes=lossInputs();var missing=0;for(var i=0;i<boxes.length;i+=1){if(!boxes[i].checked)missing+=1;}start.disabled=missing>0;var note=document.getElementById("session-loss-note");if(note)note.textContent=boxes.length===0?"未预见执行损失":missing>0?"需勾选全部损失后才能开始":"已接受全部损失，可以开始";}
+function startSession(button){var boxes=lossInputs();var accepted=[];for(var i=0;i<boxes.length;i+=1){if(boxes[i].checked)accepted.push(boxes[i].value);}if(boxes.length>0&&accepted.length!==boxes.length){say(actionStatus,"请先勾选全部损失",false);return;}button.disabled=true;var startBody={action:"start",commandId:commandId("start"),expectedPlanRevision:config.revision};if(accepted.length>0)startBody.acceptedLossCodes=accepted;post(startBody).then(function(res){if(!res.ok||res.j.ok===false){var j=res.j||{};if(j.code==="accepted_loss_required"){var codes=Array.isArray(j.lossCodes)?j.lossCodes:[];if(codes.length===0&&typeof j.error==="string"&&j.error.indexOf(":")>=0){codes=j.error.slice(j.error.indexOf(":")+1).split(",");}codes=codes.map(function(code){return String(code).trim();}).filter(function(code){return code!=="";});if(codes.length>0){showLosses(codes);button.disabled=true;say(actionStatus,"开始前需接受执行损失；已列出，请逐项勾选后重试",false);return;}}button.disabled=false;say(actionStatus,failureMessage(res),false);return;}if(window.aosFlash)window.aosFlash("已开始执行 · 已写入审计");location.reload();}).catch(function(err){button.disabled=false;say(actionStatus,"请求失败："+(err&&err.message?err.message:err),false);});}
+document.addEventListener("change",function(e){if(e.target&&e.target.name==="acceptedLossCode")syncLosses();});
+syncLosses();
+`
+    : "";
   const startBranch = canStart
     ? `var start=target?target.closest("[data-session-start]"):null;
-if(start){var boxes=document.querySelectorAll('input[name="acceptedLossCode"]');var accepted=[];for(var i=0;i<boxes.length;i+=1){if(boxes[i].checked)accepted.push(boxes[i].value);}if(boxes.length>0&&accepted.length!==boxes.length){say(actionStatus,"请先勾选全部损失",false);return;}var startBody={action:"start",commandId:commandId("start"),expectedPlanRevision:config.revision};${
-        lossCodes.length > 0 ? "if(boxes.length>0)startBody.acceptedLossCodes=accepted;" : ""
-      }postAction(startBody,"已开始执行",start);return;}
+if(start){startSession(start);return;}
 `
     : "";
   const commandBranch = commandAvailable
@@ -1226,34 +1282,19 @@ var planForm=document.getElementById("session-plan-form");
 if(planForm){planForm.addEventListener("submit",function(e){e.preventDefault();var statusEl=document.getElementById("session-plan-status");var rows=planForm.querySelectorAll("[data-plan-step]");var steps=[];for(var i=0;i<rows.length;i+=1){var row=rows[i];var id=row.getAttribute("data-step-id")||"";var kind=row.getAttribute("data-step-kind")||"action";var jsonArea=row.querySelector("[data-step-json]");var textArea=row.querySelector("[data-step-text]");var parsed=null;if(jsonArea&&jsonArea.value.trim()!==""){try{parsed=JSON.parse(jsonArea.value);}catch(err){say(statusEl,"JSON 解析失败："+(err&&err.message?err.message:err),false);return;}}if(parsed===null||typeof parsed!=="object")parsed={};parsed.id=id;parsed.kind=kind;if(kind==="action"){var text=textArea&&textArea.value.trim()!==""?textArea.value.trim():"";parsed.action=parsed.action&&typeof parsed.action==="object"?parsed.action:{};if(text!=="")parsed.action.instruction=text;if(!parsed.action.instruction){say(statusEl,"Step "+(i+1)+" 缺少 action 指令",false);return;}if(typeof parsed.confidence!=="number")parsed.confidence=1;}else if(kind==="manual"){var manual=textArea&&textArea.value.trim()!==""?textArea.value.trim():"";if(manual!=="")parsed.instruction=manual;if(!parsed.instruction){say(statusEl,"Step "+(i+1)+" 缺少 manual 指令",false);return;}}steps.push(parsed);}if(steps.length===0){say(statusEl,"计划至少需要一个步骤",false);return;}postAction({action:"update-plan",expectedRevision:config.revision,steps:steps},"计划已保存",planForm.querySelector('button[type="submit"]'));});}
 `
     : "";
-  const lossSync =
-    canStart && lossCodes.length > 0
-      ? `var lossBoxes=document.querySelectorAll('input[name="acceptedLossCode"]');
-function syncLosses(){var start=document.querySelector("[data-session-start]");if(!start)return;var missing=0;for(var i=0;i<lossBoxes.length;i+=1){if(!lossBoxes[i].checked)missing+=1;}start.disabled=missing>0;var note=document.getElementById("session-loss-note");if(note)note.textContent=missing>0?"需勾选全部损失后才能开始":"已接受全部损失，可以开始";}
-for(var b=0;b<lossBoxes.length;b+=1){lossBoxes[b].addEventListener("change",syncLosses);}
-syncLosses();
-`
-      : "";
+  const shortcutFunction = sessionShortcutAction
+    .toString()
+    .replace(/<\/script/gi, "<\\/script");
   const shortcut = `var timeline=document.getElementById("session-timeline");
+var sessionShortcutAction=${shortcutFunction};
 var navPending=false;var navTimer=null;
 document.addEventListener("keydown",function(e){if(e.metaKey||e.ctrlKey||e.altKey)return;if(e.key==="g"){navPending=true;clearTimeout(navTimer);navTimer=setTimeout(function(){navPending=false;},1200);return;}if(navPending){clearTimeout(navTimer);setTimeout(function(){navPending=false;},0);}},true);
 if(timeline){timeline.addEventListener("keydown",function(e){
 if(navPending)return;
-if(e.metaKey||e.ctrlKey||e.altKey)return;
-if(e.isComposing||e.keyCode===229)return;
-if(config.capabilities.takeover)return;
 if(!config.actionsEnabled)return;
 var active=document.activeElement;
-var tag=active&&active.tagName?String(active.tagName).toUpperCase():"";
-if(tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT"||tag==="OPTION"||tag==="BUTTON"||tag==="A"||tag==="SUMMARY"||(active&&active.isContentEditable===true))return;
-var focused=active===timeline||timeline.contains(active);
-if(!focused)return;
 var state=document.documentElement.getAttribute("data-session-status")||config.status;
-var terminal=state==="completed"||state==="cancelled"||state==="error";
-var action=null;
-if((e.key===" "||e.key==="Space"||e.key==="Spacebar")&&config.capabilities.pause&&config.capabilities.resume&&(state==="running"||state==="paused")){action={kind:state==="paused"?"resume":"pause"};}
-else if(e.key==="r"||e.key==="R"){if(state==="running"&&config.capabilities.retryStep){action={kind:"retry-step",stepId:config.currentStepId};}else if(terminal&&config.capabilities.retryCase){action={kind:"retry-case"};}}
-else if((e.key==="s"||e.key==="S")&&config.capabilities.skip===true&&state==="running"){action={kind:"skip"};}
+var action=sessionShortcutAction({key:e.key,tagName:active&&active.tagName?String(active.tagName):"",isContentEditable:active?active.isContentEditable===true:false,timelineFocused:active===timeline||timeline.contains(active),takeoverActive:config.takeoverActive===true,status:state,currentStepId:config.currentStepId,isComposing:e.isComposing===true||e.keyCode===229,capabilities:config.capabilities});
 if(!action)return;
 if(action.kind==="retry-step"&&!action.stepId){e.preventDefault();say(actionStatus,"缺少当前步骤，无法重试",false);return;}
 e.preventDefault();
@@ -1269,10 +1310,10 @@ function post(body){var payload=body;payload.project=config.rootPath;if(config.h
 function failureMessage(res){var j=res&&res.j?res.j:{};if(j.code==="stale_plan")return "计划已更新，请刷新页面后重试";if(j.code==="accepted_loss_required")return "仍需接受损失："+((j.lossCodes||[]).join("、")||j.error||"");if(j.code==="unsupported_control")return "当前引擎不支持该控制："+(j.error||"");return (j.error||("HTTP "+((res&&res.status)||"?")));}
 function done(res,message,button){if(!res.ok||res.j.ok===false){if(button)button.disabled=false;say(actionStatus,failureMessage(res),false);return false;}if(window.aosFlash)window.aosFlash(message+" · 已写入审计");location.reload();return true;}
 function postAction(body,message,button){if(button)button.disabled=true;return post(body).then(function(res){return done(res,message,button);}).catch(function(err){if(button)button.disabled=false;say(actionStatus,"请求失败："+(err&&err.message?err.message:err),false);return false;});}
-document.addEventListener("click",function(e){
+${startPrelude}document.addEventListener("click",function(e){
 var target=e.target&&e.target.closest?e.target:null;
 ${startBranch}${commandBranch}${resolveBranch}${planBranches}});
-${planFunctions}${lossSync}${shortcut}})();</script>`;
+${planFunctions}${shortcut}})();</script>`;
   if (session.status !== "running") return script;
   const poll = `<script id="session-poll-script" data-session-poll>(function(){
 var configRoot=${jsLiteral(rootPath)};var configHost=${jsLiteral(hostId)};var configId=${jsLiteral(session.id)};var runningStatus="running";
@@ -1281,10 +1322,11 @@ var timer=null;var stopped=false;
 function labels(status){var map={planning:"规划中",ready:"就绪","needs-input":"待补充",running:"执行中",paused:"已暂停",completed:"已完成",cancelled:"已取消",error:"错误"};return map[status]||status;}
 function stepLabels(status){var map={passed:"通过",failed:"失败",skipped:"跳过",warning:"警告",pending:"未执行"};return map[status]||status;}
 function editableFocus(){var active=document.activeElement;if(!active)return false;if(active.closest&&active.closest("form"))return true;var tag=active.tagName;return tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT"||active.isContentEditable===true;}
-function stopPolling(){stopped=true;if(timer!==null){clearInterval(timer);timer=null;}if(end)end.hidden=false;}
-function render(data){if(!data||data.view!=="session")return;var session=data.session||{};var status=session.status||"";document.documentElement.setAttribute("data-session-status",status);for(var i=0;i<statusEls.length;i+=1)statusEls[i].textContent=labels(status);for(var a=0;a<attemptEls.length;a+=1)attemptEls[a].textContent=String((data.attempts||[]).length);var latest=(data.attempts||[])[(data.attempts||[]).length-1]||null;var steps=latest&&latest.steps?latest.steps:[];var nodes=timeline?timeline.querySelectorAll("[data-timeline-step]"):[];for(var n=0;n<nodes.length;n+=1){var node=nodes[n];var stepId=node.getAttribute("data-step-id");var index=Number(node.getAttribute("data-step-index"));var found=null;for(var s=0;s<steps.length;s+=1){if(steps[s].stepId===stepId||steps[s].index===index||steps[s].index===index+1){found=steps[s];break;}}if(found){node.setAttribute("data-step-status",found.status||"pending");var badge=node.querySelector("[data-step-status]");if(badge)badge.textContent=stepLabels(found.status);}}
+function stopPolling(terminal){stopped=true;if(timer!==null){clearInterval(timer);timer=null;}if(end)end.hidden=!terminal;if(!terminal&&note)note.textContent="已暂停：轮询停止；恢复后刷新查看最新状态。";}
+function toneClass(status){if(status==="passed")return " c-badge-success";if(status==="failed")return " c-badge-error";if(status==="warning")return " c-badge-warning";return "";}
+function render(data){if(!data||data.view!=="session")return;var session=data.session||{};var status=session.status||"";document.documentElement.setAttribute("data-session-status",status);for(var i=0;i<statusEls.length;i+=1)statusEls[i].textContent=labels(status);for(var a=0;a<attemptEls.length;a+=1)attemptEls[a].textContent=String((data.attempts||[]).length);var latest=(data.attempts||[])[(data.attempts||[]).length-1]||null;var steps=latest&&latest.steps?latest.steps:[];var nodes=timeline?timeline.querySelectorAll("[data-timeline-step]"):[];var executed={};for(var e=0;e<steps.length;e+=1){if(steps[e].stepId)executed[steps[e].stepId]=true;if(typeof steps[e].index==="number")executed["#"+steps[e].index]=true;}var currentIndex=-1;if(status==="running"){for(var c=0;c<nodes.length;c+=1){var cid=nodes[c].getAttribute("data-step-id");var cindex=Number(nodes[c].getAttribute("data-step-index"));if(!executed[cid]&&!executed["#"+cindex]){currentIndex=c;break;}}}for(var n=0;n<nodes.length;n+=1){var node=nodes[n];var stepId=node.getAttribute("data-step-id");var index=Number(node.getAttribute("data-step-index"));var found=null;for(var s=0;s<steps.length;s+=1){if(steps[s].stepId===stepId||steps[s].index===index||steps[s].index===index+1){found=steps[s];break;}}if(found){var state=found.status||"pending";node.setAttribute("data-step-status",state);var badge=node.querySelector("[data-step-badge]");if(badge){badge.textContent=stepLabels(state);badge.className="c-badge"+toneClass(state);badge.setAttribute("data-step-status",state);}}var marker=node.querySelector("[data-step-current]");if(marker)marker.hidden=n!==currentIndex;var duration=node.querySelector("[data-step-duration]");if(duration&&n===currentIndex&&status==="running")duration.textContent="进行中";}
 var stamp=document.getElementById("session-live-updated");if(stamp){try{stamp.textContent=new Date().toLocaleTimeString("zh-CN",{hour12:false});}catch(e){stamp.textContent="刚刚";}}
-if(status!=="running"&&status!==runningStatus){stopPolling();}}
+if(status!=="running"&&status!==runningStatus){stopPolling(status==="completed"||status==="cancelled"||status==="error");}}
 function tick(){if(stopped||document.hidden||editableFocus())return;if(document.querySelector("dialog[open]"))return;var url="/panel.json"+location.search;fetch(url,{cache:"no-store",headers:{"X-AOS-No-Cache":"1"}}).then(function(r){return r.ok?r.json():null;}).then(function(data){if(data)render(data);}).catch(function(){});}
 var reduced=false;try{reduced=!!(window.matchMedia&&window.matchMedia("(prefers-reduced-motion: reduce)").matches);}catch(e){}
 if(reduced){if(note)note.textContent="已按系统偏好关闭执行中自动轮询；可手动刷新查看最新状态。";}else{timer=setInterval(tick,5000);if(note)note.textContent="执行中：每 5 秒读取 /panel.json 更新状态与时间线（表单聚焦或页面隐藏时暂停）。";}
