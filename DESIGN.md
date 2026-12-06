@@ -110,6 +110,7 @@ MOBILE_TESTING_DATABASE_URL（PG）
 |---|---|
 | 设计 | `figma_extract_flows`、`figma_gap_analysis`、`figma_generate_tests`、`figma_import_assets`、`figma_export_brief`；`pen_inspect`/`pen_extract_flows`/`pen_import_*`/`pen_export`/`pen_apply_*`/`pen_agent` |
 | 设计→测试 | `design_to_test`（一条龙）、`suite ui-contract`、`suite ui-semantics`、`suite ui-parity`、`suite ui-lint` |
+| 引导会话 | `session create/run/control/show/export`（本机 P0）、`POST /panel/api/sessions`（create/update-plan/regenerate-step/regenerate-plan/start/control/resolve-precondition）、工作台 `?section=sessions\|session`；面板/CLI 共用 `SessionService` |
 | Excel/回归 | `design_assisted_import`（映射预览）、`run_regression`、`suite run/check/calibrate/loop/flake/report/feedback`、`suite task`、`suite runner`、`suite schedule` |
 | 真机 | `mobile_run_task`、`mobile_manage_task`、`mobile_get_device_state`、`mobile_inspect_trace`、`mobile_diagnose`、`aos_crashes` |
 | Jira | `jira_issue_get/search/comment/attach`、`jira_evidence_post`、`verify_jira_issue` |
@@ -228,6 +229,25 @@ MOBILE_TESTING_DATABASE_URL（PG）
 - **宿主磁盘预检**：`suite run --task` 在环境预检阶段检查项目卷剩余空间（`AOS_RUNNER_MIN_FREE_DISK_PCT` 默认 10%，`0` 关闭）与 Android 设备 `/data`、iOS 真机数据卷剩余空间（`AOS_RUNNER_MIN_FREE_DEVICE_PCT` 默认 10%，`0` 关闭；iOS 走 `ideviceinfo -q com.apple.disk_usage`，`AOS_IDEVICEINFO_PATH` 可覆盖工具路径）；低于阈值以 `host-state` 失败，不进入用例执行。Android 先检查 `sys.boot_completed`；iOS 复位可选 `AOS_IOS_RESET_ALERTS=accept|dismiss|keep`，`AOS_IOS_BACKGROUND_BUNDLES` 可清理指定额外后台 bundle；Android 复位可选 `AOS_ANDROID_RESET_ALERTS=1` 广播 `CLOSE_SYSTEM_DIALOGS`，`AOS_ANDROID_RESET_BACKGROUND=1` 执行 `am kill-all` 清理后台。Android 预检可用 `uiautomator dump` 识别系统弹窗，iOS 预检按 AX `Alert` 类型识别：真机且配置 `AOS_APPIUM_URL`、模拟器且配置 `AOS_IDB_PATH` 时默认启用，其余默认关（`AOS_RUNNER_IOS_SYSTEM_DIALOG_CHECK=1|0` 覆盖）；Android 用 `AOS_RUNNER_SYSTEM_DIALOG_CHECK`/`AOS_RUNNER_SYSTEM_DIALOG_POLICY`。iOS 模拟器由宿主磁盘覆盖；后台残留/未知系统弹窗仍待接入。
 - **复位策略 / App 内建复位**：`AOS_RESET_POLICY=fresh|app-internal-reset|reuse|none`（项目默认，缺省按 RESET_URL 推导）；任务级 `resetPolicy`（CLI `suite task create --reset-policy` / 面板 API / 面板表单）覆盖项目 env。Android `fresh` 执行 `pm clear` 后 force-stop+launch；`none` 不执行；`app-internal-reset` 缺 URL 显式失败。iOS `fresh` 显式 `ios-unsupported`（不假装已清数据），`none` 不执行。iOS `resetIosApp` 默认 terminate+launch；项目 `.env` 的 `AOS_IOS_RESET_URL` 提供入口时追加 `openUrl → wait → launch`（`AOS_IOS_RESET_WAIT_MS` 默认 1000ms）。Android `resetApp` 默认 force-stop+launch；`AOS_ANDROID_RESET_URL` 时追加 `am start VIEW → wait → launch`（`AOS_ANDROID_RESET_WAIT_MS` 默认 1000ms）。失败归 `app-internal-reset-failed`/环境域；outcome/plan 记录 `mode/capability/supported/degraded`，reset 失败/`supported=false`/`degraded=true` 进入 parity（`reset-failed`/`reset-unsupported`/`reset-degraded`）；普通 reset 不清 Keychain/数据；实际 `fresh` 仅在 Android 执行（`pm clear`），iOS 显式 unsupported。
 
+### 5.4 Guided Session（P0，本机单用例）
+
+- **定位与落点**：单用例的「计划可编辑 → 本机执行 → 证据/Triage」会话，面板/工作台与 `session` CLI 共用 `SessionService`。状态/事件/计划/attempt/源快照都写 `<项目>/.artemis/design/`（`sessions/`、`session-plans/`、`session-attempts/`、`session-sources/`），**不写 PG、不跨机**；跨机回归仍用 `suite runner`/`suite task`。P0 仅单进程可见的 `running` 等待（`SessionService.wait` 只等本进程启动的 run），另一进程用 `session show`/面板轮询。
+- **计划契约**：`TestPlan`（`launch|action|assert|wait|manual`，`dependsOn` 只能指向之前步骤）由 zod 严格校验；revision 单调、快照不可变，所有编辑/启动带 `expectedRevision`（陈旧即拒绝）。面板可整表编辑 `steps` 或提交完整 `plan`；LLM 重生成只支持局部 `action`/`manual`（保留 stepId）与整体重生成（新 revision）；断言/launch/wait 的局部重生成显式拒绝。
+- **编译与物化**：`beginRun` 在 session 锁内为每次 attempt 物化独立 `tests.json`（`source:"session"`，含 `plan{id,revision,engine}`）。native 只接受结构化 `actions[]`（断言以 wait-backed `expect` 表达）；缺 target、非法动作、explore、依赖越界等以 `native-compile-failed` 显式失败，**不自动降级 proxy**。proxy 将 Plan 渲染为 taskDesc，并把结构化动作/断言严重度/wait 超时/依赖/manual 未确认/AOS-EXPECT 剥离等损失逐条写 `loss:<code>[@step]`，启动前必须 `acceptedLossCodes` 显式接受；历史 native taskDesc 可能保留旧 `【AOS-EXPECT】` 文本，native runner 不消费该文本。
+- **执行/控制**：`start` 以 `commandId` 幂等，host 预检缺设备硬失败、磁盘类风险需显式接受，人工前置未满足进入 `needs-input`。停止经持久 `stopRequested` 由执行 owner 观测（跨进程 stop 可用）：native 保留真实结果，proxy 未完成映射 `cancelled/unverified/no-executed`。`retry-case` 只在终态可用并沿用上次 run 的风险/损失接受记录。**P0 无 pause/resume/retry-step/takeover/步骤注入**。
+- **P0 能力**：
+
+| 引擎 | 观察 | 停止 | pause/resume | retry-step | retry-case | takeover |
+|---|---|---|---|---|---|---|
+| native | step | case-boundary | 否 | 否 | 是 | 否 |
+| iOS（proxy 入口 / ios-llm） | step（执行中轮询安全 trace，`step.observed` 标 `realtime:false`） | current-case | 否 | 否 | 是 | 否 |
+| Android proxy | case（仅用例边界，步骤事后读取） | current-case | 否 | 否 | 是 | 否 |
+| 未知/离线 | offline | none | 否 | 否 | 否 | 否 |
+
+- **门禁与结果**：首次完整 attempt 的 gate 是发布授权，重试只更新最新 verdict，**不重算/不洗绿首次 gate**。硬断言失败总是 fail；软断言默认 `passed-with-warnings` + gate pass，`strictSoftAssertions`（CLI `--strict-soft-assertions`）升级为 gate fail。计数缺失/未知 fail closed。`unverified` 原因：`proxy-assertions-unresolved`/`manual-optional-skipped` gate pass；`manual-required-skipped`/`no-executed`/`process-restarted` gate fail；原因缺失也 fail。
+- **证据与 Triage**：`export` 为 schemaVersion 1 的确定性 Triage（不调 LLM、不建 Jira、不自愈），证据链接来自 step 截图/AX/trace/日志；缺失证据保持缺失并显式标注。会话导入源用例时写 `session-sources/` 快照（sha256 + `nativeReady`），损坏/不符 fail closed。
+- **已知边界**：终态封口由调用方保证——`SessionService` 拒绝终态的编辑/非 retry 命令，但直接使用 `SessionStore` 的集成方仍可追加 retry attempt，自行负责状态机；运行中会话的跨进程恢复需显式调用 `recoverInterrupted()`（P0 未在 Runtime 启动时自动执行，避免误伤仍活跃的 panel/CLI 进程）；无真实浏览器/真机手工验收基线，自动垂直测试只用假设备/LLM/run。
+
 ---
 
 ## 6. 面板与可观测性
@@ -236,6 +256,7 @@ MOBILE_TESTING_DATABASE_URL（PG）
 - 项目发现：默认 `AOS_PANEL_PROJECT_DISCOVERY=marker`——只认 `aos.config.jsonc`、`.artemis/design/tests.json`、`.artemis/design/flows.json`，或台账 `state.projects` 中确实登记该 root；**空 `.artemis/ledger/state.json` 不算项目**（避免误跑目录变重复项目）。
 - 主机/执行机：`hosts`、`runners`、`device_leases`、`host_addresses`/`host_sessions`；面板设备/执行机区块。
 - 任务：任务台账、实时进度、取消/释放/重跑、队列暂停；产物只读服务（`.artemis` 范围，可选令牌）。
+- 引导会话：`?section=sessions` 列表与 `?section=session&id=<id>` 工作台；写动作 `POST /panel/api/sessions`（create/update-plan/regenerate-step/regenerate-plan/start/control/resolve-precondition）走同源校验、角色闸与 `session.*` 审计，viewer 只读。按钮只按 P0 capability 渲染（无暂停/继续/单步重试/接管）；有损启动在页面内逐项勾选损失代码，proxy 明确标注「事后步骤」，缺失证据显式标注、不伪造实时画面；轮询只在 running 启用，跨进程停止靠持久 `stopRequested` 由执行 owner 确认。
 - 产物浏览：浏览器（`Accept: text/html`）打开日志/文本/JSON/Markdown/目录得到带返回导航的只读查看器（复制/原始/上级/返回任务）；**所有错误也渲染 HTML 错误页**（文件缺失、越权、类型不支持），非浏览器请求仍保持 JSON/原始内容；任务页仅在证据目录实际存在时显示「查看失败证据」，否则标注「失败证据未上传」，不再产生 404 死链。
 - 新建测试 landing：提供「新增测试」（页内上传 Excel 用例文档，先检查设计索引，可选 Figma/.pen 设计增强或普通导入）与「套件回归」（用已有用例集执行）两个入口；套件回归进入下发向导，测试资产统一管理仍在测试资产页。项目内进入套件回归时项目已固定，⓪ 只保留执行主机选择（单机/单主机显示静态主机），不再重复提供项目下拉；仅未带项目的全局下发页才显示「主机与项目」联合选择。切换执行主机时导航保留当前项目，不静默清空。③ 预览只展示所选主机的执行机状态与设备：失联时只提示排队、不声称设备可用，也不列其他主机的执行机候选；跨机 runner 目录提示仅在该执行机在线时展示。派发校验：执行机按主机识别（同主机其它项目的 runner 也计入），全部离线但已上报所需平台 → 允许入队（pending，等待上线领取）；仅当在线执行机不覆盖平台时才拒绝。
 - 下发向导：安装包下拉始终列出该项目的全部 `package` 资产（选项带 `data-platform` 与 `（ios/android）` 标注），勾选目标端时前端**即时**隐藏/禁用不匹配项，不需要先点「刷新预览」；创建任务时后端仍校验 APK↔Android、IPA↔iOS，防止绕过。iOS 增加「不下发 iOS 安装包」勾选：选中后隐藏/清空 IPA、显示 TestFlight 提示与必选确认、可选期望版本；未勾选且未选 IPA 时后端拒绝（CLI 保留旧行为，按设备已安装处理）。**默认值自适应**：无显式参数时沿用该项目最近一条回归任务的平台、应用包名、测试资料、期望版本与 iOS 安装方式；没有历史时按所选执行机上报的设备平台；仍无则回退 Android。选择 IPA/APK 时前端自动勾选对应平台（不清除另一端）。服务端推导出的默认值纳入 `formSignature`/`previewId`，首次打开不会被误判为过期。
@@ -263,6 +284,7 @@ MOBILE_TESTING_DATABASE_URL（PG）
 
 - `npm run build`、`npm test`（构建后 `node --test test/*.test.js`）、`npm run lint`、`npm run test:types`、`npm run bundle:mcp-runner`、`npm run check:runner-bundle`。
 - 单测不依赖真实 PG/设备/外网：SQL 用 `pg-mem`，artemis 用假子进程，Figma REST 不打网；合同测试覆盖 runner 包/HTTP auth/迁移顺序等。
+- Guided Session 垂直验收（`test/session-service.test.js`、`test/session-workbench.test.js`、`test/suite-run-manifest.test.js`）用假设备/LLM/run 覆盖：native 编辑→软警告→证据→重试保首次 gate；iOS LLM 增量步骤与 proxy case-only；面板损失接受→执行→工作台能力；session 清单保留 attempt 登记与严格软门禁原因。
 - `test:file`/`test:name` 可单文件/名称过滤；覆盖率用 `test:coverage`。
 
 ### 8.2 真机验收（manual）
@@ -283,6 +305,7 @@ MOBILE_TESTING_DATABASE_URL（PG）
 - 设计辅助 Excel enrich：链路已闭环（needs-info/overrides/ambiguous/delta/索引审计）；Android 已接事后 OCR 脚本断言（`--fail-on-unresolved` 可选门禁），更底层的确定性执行层 Phase 1（结构化 actions 契约/生成/校验）已实现，Phase 2 原生 runner 已实现（共享 structured runner + adb 适配器，单测覆盖；Phase 0 真机 Spike/验收仍待设备）；设计草案见 `docs/superpowers/specs/2026-11-09-android-deterministic-executor-design.md`。
 - 面板设计增强导入：面板「导入用例库」仍是普通 Excel 导入，不检测 Wireframe、不提示设计索引/覆盖率，也不支持在线上传/解析 Figma/pen；设计增强只能走 MCP `design_assisted_import`。需先决定面板导入用「已有 flows/ui-contract」还是「在线上传/解析设计源」。
 - 确定性：LLM 规划的 5 次一致性/失败域校验尚未在真实批次上完成；`suite flake`/quarantine 已有工具。
+- Guided Session P0：本机单进程/单设备闭环已实现；未闭环项为 PG/跨机持久、自动跨进程恢复、步骤级控制（pause/resume/retry-step/takeover）、AI Triage/自愈、真实浏览器/真机手工验收。proxy（Android）只有 case 级观察，iOS 增量来自安全 trace 轮询而非步骤控制。
 - Token/成本预算：v1 已实现（token 池/价格表/原子预留/用量报表，见 §2.2.1）；剩余为服务级审计历史与跨进程 FileStore 严格额度。
 
 ---
@@ -305,3 +328,4 @@ MOBILE_TESTING_DATABASE_URL（PG）
 | 11-10 | runner 0.2.6：iOS structured runner 接入 suite；Phase 1 actions 契约；Android Phase 2 未实现 | 本文 §4.4/§8.3 |
 | 11-11 | LLM 资源池与用量记账 v1（原子预留/价格/流式计量/CLI/面板只读） | §2.2.1 |
 | 11-13 | iOS 不下发 IPA（TestFlight 已安装）+ 可选期望版本运行前校验；任务记录安装方式/版本/测试时间 | §5.2/§6 |
+| 12-07 | Guided Session P0：可编辑 Plan、native/proxy 编译物化、本机 attempt/gate/证据/Triage、面板工作台与 session CLI | §3/§5.4/§6/§8 |

@@ -1783,3 +1783,289 @@ test("SessionService: 未执行会话导出 triage，不伪造结论", async (t)
   assert.equal(exported.triage.nextSteps[0].kind, "none");
   assert.deepEqual(exported.capabilities.retryCase, true);
 });
+
+test("P0 E2E: native Plan 编辑→软警告→证据→重试仍保留首次 gate", async (t) => {
+  const materialized = [];
+  let runCalls = 0;
+  const { service } = makeService(t, {
+    runTests: async (request) => {
+      runCalls += 1;
+      materialized.push(JSON.parse(fs.readFileSync(request.testsPath, "utf8")));
+      if (runCalls === 1) {
+        await request.onCaseEvent({
+          phase: "start",
+          caseId: "plan-native",
+          traceId: null,
+          status: "running",
+          index: 1,
+          total: 1
+        });
+        await request.onStepEvent({
+          caseId: "plan-native",
+          traceId: "trace-native",
+          phase: "start",
+          stepIndex: 0,
+          action: "tap"
+        });
+        await request.onStepEvent({
+          caseId: "plan-native",
+          traceId: "trace-native",
+          phase: "finish",
+          stepIndex: 0,
+          action: "tap",
+          status: "passed",
+          screenshotPath: "session-steps/step-0.png",
+          axSummary: "登录按钮",
+          axPath: "session-steps/step-0-ax.json"
+        });
+        await request.onStepEvent({
+          caseId: "plan-native",
+          traceId: "trace-native",
+          phase: "finish",
+          stepIndex: 1,
+          action: "wait",
+          status: "warning",
+          screenshotPath: "session-steps/step-1.png"
+        });
+        await request.onCaseEvent({
+          phase: "finish",
+          caseId: "plan-native",
+          traceId: "trace-native",
+          status: "passed",
+          index: 1,
+          total: 1
+        });
+        return makeReport(
+          { warned: 1 },
+          {
+            caseId: "plan-native",
+            engine: "native-ios",
+            executionVerdict: "passed-with-warnings",
+            assertionFailures: { hard: 0, soft: 1 },
+            traceId: "trace-native"
+          }
+        );
+      }
+      return makeReport(
+        {},
+        { caseId: "plan-native", engine: "native-ios", traceId: "trace-native-clean" }
+      );
+    }
+  });
+  await service.createSession({
+    plan: nativePlan(),
+    platform: "ios",
+    deviceSerial: "SIM-1",
+    engine: "native"
+  });
+  const edited = await service.updatePlan("sess-1", {
+    expectedRevision: 1,
+    steps: [
+      { id: "s1", kind: "launch", app: "com.example.app", reset: "fresh" },
+      {
+        id: "s2",
+        kind: "action",
+        action: {
+          instruction: "点击登录并等待首页",
+          structured: { action: "tap", target: { kind: "text", value: "登录" } }
+        },
+        confidence: 1
+      },
+      {
+        id: "s3",
+        kind: "assert",
+        dependsOn: ["s2"],
+        expectation: { hints: ["首页加载完成"] },
+        severity: "soft"
+      }
+    ]
+  });
+  assert.equal(edited.plan.revision, 2);
+  assert.equal(edited.status, "ready");
+
+  await service.start("sess-1", { commandId: "native-e2e-start" });
+  const first = await service.wait("sess-1");
+  assert.equal(first.status, "completed");
+  assert.equal(first.result.verdict, "passed-with-warnings");
+  assert.equal(first.result.gate.result, "pass");
+  assert.deepEqual(first.result.assertionFailures, { hard: 0, soft: 1 });
+  assert.deepEqual(
+    first.attempts[0].steps.map((step) => [step.stepId, step.status, step.severity]),
+    [
+      ["s2", "passed", undefined],
+      ["s3", "warning", "soft"]
+    ]
+  );
+
+  assert.equal(materialized[0].plan.revision, 2);
+  const flow = materialized[0].flows[0];
+  assert.equal(flow.engine, "native");
+  assert.equal(flow.taskDesc, "打开应用并登录");
+  assert.deepEqual(flow.actions[1], {
+    stepIndex: 1,
+    action: "wait",
+    expect: { hints: ["首页加载完成"], severity: "soft" }
+  });
+
+  const firstExport = await service.export("sess-1");
+  assert.equal(firstExport.triage.verdict, "passed-with-warnings");
+  assert.equal(firstExport.triage.gate.result, "pass");
+  assert.ok(
+    firstExport.triage.evidence.some(
+      (link) => link.kind === "screenshot" && link.path === "session-steps/step-0.png"
+    ),
+    "软警告会话保留真实截图证据"
+  );
+  assert.ok(
+    firstExport.triage.evidence.some(
+      (link) => link.kind === "ax" && link.path === "session-steps/step-0-ax.json"
+    ),
+    "软警告会话保留真实 AX 证据"
+  );
+  assert.ok(
+    firstExport.triage.nextSteps.some(
+      (step) => step.kind === "retry-case" && step.available
+    )
+  );
+
+  await service.control("sess-1", {
+    commandId: "native-e2e-retry",
+    command: { kind: "retry-case" }
+  });
+  const retried = await service.wait("sess-1");
+  assert.equal(retried.result.verdict, "passed");
+  assert.equal(retried.result.gate.attemptId, first.result.gate.attemptId);
+  assert.equal(retried.result.gate.result, "pass");
+  assert.equal(retried.attempts.length, 2);
+  assert.deepEqual(retried.attempts[0].assertionFailures, { hard: 0, soft: 1 });
+  assert.deepEqual(retried.attempts[1].assertionFailures, { hard: 0, soft: 0 });
+  assert.equal(materialized[1].plan.revision, 2);
+  assert.equal(runCalls, 2);
+});
+
+test("P0 E2E: iOS LLM 增量步骤与 proxy case-only 不混淆", async (t) => {
+  const kindOf = (event) => {
+    if (event.type === "case.start") return "case-start";
+    if (event.type === "case.finish") return "case-finish";
+    if (
+      event.type === "step.start" ||
+      event.type === "step.finish" ||
+      event.type === "step.observed"
+    ) {
+      return "step";
+    }
+    return null;
+  };
+
+  const proxy = makeService(t, {
+    readTraceSteps: () => [
+      { index: 1, action: "tap", status: "passed" },
+      { index: 2, action: "wait", status: "failed" }
+    ],
+    runTests: async (request) => {
+      await request.onCaseEvent({
+        phase: "start",
+        caseId: "plan-proxy",
+        traceId: null,
+        status: "running",
+        index: 1,
+        total: 1
+      });
+      await request.onTracePoll({ traceId: "trace-proxy", status: "running" });
+      await request.onCaseEvent({
+        phase: "finish",
+        caseId: "plan-proxy",
+        traceId: "trace-proxy",
+        status: "passed",
+        index: 1,
+        total: 1
+      });
+      return makeReport(
+        {},
+        { caseId: "plan-proxy", engine: "proxy", traceId: "trace-proxy" }
+      );
+    }
+  });
+  await proxy.service.createSession({
+    plan: proxyPlan(),
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy"
+  });
+  assert.equal((await proxy.service.capabilities("sess-1")).observation, "case");
+  await proxy.service.start("sess-1", { commandId: "proxy-e2e-start" });
+  const proxySnapshot = await proxy.service.wait("sess-1");
+  const proxyAttempt = proxySnapshot.attempts[0];
+  assert.deepEqual(
+    proxySnapshot.events
+      .filter((event) => event.attemptId === proxyAttempt.attemptId)
+      .map(kindOf)
+      .filter((kind) => kind !== null),
+    ["case-start", "case-finish"]
+  );
+  assert.deepEqual(
+    proxyAttempt.steps.map((step) => [step.index, step.status]),
+    [
+      [1, "passed"],
+      [2, "failed"]
+    ]
+  );
+  const proxyResult = proxySnapshot.events.find(
+    (event) => event.type === "attempt.result"
+  );
+  assert.equal(proxyResult.payload.realtime, false);
+  assert.equal(proxyResult.payload.traceSteps.length, 2);
+
+  const ios = makeService(t, {
+    readTraceSteps: () => [{ index: 1, action: "tap", status: "passed" }],
+    runTests: async (request) => {
+      await request.onCaseEvent({
+        phase: "start",
+        caseId: "case-ios",
+        traceId: null,
+        status: "running",
+        index: 1,
+        total: 1
+      });
+      await request.onTracePoll({ traceId: "trace-ios", status: "running" });
+      await request.onCaseEvent({
+        phase: "finish",
+        caseId: "case-ios",
+        traceId: "trace-ios",
+        status: "passed",
+        index: 1,
+        total: 1
+      });
+      return makeReport(
+        {},
+        { caseId: "case-ios", engine: "ios-llm", traceId: "trace-ios" }
+      );
+    }
+  });
+  await ios.service.createSession({
+    plan: proxyPlan(),
+    platform: "ios",
+    deviceSerial: "SIM-1",
+    engine: "proxy"
+  });
+  const iosCapabilities = await ios.service.capabilities("sess-1");
+  assert.equal(iosCapabilities.observation, "step");
+  assert.equal(iosCapabilities.stop, "current-case");
+  assert.equal(iosCapabilities.pause, false);
+  await ios.service.start("sess-1", { commandId: "ios-e2e-start" });
+  const iosSnapshot = await ios.service.wait("sess-1");
+  const iosAttempt = iosSnapshot.attempts[0];
+  assert.deepEqual(
+    iosSnapshot.events
+      .filter((event) => event.attemptId === iosAttempt.attemptId)
+      .map(kindOf)
+      .filter((kind) => kind !== null),
+    ["case-start", "step", "case-finish"]
+  );
+  const observed = iosSnapshot.events.filter(
+    (event) => event.type === "step.observed"
+  );
+  assert.equal(observed.length, 1);
+  assert.equal(observed[0].payload.realtime, false);
+  assert.equal(observed[0].payload.source, "trace-poll");
+});

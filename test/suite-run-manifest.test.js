@@ -705,3 +705,52 @@ test("suite soft gate: 默认软警告 exit 0，--fail-on-soft-assertions exit 1
   );
   assert.equal(strictMalformed.exitCode, 1);
 });
+
+test("P0 E2E: session 清单保留 attempt 登记与严格软门禁首跑原因", async () => {
+  const dir = makeTempProject({ config: baseConfig() });
+  const { runtime } = await loadTestRuntime(dir);
+  const testsPath = "/tmp/session-attempt-1/tests.json";
+  const report = makeReport(
+    [
+      makeCase(1, {
+        caseId: "plan-native",
+        engine: "native-ios",
+        executionVerdict: "passed-with-warnings",
+        assertionFailures: { hard: 0, soft: 1 }
+      })
+    ],
+    { warned: 1, testsPath }
+  );
+  const batch = await executeSuiteBatch(
+    runtime,
+    {
+      options: { failOnSoftAssertions: true },
+      source: "session",
+      registration: { sessionId: "sess-1", attemptId: "attempt-1" },
+      quarantine: "skip",
+      persist: true,
+      logRegistration: false,
+      execute: async () => report
+    },
+    { log: () => {} }
+  );
+  assert.equal(batch.exitCode, 1);
+  assert.ok(batch.manifestPath);
+  const loaded = loadLatestRunManifest(runtime.configDirAbs);
+  assert.equal(loaded.kind, "ok");
+  assert.equal(loaded.manifest.source, "session");
+  assert.equal(loaded.manifest.registration.sessionId, "sess-1");
+  assert.equal(loaded.manifest.registration.attemptId, "attempt-1");
+  assert.equal(loaded.manifest.registration.testsPath, testsPath);
+  assert.ok(loaded.manifest.registration.runner);
+  assert.deepEqual(loaded.manifest.gate, {
+    result: "fail",
+    exitCode: 1,
+    reasons: ["soft-assertions:1"]
+  });
+  assert.equal(loaded.manifest.summary.warned, 1);
+  assert.deepEqual(loaded.manifest.cases[0].assertionFailures, {
+    hard: 0,
+    soft: 1
+  });
+});

@@ -6,7 +6,9 @@ import vm from "node:vm";
 
 import { MemoryStore } from "../dist/db/memory.js";
 import { handlePanelRequest } from "../dist/panel/web.js";
+import { runPanelSessionAction } from "../dist/panel/sessions.js";
 import { capabilitiesForEngine } from "../dist/figma/session-control.js";
+import { SessionService } from "../dist/figma/session-service.js";
 import { shouldHandleSessionShortcut } from "../dist/console/session-shortcuts.js";
 import { renderSessionWorkbench } from "../dist/console/session-page.js";
 import { baseConfig, makeTempDir } from "./helpers.js";
@@ -1444,4 +1446,120 @@ test("workbench: 会话列表渲染状态与截断说明", async () => {
   assert.match(list.body, /已完成/);
   assert.match(list.body, /失败/);
   assert.equal((list.body.match(/<h1[ >]/g) ?? []).length, 1);
+});
+
+function panelSessionReport(caseId) {
+  return {
+    ok: true,
+    testsPath: "/tmp/tests.json",
+    total: 1,
+    executed: 1,
+    skipped: 0,
+    passed: 1,
+    failed: 0,
+    warned: 0,
+    unknownAssertionCounters: 0,
+    ui: { passed: 0, failed: 0, unverified: 1, notApplicable: 0 },
+    preflight: null,
+    apiErrorCatalog: null,
+    cases: [
+      {
+        caseId,
+        name: "登录",
+        status: "passed",
+        traceId: "trace-panel",
+        error: null,
+        testSummary: null,
+        failure: null,
+        scriptProvenance: { asserts: 1, explores: 0 },
+        apiErrors: [],
+        apiErrorsDegraded: null,
+        evidence: { notesDir: null, stderrLog: null, stdoutLog: null },
+        reset: null,
+        engine: "proxy",
+        executionVerdict: "passed",
+        assertionFailures: { hard: 0, soft: 0 }
+      }
+    ]
+  };
+}
+
+test("P0 E2E: 面板真实会话损失接受→执行→工作台能力", async (t) => {
+  const root = makeTempDir("aos-session-panel-e2e-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const service = new SessionService(root, {
+    ownerId: "owner-panel",
+    newId: () => "sess-panel",
+    now: () => new Date("2026-12-07T00:00:00.000Z"),
+    hostChecks: async () => ({ checks: [], devicePresent: true }),
+    runTests: async () => panelSessionReport("plan-panel"),
+    secrets: [],
+    chat: null
+  });
+  const deps = {
+    runtimeFor: async () => ({ project: { rootDir: root } }),
+    sessionServiceFor: () => service
+  };
+  const act = (payload) =>
+    runPanelSessionAction({ deps, rootPath: root, actor: "alice", payload });
+
+  const created = await act({
+    action: "create",
+    id: "sess-panel",
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy",
+    plan: {
+      id: "plan-panel",
+      revision: 1,
+      source: { intent: "登录" },
+      steps: [
+        {
+          id: "s1",
+          kind: "action",
+          action: {
+            instruction: "点击登录",
+            structured: { action: "tap", target: { kind: "text", value: "登录" } }
+          },
+          confidence: 1
+        }
+      ]
+    }
+  });
+  assert.equal(created.status, 200);
+  assert.equal(created.body.session.status, "ready");
+
+  const blocked = await act({
+    action: "start",
+    sessionId: "sess-panel",
+    commandId: "panel-start-1",
+    expectedPlanRevision: 1
+  });
+  assert.equal(blocked.status, 409);
+  assert.equal(blocked.body.code, "accepted_loss_required");
+  assert.deepEqual(blocked.body.lossCodes, ["structured-action-flattened"]);
+
+  const accepted = await act({
+    action: "start",
+    sessionId: "sess-panel",
+    commandId: "panel-start-2",
+    expectedPlanRevision: 1,
+    acceptedLossCodes: ["structured-action-flattened"]
+  });
+  assert.equal(accepted.status, 200);
+  assert.deepEqual(accepted.body.lossCodes, ["structured-action-flattened"]);
+  assert.equal(accepted.body.capabilities.observation, "case");
+  assert.equal(accepted.body.capabilities.pause, false);
+  assert.equal(accepted.body.capabilities.stop, "current-case");
+
+  const snapshot = await service.wait("sess-panel");
+  assert.equal(snapshot.status, "completed");
+  assert.equal(snapshot.result.verdict, "passed");
+  assert.equal(snapshot.result.gate.result, "pass");
+
+  const html = renderSessionWorkbench(await service.export("sess-panel"));
+  assert.match(html, /代理执行：<\/strong>步骤、截图与 AX 均为事后采集/);
+  assert.match(html, /structured-action-flattened/);
+  assert.match(html, /重跑该用例/);
+  assertNoIllegalStepControls(html);
 });
