@@ -399,6 +399,33 @@ test("SessionStore: completed/error/cancelled/needs-input 的 verdict 与 gate �
   });
 });
 
+test("SessionStore: running 只能保持 running，不可 demote 为可启动状态", async (t) => {
+  const { store } = makeStore(t);
+  await createSession(store);
+  await store.updateSession("s1", { status: "ready" });
+  await store.updateSession("s1", { status: "running" });
+  for (const status of ["planning", "ready", "needs-input", "paused"]) {
+    await assert.rejects(
+      () => store.updateSession("s1", { status }),
+      new RegExp(`running-status-immutable:${status}`)
+    );
+  }
+  await store.updateSession("s1", {
+    status: "running",
+    stopRequested: true,
+    taskId: "task-1"
+  });
+  const running = await store.get("s1");
+  assert.equal(running.status, "running");
+  assert.equal(running.stopRequested, true);
+  assert.equal(running.taskId, "task-1");
+  await assert.rejects(
+    () => store.updateSession("s1", { status: "completed" }),
+    /terminal-status-requires-attempt/
+  );
+  assert.equal((await store.get("s1")).status, "running");
+});
+
 test("SessionStore: updateSession 不覆盖结果、不放行终态、attempt 后拒绝 needs-input", async (t) => {
   const { root, store } = makeStore(t);
   await createSession(store);

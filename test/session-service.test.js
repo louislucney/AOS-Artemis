@@ -225,6 +225,7 @@ test("SessionService: start 后台执行、commandId 幂等", async (t) => {
     deviceSerial: "emulator-1",
     engine: "proxy"
   });
+  assert.equal((await service.readSnapshot("sess-1")).sourceSnapshot, null);
 
   const receipt = await service.start("sess-1", { commandId: "start-1" });
   const duplicate = await service.start("sess-1", { commandId: "start-1" });
@@ -1199,6 +1200,10 @@ test("SessionService: source 快照保留 taskDesc，proxy losses 显式接受�
   });
   assert.equal(created.status, "ready");
   assert.equal((await service.capabilities("sess-1")).observation, "case");
+  assert.ok(created.sourceSnapshot);
+  assert.match(created.sourceSnapshot.sha256, /^[a-f0-9]{64}$/);
+  assert.equal(created.sourceSnapshot.nativeReady, false);
+  assert.match(created.sourceSnapshot.path, /session-sources/);
   const recoveryStore = new SessionStore(root, { ownerId: "owner-b" });
   assert.deepEqual(await recoveryStore.recoverInterrupted("owner-b"), []);
 
@@ -1225,6 +1230,187 @@ test("SessionService: source 快照保留 taskDesc，proxy losses 显式接受�
   assert.ok(capturedTestsPath);
   const materialized = JSON.parse(fs.readFileSync(capturedTestsPath, "utf8"));
   assert.equal(materialized.flows[0].taskDesc, "原始代理任务描述");
+});
+
+test("SessionService: session.configured 不可读也不绕过文档 sourceSnapshot", async (t) => {
+  const sourceCase = {
+    id: "TC_CORRUPT_CONFIG",
+    name: "配置损坏用例",
+    semanticId: null,
+    displayId: "TC_CORRUPT_CONFIG",
+    preconditions: [],
+    taskDesc: "配置损坏仍保留的任务",
+    screens: ["首页"],
+    feature: null,
+    exploreSteps: [],
+    hintScreens: [],
+    scriptProvenance: { asserts: 1, explores: 0 },
+    actions: [
+      {
+        stepIndex: 0,
+        action: "tap",
+        target: { kind: "text", value: "登录" },
+        expect: { hints: ["首页"] }
+      }
+    ],
+    dependencies: [],
+    engine: "artemis",
+    engineReason: null
+  };
+  let capturedTestsPath = null;
+  const { root, service } = makeService(t, {
+    runTests: async (request) => {
+      capturedTestsPath = request.testsPath;
+      return makeReport({}, { caseId: "plan-proxy", engine: "proxy" });
+    }
+  });
+  await service.createSession({
+    sourceCase,
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "auto"
+  });
+  await assert.rejects(
+    () => service.start("sess-1", { commandId: "probe-loss" }),
+    /accepted-loss-required/
+  );
+  const lossCodes = [
+    ...new Set(
+      (await service.readSnapshot("sess-1")).warnings
+        .filter((warning) => warning.startsWith("loss:"))
+        .map((warning) => warning.slice("loss:".length).split("@")[0])
+    )
+  ];
+  const eventsFile = path.join(
+    root,
+    ".artemis",
+    "design",
+    "sessions",
+    "sess-1.events.jsonl"
+  );
+  const lines = fs
+    .readFileSync(eventsFile, "utf8")
+    .split("\n")
+    .map((line) =>
+      line.includes('"type":"session.configured"') ? "{broken-event" : line
+    );
+  fs.writeFileSync(eventsFile, lines.join("\n"));
+
+  await service.start("sess-1", {
+    commandId: "start-after-configuring-corruption",
+    acceptedLossCodes: lossCodes
+  });
+  await service.wait("sess-1");
+  assert.ok(capturedTestsPath);
+  const materialized = JSON.parse(fs.readFileSync(capturedTestsPath, "utf8"));
+  assert.equal(materialized.flows[0].taskDesc, "配置损坏仍保留的任务");
+});
+
+test("SessionService: 源快照损坏或哈希不符时 fail closed", async (t) => {
+  const sourceCase = {
+    id: "TC_CORRUPT_SNAPSHOT",
+    name: "快照损坏用例",
+    semanticId: null,
+    displayId: "TC_CORRUPT_SNAPSHOT",
+    preconditions: [],
+    taskDesc: "快照损坏",
+    screens: [],
+    feature: null,
+    exploreSteps: [],
+    hintScreens: [],
+    scriptProvenance: null,
+    actions: [],
+    dependencies: [],
+    engine: "artemis",
+    engineReason: null
+  };
+  const { root, service } = makeService(t);
+  const created = await service.createSession({
+    sourceCase,
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "auto"
+  });
+  assert.ok(created.sourceSnapshot);
+  fs.writeFileSync(
+    path.join(root, created.sourceSnapshot.path),
+    JSON.stringify({ schemaVersion: 1, sourceCase: { id: "tampered" } })
+  );
+  await assert.rejects(
+    () => service.start("sess-1", { commandId: "start-corrupt" }),
+    /source-snapshot-invalid/
+  );
+  assert.equal((await service.readSnapshot("sess-1")).status, "ready");
+  fs.rmSync(path.join(root, created.sourceSnapshot.path));
+  await assert.rejects(
+    () => service.start("sess-1", { commandId: "start-missing" }),
+    /source-snapshot-invalid/
+  );
+});
+
+test("SessionService: 并发失败的前置检查不能把 winner 从 running demote", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aos-session-demote-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let releaseB;
+  const releaseBLater = new Promise((resolve) => {
+    releaseB = resolve;
+  });
+  let bEnteredResolve;
+  const bEntered = new Promise((resolve) => {
+    bEnteredResolve = resolve;
+  });
+  let releaseRun;
+  const runGate = new Promise((resolve) => {
+    releaseRun = resolve;
+  });
+  const a = new SessionService(root, {
+    ownerId: "owner-a",
+    hostChecks: async () => {
+      await bEntered;
+      return { checks: [], devicePresent: true };
+    },
+    secrets: [{ alias: "buyer", value: "secret-value", kind: "account" }],
+    runTests: async () => {
+      await runGate;
+      return makeReport({}, { caseId: "plan-proxy", engine: "proxy" });
+    }
+  });
+  const b = new SessionService(root, {
+    ownerId: "owner-b",
+    hostChecks: async () => {
+      bEnteredResolve();
+      await releaseBLater;
+      return { checks: [], devicePresent: true };
+    },
+    secrets: []
+  });
+  await a.createSession({
+    id: "sess-demote",
+    plan: proxyPlan(),
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy",
+    intent: {
+      goal: "登录",
+      platforms: ["android"],
+      dataNeeds: [{ kind: "account", alias: "buyer" }]
+    }
+  });
+
+  const aStart = a.start("sess-demote", { commandId: "start-a" });
+  const bStart = b.start("sess-demote", { commandId: "start-b" });
+  await bEntered;
+  await aStart;
+  assert.equal((await a.readSnapshot("sess-demote")).status, "running");
+
+  releaseB();
+  await assert.rejects(bStart, /session-running:concurrent-start/);
+  assert.equal((await a.readSnapshot("sess-demote")).status, "running");
+
+  releaseRun();
+  const snapshot = await a.wait("sess-demote");
+  assert.equal(snapshot.status, "completed");
+  assert.equal(snapshot.attempts.length, 1);
 });
 
 test("SessionService: testsPath/caseId 也计算 sourceNativeReady，显式 native 拒绝非 native 源", async (t) => {
@@ -1266,6 +1452,7 @@ test("SessionService: testsPath/caseId 也计算 sourceNativeReady，显式 nati
   });
   assert.equal(created.status, "ready");
   assert.equal((await service.capabilities("sess-1")).observation, "case");
+  assert.equal(created.sourceSnapshot.nativeReady, false);
 
   const explicit = makeServiceAt(t, root, {
     newId: () => "sess-native",

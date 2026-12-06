@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -87,6 +88,7 @@ import {
   type SessionEvent,
   type SessionResult,
   type SessionSnapshot,
+  type SessionSourceSnapshotRef,
   type SessionStatus,
   type SessionStepResult,
   type SessionStepStatus,
@@ -159,7 +161,10 @@ export interface ResolvePreconditionInput {
   expectedPlanRevision?: number;
 }
 
-export type { SessionCommandReceipt } from "./test-session.js";
+export type {
+  SessionCommandReceipt,
+  SessionSourceSnapshotRef
+} from "./test-session.js";
 
 export interface SessionRunRequest {
   sessionId: string;
@@ -233,10 +238,6 @@ interface SessionConfig {
   lockedAppPackage: string | null;
   model: string | null;
   resetPolicy?: ResetPolicy | null;
-  /** 创建时是否持久化了安全的 source-case 快照。 */
-  sourceSnapshot?: boolean;
-  /** auto 的 native 可用性来自创建时的 source case；显式 plan/goal 不写。 */
-  sourceNativeReady?: boolean;
 }
 
 interface ActiveRun {
@@ -440,25 +441,39 @@ function writeSourceSnapshot(
   rootPath: string,
   sessionId: string,
   sourceCase: GeneratedCase
-): void {
+): SessionSourceSnapshotRef {
   const snapshot = sourceCaseSnapshotSchema.parse(sourceCase);
-  writeFileAtomic(
-    sessionSourceFile(rootPath, sessionId),
-    `${JSON.stringify({ schemaVersion: 1, sourceCase: snapshot }, null, 2)}\n`
-  );
+  const payload = `${JSON.stringify({ schemaVersion: 1, sourceCase: snapshot }, null, 2)}\n`;
+  const file = sessionSourceFile(rootPath, sessionId);
+  writeFileAtomic(file, payload);
+  return {
+    path: path.relative(path.resolve(rootPath), file),
+    sha256: createHash("sha256").update(payload).digest("hex"),
+    nativeReady:
+      isNativeReadySource(sourceCase) && sourceCase.exploreSteps.length === 0
+  };
 }
 
 function readSourceSnapshot(
   rootPath: string,
-  sessionId: string
+  sessionId: string,
+  ref: SessionSourceSnapshotRef
 ): GeneratedCase | null {
+  const expected = path.resolve(sessionSourceFile(rootPath, sessionId));
+  const file = path.resolve(rootPath, ref.path);
+  if (file !== expected) return null;
   try {
-    const parsed = JSON.parse(
-      fs.readFileSync(sessionSourceFile(rootPath, sessionId), "utf8")
-    ) as unknown;
+    const buffer = fs.readFileSync(file);
+    const sha256 = createHash("sha256").update(buffer).digest("hex");
+    if (sha256 !== ref.sha256) return null;
+    const parsed = JSON.parse(buffer.toString("utf8")) as unknown;
     const record = asRecord(parsed);
     if (record === null || record.schemaVersion !== 1) return null;
-    return sourceCaseFromSnapshot(record.sourceCase);
+    const sourceCase = sourceCaseFromSnapshot(record.sourceCase);
+    if (sourceCase === null) return null;
+    const nativeReady =
+      isNativeReadySource(sourceCase) && sourceCase.exploreSteps.length === 0;
+    return nativeReady === ref.nativeReady ? sourceCase : null;
   } catch {
     return null;
   }
@@ -524,13 +539,7 @@ function readConfig(snapshot: SessionSnapshot): SessionConfig {
     strictSoftAssertions: payload?.strictSoftAssertions === true,
     lockedAppPackage: asText(payload?.lockedAppPackage),
     model: asText(payload?.model),
-    resetPolicy,
-    ...(typeof payload?.sourceSnapshot === "boolean"
-      ? { sourceSnapshot: payload.sourceSnapshot }
-      : {}),
-    ...(typeof payload?.sourceNativeReady === "boolean"
-      ? { sourceNativeReady: payload.sourceNativeReady }
-      : {})
+    resetPolicy
   };
 }
 
@@ -1133,9 +1142,16 @@ export class SessionService {
       config
     );
     await this.recordPreconditionEvaluation(session.id, evaluation);
-    await this.store.updateSession(session.id, {
-      status: evaluation.status === "ready" ? "ready" : "needs-input"
-    });
+    try {
+      await this.store.updateSession(session.id, {
+        status: evaluation.status === "ready" ? "ready" : "needs-input"
+      });
+    } catch (error) {
+      if (errorMessage(error).startsWith("running-status-immutable:")) {
+        throw new Error("session-running:concurrent-start");
+      }
+      throw error;
+    }
     return evaluation;
   }
 
@@ -1183,12 +1199,15 @@ export class SessionService {
       planId: plan.id,
       planRevision: 1,
       platform: input.platform,
-      deviceSerial: input.deviceSerial
+      deviceSerial: input.deviceSerial,
+      ...(sourceCase === null
+        ? { sourceSnapshot: null }
+        : {
+            materializeSourceSnapshot: () =>
+              writeSourceSnapshot(this.rootPath, sessionId, sourceCase)
+          })
     };
     await this.store.create(createInput);
-    if (sourceCase !== null) {
-      writeSourceSnapshot(this.rootPath, sessionId, sourceCase);
-    }
     await this.store.savePlan({ sessionId, plan, expectedRevision: 1 });
     for (const confirmation of input.manualConfirmations ?? []) {
       await this.appendConfirmation(sessionId, confirmation);
@@ -1198,15 +1217,7 @@ export class SessionService {
       strictSoftAssertions: input.strictSoftAssertions === true,
       lockedAppPackage: input.lockedAppPackage ?? null,
       model: input.model ?? null,
-      ...(input.resetPolicy === undefined ? {} : { resetPolicy: input.resetPolicy }),
-      ...(sourceCase === null
-        ? {}
-        : {
-            sourceSnapshot: true,
-            sourceNativeReady:
-              isNativeReadySource(sourceCase) &&
-              sourceCase.exploreSteps.length === 0
-          })
+      ...(input.resetPolicy === undefined ? {} : { resetPolicy: input.resetPolicy })
     };
     await this.store.appendEvent(sessionId, {
       type: "session.configured",
@@ -1449,14 +1460,19 @@ export class SessionService {
       throw new Error(`plan-missing:${snapshot.planId}@${String(snapshot.planRevision)}`);
     }
     const config = readConfig(snapshot);
+    const sourceRef = snapshot.sourceSnapshot ?? null;
     const sourceCase =
-      config.sourceSnapshot === true
-        ? readSourceSnapshot(this.rootPath, sessionId)
-        : null;
-    if (config.sourceSnapshot === true && sourceCase === null) {
+      sourceRef === null
+        ? null
+        : readSourceSnapshot(this.rootPath, sessionId, sourceRef);
+    if (sourceRef !== null && sourceCase === null) {
       throw new Error(`source-snapshot-invalid:${sessionId}`);
     }
-    const engine = resolveEngine(config.engine, plan, config.sourceNativeReady);
+    const engine = resolveEngine(
+      config.engine,
+      plan,
+      sourceRef?.nativeReady
+    );
     if (
       engine === "native" &&
       sourceCase !== null &&
@@ -1514,7 +1530,14 @@ export class SessionService {
     await this.recordPreconditionEvaluation(sessionId, evaluation);
     if (evaluation.status !== "ready") {
       if (snapshot.status !== "needs-input") {
-        await this.store.updateSession(sessionId, { status: "needs-input" });
+        try {
+          await this.store.updateSession(sessionId, { status: "needs-input" });
+        } catch (error) {
+          if (errorMessage(error).startsWith("running-status-immutable:")) {
+            throw new Error("session-running:concurrent-start");
+          }
+          throw error;
+        }
       }
       throw new Error(
         `precondition-unmet:${evaluation.issues.map((issue) => issue.code).join(",")}`
@@ -1672,7 +1695,7 @@ export class SessionService {
       sessionConfig.engine,
       snapshot.plan,
       snapshot.platform,
-      sessionConfig.sourceNativeReady
+      snapshot.sourceSnapshot?.nativeReady
     );
     const unsupported = unsupportedControlReason(capabilities, parsed.command);
     if (unsupported !== null) throw new Error(unsupported);
@@ -1724,7 +1747,7 @@ export class SessionService {
       config.engine,
       snapshot.plan,
       snapshot.platform,
-      config.sourceNativeReady
+      snapshot.sourceSnapshot?.nativeReady
     );
   }
 
@@ -1803,7 +1826,7 @@ export class SessionService {
       sessionConfig.engine,
       snapshot.plan,
       snapshot.platform,
-      sessionConfig.sourceNativeReady
+      snapshot.sourceSnapshot?.nativeReady
     );
     const evidence: SessionTriageEvidence = {
       failure,

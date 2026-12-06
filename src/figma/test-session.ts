@@ -51,6 +51,12 @@ export interface SessionAssertionFailures {
   soft: number;
 }
 
+export interface SessionSourceSnapshotRef {
+  path: string;
+  sha256: string;
+  nativeReady: boolean;
+}
+
 export interface SessionGate {
   attemptId: string;
   result: "pass" | "fail";
@@ -101,6 +107,8 @@ export interface TestSession {
   platform: "ios" | "android";
   deviceSerial: string;
   stopRequested?: boolean;
+  /** 创建时持久化的 source-case 快照要求；null/缺省表示显式 plan-only。 */
+  sourceSnapshot?: SessionSourceSnapshotRef | null;
   startedAt: string | null;
   finishedAt: string | null;
   result: SessionResult | null;
@@ -140,6 +148,9 @@ export interface CreateSessionInput {
   planRevision?: number;
   platform: "ios" | "android";
   deviceSerial: string;
+  sourceSnapshot?: SessionSourceSnapshotRef | null;
+  /** 在 session 锁内写快照并返回元数据；用于保证 create 与快照同源。 */
+  materializeSourceSnapshot?: () => SessionSourceSnapshotRef;
   stopRequested?: boolean;
   startedAt?: string | null;
   finishedAt?: string | null;
@@ -283,6 +294,12 @@ const sessionStepResultSchema: z.ZodType<SessionStepResult> = z.strictObject({
   severity: sessionSeveritySchema.optional()
 });
 
+const sourceSnapshotRefSchema: z.ZodType<SessionSourceSnapshotRef> = z.strictObject({
+  path: z.string().trim().min(1),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  nativeReady: z.boolean()
+});
+
 const testSessionSchema: z.ZodType<TestSession> = z
   .strictObject({
     id: idSchema,
@@ -296,6 +313,7 @@ const testSessionSchema: z.ZodType<TestSession> = z
     platform: z.enum(["ios", "android"]),
     deviceSerial: z.string(),
     stopRequested: z.boolean().optional(),
+    sourceSnapshot: sourceSnapshotRefSchema.nullable().optional(),
     startedAt: z.string().nullable(),
     finishedAt: z.string().nullable(),
     result: sessionResultSchema.nullable()
@@ -758,6 +776,8 @@ export class SessionStore {
       if (this.readDocument(id) !== null) {
         throw new Error(`session-exists:${id}`);
       }
+      const sourceSnapshot =
+        input.materializeSourceSnapshot?.() ?? input.sourceSnapshot;
       const session = testSessionSchema.parse({
         id,
         sessionGroupId: input.sessionGroupId ?? id,
@@ -775,6 +795,7 @@ export class SessionStore {
         ...(input.stopRequested === undefined
           ? {}
           : { stopRequested: input.stopRequested }),
+        ...(sourceSnapshot === undefined ? {} : { sourceSnapshot }),
         startedAt: input.startedAt ?? null,
         finishedAt: input.finishedAt ?? null,
         result: null
@@ -1125,6 +1146,13 @@ export class SessionStore {
     }
     return this.withSessionLock(sessionId, async () => {
       const document = this.requireDocument(sessionId);
+      if (
+        document.session.status === "running" &&
+        patch.status !== undefined &&
+        patch.status !== "running"
+      ) {
+        throw new Error(`running-status-immutable:${patch.status}`);
+      }
       if (
         patch.status === "needs-input" &&
         (document.attempts.length > 0 || document.session.result !== null)
