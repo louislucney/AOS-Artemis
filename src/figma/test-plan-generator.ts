@@ -4,7 +4,13 @@ import { z } from "zod";
 
 import { describeChatError, type ChatFn, type ChatMessage } from "../llm/chat.js";
 import type { GeneratedCase } from "./design-store.js";
-import type { PlanStep, PlanStepDraft, TestPlan } from "./test-plan.js";
+import type {
+  ActionPlanStep,
+  ManualPlanStep,
+  PlanStep,
+  PlanStepDraft,
+  TestPlan
+} from "./test-plan.js";
 import { applyPlanEdit, createTestPlan } from "./test-plan.js";
 import type { StructuredAction } from "./structured-actions.js";
 
@@ -181,6 +187,13 @@ function summarizeStep(step: PlanStep): string {
   }
 }
 
+/** P0 局部重生成只改写动作/人工说明，不重写断言、等待或启动语义。 */
+export function isRegenerablePlanStep(
+  step: PlanStep
+): step is ActionPlanStep | ManualPlanStep {
+  return step.kind === "action" || step.kind === "manual";
+}
+
 async function requestHighLevelPlan(
   goal: string,
   taskDesc: string | undefined,
@@ -333,7 +346,7 @@ export async function regenerateTestPlanStep(
     throw invalid(`未找到步骤：${request.stepId}`);
   }
   const target = plan.steps[stepIndex];
-  if (target.kind !== "action" && target.kind !== "manual") {
+  if (!isRegenerablePlanStep(target)) {
     throw invalid(`步骤 ${target.id}（${target.kind}）不支持局部重生成`);
   }
   if (request.expectedRevision !== plan.revision) {

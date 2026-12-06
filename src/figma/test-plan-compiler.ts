@@ -224,7 +224,7 @@ function isUneditedProjection(sourceCase: GeneratedCase, plan: TestPlan): boolea
   }
 }
 
-function isNativeReadySource(sourceCase: GeneratedCase): boolean {
+export function isNativeReadySource(sourceCase: GeneratedCase): boolean {
   if (sourceCase.engine !== "native" && sourceCase.engine !== "auto") return false;
   if (sourceCase.engineReason != null) return false;
   if (

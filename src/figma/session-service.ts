@@ -1,0 +1,2032 @@
+import path from "node:path";
+
+import { z } from "zod";
+
+import {
+  classifyIosSerial
+} from "../device/ios.js";
+import {
+  checkAndroidBootState,
+  checkAndroidDeviceStorage,
+  checkHostDisk,
+  checkIosDeviceStorage,
+  guidedHostGate,
+  type GuidedHostCheck,
+  type GuidedRiskEvent
+} from "./host-preflight.js";
+import { parseResetPolicy, type ResetPolicy } from "../device/reset-policy.js";
+import { log, logWarn } from "../log.js";
+import { makeChatForRuntime } from "../llm/pool/chat-factory.js";
+import type { ChatFn } from "../llm/chat.js";
+import { redactSecretValues } from "../redaction.js";
+import { loadWebSecrets, type SecretEntry } from "../web/llm/secrets.js";
+import type { Runtime } from "../runtime.js";
+import { errorMessage } from "../util.js";
+import { defaultListDevices } from "../workflow/devices.js";
+import type { GeneratedCase } from "./design-store.js";
+import { loadGeneratedCases } from "./design-store.js";
+import {
+  evaluateSessionPreconditions,
+  type ManualConfirmation,
+  type Precondition,
+  type SessionPreconditionResult
+} from "./session-preconditions.js";
+import {
+  capabilitiesForEngine,
+  sessionControlRequestSchema,
+  unsupportedControlReason,
+  type ExecutionCapabilities,
+  type SessionControlRequest
+} from "./session-control.js";
+import {
+  buildSessionTriage,
+  type SessionTriage,
+  type SessionTriageEvidence,
+  type SessionTriageStepEvidence
+} from "./session-result.js";
+import { executeSuiteBatch } from "./suite-batch.js";
+import type {
+  SuiteCaseResult,
+  SuiteRunOptions,
+  SuiteRunReport
+} from "./suite-runner.js";
+import {
+  compileNativePlan,
+  compileProxyPlan,
+  isNativeReadySource,
+  materializeCompiledCase,
+  type CompiledPlan
+} from "./test-plan-compiler.js";
+import {
+  generateTestPlan,
+  isRegenerablePlanStep,
+  planFromGeneratedCase,
+  regenerateTestPlanStep
+} from "./test-plan-generator.js";
+import {
+  applyPlanEdit,
+  planStepSchema,
+  testPlanSchema,
+  type PlanStepDraft,
+  type TestIntent,
+  type TestPlan
+} from "./test-plan.js";
+import {
+  SessionStore,
+  type CreateSessionInput as StoreCreateSessionInput,
+  type SessionAttempt,
+  type SessionAttemptKind,
+  type SessionAssertionFailures,
+  type SessionEvent,
+  type SessionResult,
+  type SessionSnapshot,
+  type SessionStatus,
+  type SessionStepResult,
+  type SessionStepStatus,
+  type SessionUnverifiedCause,
+  type SessionVerdict,
+  type TestSession
+} from "./test-session.js";
+import {
+  parseExecutionEvidenceStep,
+  readSafeTraceSteps,
+  type ExecutionEvidenceStepSummary
+} from "./execution-evidence.js";
+import type { FailureClassification } from "../artemis/failure-taxonomy.js";
+
+export type SessionEngineMode = "auto" | "native" | "proxy";
+export type SessionRunEngine = "native" | "proxy";
+
+export interface CreateSessionInput {
+  id?: string;
+  sessionGroupId?: string;
+  projectId?: string;
+  taskId?: string | null;
+  intent?: TestIntent;
+  platform: "ios" | "android";
+  deviceSerial: string;
+  engine?: SessionEngineMode;
+  plan?: TestPlan;
+  sourceCase?: GeneratedCase;
+  goal?: string;
+  taskDesc?: string;
+  planId?: string;
+  testsPath?: string;
+  caseId?: string;
+  secrets?: SecretEntry[];
+  manualConfirmations?: ManualConfirmation[];
+  resetPolicy?: ResetPolicy | null;
+  lockedAppPackage?: string | null;
+  strictSoftAssertions?: boolean;
+  model?: string;
+}
+
+export interface SessionStartOptions {
+  commandId: string;
+  acceptedWarnings?: string[];
+  expectedPlanRevision?: number;
+  strictSoftAssertions?: boolean;
+}
+
+export type UpdatePlanInput =
+  | { expectedRevision: number; steps: PlanStepDraft[] }
+  | { expectedRevision: number; plan: TestPlan };
+
+export interface RegenerateStepInput {
+  stepId: string;
+  instruction: string;
+  expectedRevision: number;
+}
+
+export interface RegeneratePlanInput {
+  expectedRevision: number;
+  goal?: string;
+  taskDesc?: string;
+}
+
+export interface ResolvePreconditionInput {
+  instruction: string;
+  actor: string;
+  at?: string;
+  expectedPlanRevision?: number;
+}
+
+export interface SessionCommandReceipt {
+  receiptId: string;
+  commandId: string;
+  sessionId: string;
+  kind: "start" | "stop" | "retry-case";
+  acceptedAt: string;
+  attemptId?: string;
+}
+
+export interface SessionRunRequest {
+  sessionId: string;
+  attemptId: string;
+  plan: TestPlan;
+  planRevision: number;
+  planStepIdByIndex: Record<number, string>;
+  engine: SessionRunEngine;
+  platform: "ios" | "android";
+  deviceSerial: string;
+  testsPath: string;
+  secrets: SecretEntry[];
+  resetPolicy: ResetPolicy | null;
+  strictSoftAssertions: boolean;
+  lockedAppPackage: string | null;
+  model: string | null;
+  acceptedWarnings: string[];
+  onCaseEvent: NonNullable<SuiteRunOptions["onCaseEvent"]>;
+  onStepEvent: NonNullable<SuiteRunOptions["onStepEvent"]>;
+  onTracePoll: NonNullable<SuiteRunOptions["onTracePoll"]>;
+  shouldAbort: () => boolean;
+}
+
+export interface SessionRunOutcome {
+  report: SuiteRunReport;
+  manifestPath?: string | null;
+  runId?: string | null;
+}
+
+export type SessionRunTests = (
+  request: SessionRunRequest
+) => Promise<SuiteRunReport | SessionRunOutcome>;
+
+export interface SessionHostPreflight {
+  checks: GuidedHostCheck[];
+  devicePresent: boolean | null;
+}
+
+export type SessionHostChecks = (session: TestSession) => Promise<SessionHostPreflight>;
+
+export interface SessionServiceOptions {
+  runtime?: Runtime;
+  store?: SessionStore;
+  ownerId?: string;
+  now?: () => Date;
+  newId?: () => string;
+  runTests?: SessionRunTests;
+  hostChecks?: SessionHostChecks;
+  readTraceSteps?: (traceId: string) => ExecutionEvidenceStepSummary[] | null;
+  secrets?: SecretEntry[] | (() => Promise<SecretEntry[]>);
+  chat?: ChatFn | null;
+  env?: NodeJS.ProcessEnv;
+  log?: (line: string) => void;
+}
+
+export interface SessionExport {
+  schemaVersion: 1;
+  session: TestSession;
+  plan: TestPlan | null;
+  result: SessionResult | null;
+  attempts: SessionAttempt[];
+  events: SessionEvent[];
+  warnings: string[];
+  capabilities: ExecutionCapabilities;
+  triage: SessionTriage;
+}
+
+interface SessionConfig {
+  engine: SessionEngineMode;
+  strictSoftAssertions: boolean;
+  lockedAppPackage: string | null;
+  model: string | null;
+  resetPolicy?: ResetPolicy | null;
+  /** auto 的 native 可用性来自创建时的 source case；显式 plan/goal 不写。 */
+  sourceNativeReady?: boolean;
+}
+
+interface ActiveRun {
+  attemptId: string;
+  engine: SessionRunEngine;
+  abort: boolean;
+  promise: Promise<void>;
+}
+
+interface RunMapping {
+  status: SessionAttempt["status"];
+  verdict: SessionVerdict;
+  assertionFailures: SessionAssertionFailures;
+  reason?: string;
+  unverifiedCause?: SessionUnverifiedCause;
+}
+
+const TERMINAL_STATUSES = new Set<SessionStatus>(["completed", "cancelled", "error"]);
+const EDITABLE_STATUSES = new Set<SessionStatus>(["planning", "ready", "needs-input"]);
+
+const commandIdSchema = z.string().trim().min(1);
+const positiveRevisionSchema = z.number().int().positive();
+
+const startOptionsSchema = z.strictObject({
+  commandId: commandIdSchema,
+  acceptedWarnings: z.array(z.string()).optional(),
+  expectedPlanRevision: positiveRevisionSchema.optional(),
+  strictSoftAssertions: z.boolean().optional()
+});
+
+const updatePlanSchema = z.union([
+  z.strictObject({
+    expectedRevision: positiveRevisionSchema,
+    steps: z.array(planStepSchema)
+  }),
+  z.strictObject({
+    expectedRevision: positiveRevisionSchema,
+    plan: testPlanSchema
+  })
+]);
+
+const regenerateStepSchema = z.strictObject({
+  stepId: z.string().trim().min(1),
+  instruction: z.string().trim().min(1),
+  expectedRevision: positiveRevisionSchema
+});
+
+const regeneratePlanSchema = z.strictObject({
+  expectedRevision: positiveRevisionSchema,
+  goal: z.string().trim().min(1).optional(),
+  taskDesc: z.string().trim().min(1).optional()
+});
+
+const resolvePreconditionSchema = z.strictObject({
+  instruction: z.string().trim().min(1),
+  actor: z.string().trim().min(1),
+  at: z.string().trim().min(1).optional(),
+  expectedPlanRevision: positiveRevisionSchema.optional()
+});
+
+function isTerminal(status: SessionStatus): boolean {
+  return TERMINAL_STATUSES.has(status);
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function asText(value: unknown): string | null {
+  return typeof value === "string" && value.trim() !== "" ? value : null;
+}
+
+function asStringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === "string")
+    : [];
+}
+
+function asPositiveInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
+}
+
+function hasControlCharacter(value: string): boolean {
+  for (const char of value) {
+    const code = char.codePointAt(0);
+    if (code !== undefined && code < 0x20) return true;
+  }
+  return false;
+}
+
+function safeSegment(value: string, label: string): string {
+  if (
+    value.trim() === "" ||
+    value !== value.trim() ||
+    value === "." ||
+    value === ".." ||
+    hasControlCharacter(value) ||
+    /[\\/:*?"<>|]/.test(value)
+  ) {
+    throw new Error(`invalid-${label}: ${value}`);
+  }
+  return value;
+}
+
+export function sessionAttemptDir(
+  rootPath: string,
+  sessionId: string,
+  attemptId: string
+): string {
+  return path.join(
+    path.resolve(rootPath),
+    ".artemis",
+    "design",
+    "session-attempts",
+    safeSegment(sessionId, "session-id"),
+    safeSegment(attemptId, "attempt-id")
+  );
+}
+
+function nextAttemptId(attempts: readonly SessionAttempt[]): string {
+  let number = attempts.length + 1;
+  while (attempts.some((attempt) => attempt.attemptId === `attempt-${String(number)}`)) {
+    number += 1;
+  }
+  return `attempt-${String(number)}`;
+}
+
+function receiptFor(
+  sessionId: string,
+  commandId: string,
+  kind: SessionCommandReceipt["kind"],
+  acceptedAt: string,
+  attemptId?: string
+): SessionCommandReceipt {
+  return {
+    receiptId: `receipt-${commandId}`,
+    commandId,
+    sessionId,
+    kind,
+    acceptedAt,
+    ...(attemptId === undefined ? {} : { attemptId })
+  };
+}
+
+function findReceipt(
+  snapshot: SessionSnapshot,
+  commandId: string
+): SessionCommandReceipt | null {
+  for (const event of snapshot.events) {
+    if (event.type !== "command.received") continue;
+    const payload = asRecord(event.payload);
+    if (payload === null || payload.commandId !== commandId) continue;
+    const receiptId = asText(payload.receiptId);
+    const kind = payload.kind;
+    const acceptedAt = asText(payload.acceptedAt);
+    if (
+      receiptId === null ||
+      acceptedAt === null ||
+      (kind !== "start" && kind !== "stop" && kind !== "retry-case")
+    ) {
+      continue;
+    }
+    return {
+      receiptId,
+      commandId,
+      sessionId: snapshot.id,
+      kind,
+      acceptedAt,
+      ...(typeof payload.attemptId === "string" ? { attemptId: payload.attemptId } : {})
+    };
+  }
+  return null;
+}
+
+function readConfig(snapshot: SessionSnapshot): SessionConfig {
+  const event = [...snapshot.events]
+    .reverse()
+    .find((entry) => entry.type === "session.configured");
+  const payload = asRecord(event?.payload);
+  const engine = payload?.engine;
+  const resetPolicy =
+    payload?.resetPolicy === null
+      ? null
+      : parseResetPolicy(payload?.resetPolicy);
+  return {
+    engine: engine === "native" || engine === "proxy" ? engine : "auto",
+    strictSoftAssertions: payload?.strictSoftAssertions === true,
+    lockedAppPackage: asText(payload?.lockedAppPackage),
+    model: asText(payload?.model),
+    resetPolicy,
+    ...(typeof payload?.sourceNativeReady === "boolean"
+      ? { sourceNativeReady: payload.sourceNativeReady }
+      : {})
+  };
+}
+
+function readLastRunOptions(snapshot: SessionSnapshot): {
+  acceptedWarnings?: string[];
+  strictSoftAssertions?: boolean;
+} {
+  const event = [...snapshot.events]
+    .reverse()
+    .find((entry) => entry.type === "session.run-started");
+  const payload = asRecord(event?.payload);
+  return {
+    ...(payload === null ? {} : { acceptedWarnings: asStringArray(payload.acceptedWarnings) }),
+    ...(payload !== null && typeof payload.strictSoftAssertions === "boolean"
+      ? { strictSoftAssertions: payload.strictSoftAssertions }
+      : {})
+  };
+}
+
+function readConfirmations(snapshot: SessionSnapshot): ManualConfirmation[] {
+  const out: ManualConfirmation[] = [];
+  for (const event of snapshot.events) {
+    if (event.type !== "precondition.confirmed") continue;
+    const payload = asRecord(event.payload);
+    const instruction = asText(payload?.instruction);
+    const planRevision = asPositiveInt(payload?.planRevision);
+    const actor = asText(payload?.actor);
+    const at = asText(payload?.at);
+    if (instruction === null || planRevision === null || actor === null || at === null) {
+      continue;
+    }
+    out.push({ instruction, planRevision, actor, at });
+  }
+  return out;
+}
+
+function planPreconditions(intent: TestIntent, plan: TestPlan): Precondition[] {
+  const out: Precondition[] = [];
+  const manualInstructions = new Set<string>();
+  for (const need of intent.dataNeeds ?? []) {
+    out.push(need);
+    if (need.kind === "manual") manualInstructions.add(need.instruction);
+  }
+  for (const step of plan.steps) {
+    if (step.kind !== "manual" || manualInstructions.has(step.instruction)) continue;
+    out.push({ kind: "manual", instruction: step.instruction });
+    manualInstructions.add(step.instruction);
+  }
+  return out;
+}
+
+function launchReset(plan: TestPlan): ResetPolicy | null {
+  for (const step of plan.steps) {
+    if (step.kind === "launch") return step.reset;
+  }
+  return null;
+}
+
+function planHasNativeStructuredPath(plan: TestPlan): boolean {
+  return plan.steps.some(
+    (step) =>
+      step.kind === "assert" ||
+      step.kind === "wait" ||
+      (step.kind === "action" && step.action.structured !== undefined)
+  );
+}
+
+function resolveEngine(
+  mode: SessionEngineMode,
+  plan: TestPlan | null,
+  sourceNativeReady?: boolean
+): SessionRunEngine {
+  if (mode === "native" || mode === "proxy") return mode;
+  if (sourceNativeReady === false) return "proxy";
+  return plan !== null && planHasNativeStructuredPath(plan) ? "native" : "proxy";
+}
+
+function capabilitiesFor(
+  mode: SessionEngineMode,
+  plan: TestPlan | null,
+  platform: "ios" | "android",
+  sourceNativeReady?: boolean
+): ExecutionCapabilities {
+  const engine = resolveEngine(mode, plan, sourceNativeReady);
+  return capabilitiesForEngine(
+    engine === "native" ? "native" : platform === "ios" ? "ios-llm" : "proxy",
+    "p0"
+  );
+}
+
+function completedManualStepIds(
+  plan: TestPlan,
+  confirmations: readonly ManualConfirmation[],
+  revision: number
+): Set<string> {
+  const out = new Set<string>();
+  for (const step of plan.steps) {
+    if (step.kind !== "manual") continue;
+    const confirmed = confirmations.some(
+      (entry) =>
+        entry.instruction === step.instruction &&
+        entry.planRevision === revision &&
+        entry.actor.trim() !== "" &&
+        Number.isFinite(Date.parse(entry.at))
+    );
+    if (confirmed) out.add(step.id);
+  }
+  return out;
+}
+
+function formatCompileFailure(issues: readonly { code: string; stepId?: string }[]): string {
+  return `native-compile-failed: ${issues
+    .map((issue) => (issue.stepId === undefined ? issue.code : `${issue.code}@${issue.stepId}`))
+    .join(",")}`;
+}
+
+function invertStepIndex(stepIndexById: Readonly<Record<string, number>>): Record<number, string> {
+  const out: Record<number, string> = {};
+  for (const [stepId, index] of Object.entries(stepIndexById)) out[index] = stepId;
+  return out;
+}
+
+function isCounter(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function readAssertionFailures(value: unknown): SessionAssertionFailures | null {
+  const record = asRecord(value);
+  if (record === null) return null;
+  return isCounter(record.hard) && isCounter(record.soft)
+    ? { hard: record.hard, soft: record.soft }
+    : null;
+}
+
+function mapStepStatus(status: unknown): SessionStepStatus {
+  switch (status) {
+    case "passed":
+    case "ok":
+      return "passed";
+    case "failed":
+    case "error":
+      return "failed";
+    case "skipped":
+      return "skipped";
+    default:
+      return "warning";
+  }
+}
+
+function inferVerdict(
+  caseResult: SuiteCaseResult,
+  counters: SessionAssertionFailures
+): SessionVerdict {
+  if (caseResult.executionVerdict !== undefined) return caseResult.executionVerdict;
+  if (caseResult.status === "passed") {
+    return counters.soft > 0 ? "passed-with-warnings" : "passed";
+  }
+  if (caseResult.status === "failed") return "failed";
+  return "unverified";
+}
+
+function mapRunOutcome(
+  report: SuiteRunReport,
+  caseResult: SuiteCaseResult | undefined,
+  engine: SessionRunEngine,
+  stopRequested: boolean
+): RunMapping {
+  if (caseResult === undefined) {
+    if (stopRequested) {
+      return {
+        status: "cancelled",
+        verdict: "unverified",
+        assertionFailures: { hard: 0, soft: 0 },
+        reason: "执行已取消，未执行完整用例",
+        unverifiedCause: "no-executed"
+      };
+    }
+    const reason = report.error?.trim() ?? "no-executed";
+    return {
+      status: "error",
+      verdict: "unverified",
+      assertionFailures: { hard: 0, soft: 0 },
+      reason,
+      ...(reason === "no-executed" ? { unverifiedCause: "no-executed" as const } : {})
+    };
+  }
+
+  const counters = readAssertionFailures(caseResult.assertionFailures);
+  if (counters === null || (report.unknownAssertionCounters ?? 0) > 0) {
+    return {
+      status: "error",
+      verdict: "unverified",
+      assertionFailures: counters ?? { hard: 0, soft: 0 },
+      reason: "assertion-counters-unknown"
+    };
+  }
+
+  if (stopRequested && engine === "proxy" && caseResult.status !== "passed") {
+    return {
+      status: "cancelled",
+      verdict: "unverified",
+      assertionFailures: counters,
+      reason: "执行已取消，当前用例未完成",
+      unverifiedCause: "no-executed"
+    };
+  }
+  if (stopRequested && engine === "native" && report.executed === 0) {
+    return {
+      status: "cancelled",
+      verdict: "unverified",
+      assertionFailures: counters,
+      reason: "执行已取消，未执行完整用例",
+      unverifiedCause: "no-executed"
+    };
+  }
+
+  if (caseResult.status === "submit-error" || caseResult.status === "timeout") {
+    return {
+      status: "error",
+      verdict: "unverified",
+      assertionFailures: counters,
+      reason: caseResult.error ?? `case-${caseResult.status}`
+    };
+  }
+
+  const verdict = inferVerdict(caseResult, counters);
+  if (verdict === "unverified") {
+    return {
+      status: "completed",
+      verdict: "unverified",
+      assertionFailures: counters,
+      reason: caseResult.error ?? "unverified",
+      ...(engine === "proxy"
+        ? { unverifiedCause: "proxy-assertions-unresolved" as const }
+        : {})
+    };
+  }
+  return {
+    status: "completed",
+    verdict,
+    assertionFailures: counters,
+    ...(caseResult.error === null || caseResult.error === undefined
+      ? {}
+      : { reason: caseResult.error })
+  };
+}
+
+function redactValue(value: unknown, secrets: readonly string[]): unknown {
+  if (typeof value === "string") {
+    return secrets.length === 0 ? value : redactSecrets(value, secrets);
+  }
+  if (Array.isArray(value)) return value.map((entry) => redactValue(entry, secrets));
+  const record = asRecord(value);
+  if (record === null) return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    out[key] = redactValue(entry, secrets);
+  }
+  return out;
+}
+
+function redactFailure(
+  failure: FailureClassification,
+  secrets: readonly string[]
+): FailureClassification {
+  return {
+    ...failure,
+    reason: redactSecrets(failure.reason, secrets),
+    evidence: failure.evidence.map((entry) => redactSecrets(entry, secrets))
+  };
+}
+
+function redactSecrets(text: string, secrets: readonly string[]): string {
+  return redactSecretValues(text, secrets);
+}
+
+function parseFailureClassification(value: unknown): FailureClassification | null {
+  const record = asRecord(value);
+  if (record === null) return null;
+  const domains = new Set([
+    "app-defect",
+    "environment",
+    "api-error",
+    "data-environment",
+    "behavior-or-design",
+    "design-inference",
+    "case-defect",
+    "unclassified"
+  ]);
+  const confidence = record.confidence;
+  const domain = record.domain;
+  const reason = asText(record.reason);
+  if (
+    typeof domain !== "string" ||
+    !domains.has(domain) ||
+    (confidence !== "high" && confidence !== "medium" && confidence !== "low") ||
+    reason === null ||
+    !Array.isArray(record.evidence)
+  ) {
+    return null;
+  }
+  return {
+    domain: domain as FailureClassification["domain"],
+    confidence,
+    reason,
+    evidence: asStringArray(record.evidence)
+  };
+}
+
+async function defaultHostChecks(
+  runtime: Runtime,
+  session: TestSession,
+  env: NodeJS.ProcessEnv
+): Promise<SessionHostPreflight> {
+  const checks: GuidedHostCheck[] = [];
+  const disk = await checkHostDisk({ rootPath: runtime.project.rootDir, env });
+  checks.push({ ok: disk.ok, reason: disk.reason, message: disk.message });
+  let devices;
+  try {
+    devices = await defaultListDevices(runtime);
+  } catch (error) {
+    checks.push({
+      ok: false,
+      reason: null,
+      message: `设备盘点失败：${errorMessage(error)}`
+    });
+    return { checks, devicePresent: false };
+  }
+  const present = devices.some((device) => device.serial === session.deviceSerial);
+  if (present && session.platform === "android") {
+    const storage = await checkAndroidDeviceStorage({
+      serial: session.deviceSerial,
+      env
+    });
+    checks.push({
+      ok: storage.ok,
+      reason: storage.reason,
+      message: storage.message,
+      serial: storage.serial
+    });
+    const boot = await checkAndroidBootState({ serial: session.deviceSerial, env });
+    checks.push({
+      ok: boot.ok,
+      reason: boot.reason,
+      message: boot.message,
+      serial: boot.serial
+    });
+  } else if (present && classifyIosSerial(session.deviceSerial) === "device") {
+    const storage = await checkIosDeviceStorage({
+      serial: session.deviceSerial,
+      env
+    });
+    checks.push({
+      ok: storage.ok,
+      reason: storage.reason,
+      message: storage.message,
+      serial: storage.serial
+    });
+  }
+  return { checks, devicePresent: present };
+}
+
+function isRunOutcome(value: SuiteRunReport | SessionRunOutcome): value is SessionRunOutcome {
+  return asRecord(value) !== null && asRecord((value as SessionRunOutcome).report) !== null;
+}
+
+function stepEvidenceFromPayload(payload: unknown): SessionTriageStepEvidence | null {
+  const record = asRecord(payload);
+  if (record === null) return null;
+  const index =
+    typeof record.stepIndex === "number"
+      ? record.stepIndex
+      : typeof record.index === "number"
+        ? record.index
+        : null;
+  const action = asText(record.action);
+  if (index === null || action === null) return null;
+  const status = asText(record.status);
+  const stepId = asText(record.stepId);
+  const screenshotPath = asText(record.screenshotPath);
+  const axPath = asText(record.axPath);
+  const axSummary = asText(record.axSummary);
+  return {
+    index,
+    ...(stepId === null ? {} : { stepId }),
+    ...(status === null ? {} : { status }),
+    ...(screenshotPath === null ? {} : { screenshotPath }),
+    ...(axPath === null ? {} : { axPath }),
+    ...(axSummary === null ? {} : { axSummary })
+  };
+}
+
+export class SessionService {
+  readonly store: SessionStore;
+  private readonly rootPath: string;
+  private readonly runtime: Runtime | null;
+  private readonly now: () => Date;
+  private readonly newId: () => string;
+  private readonly runTestsOption: SessionRunTests | null;
+  private readonly hostChecksOption: SessionHostChecks | null;
+  private readonly readTraceStepsOption:
+    | ((traceId: string) => ExecutionEvidenceStepSummary[] | null)
+    | null;
+  private readonly secretsOption: SecretEntry[] | (() => Promise<SecretEntry[]>) | null;
+  private readonly chatOption: ChatFn | null | undefined;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly logLine: (line: string) => void;
+  private readonly activeRuns = new Map<string, ActiveRun>();
+  private readonly startingSessions = new Set<string>();
+
+  constructor(rootPath: string, options: SessionServiceOptions = {}) {
+    this.rootPath = path.resolve(rootPath);
+    this.runtime = options.runtime ?? null;
+    this.now = options.now ?? (() => new Date());
+    this.newId = options.newId ?? (() => `sess-${String(Date.now())}-${String(Math.random()).slice(2)}`);
+    this.store =
+      options.store ??
+      new SessionStore(this.rootPath, {
+        ...(options.ownerId === undefined ? {} : { ownerId: options.ownerId }),
+        ...(options.now === undefined ? {} : { now: options.now }),
+        ...(options.newId === undefined ? {} : { newId: options.newId })
+      });
+    this.runTestsOption = options.runTests ?? null;
+    this.hostChecksOption = options.hostChecks ?? null;
+    this.readTraceStepsOption = options.readTraceSteps ?? null;
+    this.secretsOption = options.secrets ?? null;
+    this.chatOption = options.chat;
+    this.env = options.env ?? process.env;
+    this.logLine = options.log ?? ((line) => log(line));
+  }
+
+  get ownerId(): string {
+    return this.store.ownerId;
+  }
+
+  private nowIso(): string {
+    return this.now().toISOString();
+  }
+
+  private async resolveChat(): Promise<ChatFn | null> {
+    if (this.chatOption !== undefined) return this.chatOption;
+    const runtime = this.runtime;
+    if (runtime === null) return null;
+    const entry = await runtime.activeEntry().catch(() => null);
+    if (entry === null || !entry.model) return null;
+    if (!entry.poolTokenId && (!entry.baseUrl || !entry.apiKey)) return null;
+    try {
+      return await makeChatForRuntime({
+        store: runtime.store,
+        projectRoot: runtime.project.rootDir,
+        env: { ...(runtime.project.dotenvValues ?? {}), ...this.env },
+        entry
+      });
+    } catch (error) {
+      logWarn(`Guided Session LLM 不可用：${errorMessage(error)}`);
+      return null;
+    }
+  }
+
+  private async loadSecrets(override?: SecretEntry[]): Promise<SecretEntry[]> {
+    if (override !== undefined) return override;
+    if (this.secretsOption !== null) {
+      return typeof this.secretsOption === "function"
+        ? this.secretsOption()
+        : this.secretsOption;
+    }
+    if (this.runtime === null) return [];
+    return loadWebSecrets({
+      store: this.runtime.store,
+      rootPath: this.rootPath,
+      env: this.env
+    }).catch(() => []);
+  }
+
+  private async buildPlan(input: CreateSessionInput, sessionId: string): Promise<TestPlan> {
+    if (input.plan !== undefined) {
+      const plan = testPlanSchema.parse(input.plan);
+      if (plan.revision !== 1) {
+        throw new Error(`session-plan-revision:${String(plan.revision)}`);
+      }
+      return plan;
+    }
+    if (input.sourceCase !== undefined) {
+      return planFromGeneratedCase(input.sourceCase, {
+        planId: input.planId ?? `plan-${sessionId}`
+      });
+    }
+    if (input.testsPath !== undefined || input.caseId !== undefined) {
+      if (this.runtime === null) throw new Error("session-runtime-required");
+      const cases = loadGeneratedCases(this.runtime.configDirAbs, {
+        ...(input.testsPath === undefined ? {} : { testsPath: input.testsPath })
+      });
+      const found = cases?.find((entry) => entry.id === input.caseId);
+      if (found === undefined) {
+        throw new Error(`session-case-not-found:${input.caseId ?? ""}`);
+      }
+      return planFromGeneratedCase(found, {
+        planId: input.planId ?? `plan-${sessionId}`
+      });
+    }
+    const goal = input.goal?.trim() ?? "";
+    if (goal === "") throw new Error("session-plan-required");
+    const chat = await this.resolveChat();
+    return generateTestPlan(
+      {
+        goal,
+        ...(input.taskDesc === undefined ? {} : { taskDesc: input.taskDesc }),
+        planId: input.planId ?? `plan-${sessionId}`
+      },
+      { chat }
+    );
+  }
+
+  private evaluatePreconditions(
+    session: TestSession,
+    plan: TestPlan,
+    secrets: readonly SecretEntry[],
+    confirmations: readonly ManualConfirmation[],
+    config: SessionConfig
+  ): SessionPreconditionResult {
+    return evaluateSessionPreconditions({
+      currentPlanRevision: plan.revision,
+      preconditions: planPreconditions(session.intent, plan),
+      secrets,
+      manualConfirmations: confirmations,
+      resetPolicy: config.resetPolicy ?? launchReset(plan),
+      env: this.env
+    });
+  }
+
+  private async recordPreconditionEvaluation(
+    sessionId: string,
+    evaluation: SessionPreconditionResult
+  ): Promise<void> {
+    await this.store.appendEvent(sessionId, {
+      type: "precondition.evaluated",
+      payload:
+        evaluation.status === "ready"
+          ? { status: "ready", resetPolicy: evaluation.resetPolicy }
+          : { status: "needs-input", issues: evaluation.issues }
+    });
+  }
+
+  private async applyReadiness(
+    session: TestSession,
+    plan: TestPlan,
+    config: SessionConfig,
+    secrets: readonly SecretEntry[],
+    confirmations: readonly ManualConfirmation[]
+  ): Promise<SessionPreconditionResult> {
+    const evaluation = this.evaluatePreconditions(
+      session,
+      plan,
+      secrets,
+      confirmations,
+      config
+    );
+    await this.recordPreconditionEvaluation(session.id, evaluation);
+    await this.store.updateSession(session.id, {
+      status: evaluation.status === "ready" ? "ready" : "needs-input"
+    });
+    return evaluation;
+  }
+
+  private async appendConfirmation(
+    sessionId: string,
+    confirmation: ManualConfirmation
+  ): Promise<void> {
+    await this.store.appendEvent(sessionId, {
+      type: "precondition.confirmed",
+      payload: {
+        instruction: confirmation.instruction,
+        planRevision: confirmation.planRevision,
+        actor: confirmation.actor,
+        at: confirmation.at
+      }
+    });
+  }
+
+  async createSession(input: CreateSessionInput): Promise<SessionSnapshot> {
+    if (input.platform !== "ios" && input.platform !== "android") {
+      throw new Error(`invalid-platform:${String(input.platform)}`);
+    }
+    if (input.deviceSerial.trim() === "") {
+      throw new Error("invalid-device-serial");
+    }
+    const engine = input.engine ?? "auto";
+    if (engine !== "auto" && engine !== "native" && engine !== "proxy") {
+      throw new Error(`invalid-engine:${String(engine)}`);
+    }
+    const sessionId = input.id ?? this.newId();
+    const plan = await this.buildPlan(input, sessionId);
+    const intent: TestIntent = input.intent ?? {
+      goal: plan.source.intent,
+      platforms: [input.platform]
+    };
+    const createInput: StoreCreateSessionInput = {
+      id: sessionId,
+      ...(input.sessionGroupId === undefined ? {} : { sessionGroupId: input.sessionGroupId }),
+      ...(input.projectId === undefined ? {} : { projectId: input.projectId }),
+      taskId: input.taskId ?? null,
+      status: "planning",
+      intent,
+      planId: plan.id,
+      planRevision: 1,
+      platform: input.platform,
+      deviceSerial: input.deviceSerial
+    };
+    await this.store.create(createInput);
+    await this.store.savePlan({ sessionId, plan, expectedRevision: 1 });
+    for (const confirmation of input.manualConfirmations ?? []) {
+      await this.appendConfirmation(sessionId, confirmation);
+    }
+    const config: SessionConfig = {
+      engine,
+      strictSoftAssertions: input.strictSoftAssertions === true,
+      lockedAppPackage: input.lockedAppPackage ?? null,
+      model: input.model ?? null,
+      ...(input.resetPolicy === undefined ? {} : { resetPolicy: input.resetPolicy }),
+      ...(input.sourceCase === undefined
+        ? {}
+        : {
+            sourceNativeReady:
+              isNativeReadySource(input.sourceCase) &&
+              input.sourceCase.exploreSteps.length === 0
+          })
+    };
+    await this.store.appendEvent(sessionId, {
+      type: "session.configured",
+      payload: config
+    });
+    const session = await this.store.get(sessionId);
+    if (session === null) throw new Error(`session-not-found:${sessionId}`);
+    const secrets = await this.loadSecrets(input.secrets);
+    const confirmations = readConfirmations(await this.store.readSnapshot(sessionId));
+    const evaluation = this.evaluatePreconditions(
+      session,
+      plan,
+      secrets,
+      confirmations,
+      config
+    );
+    await this.recordPreconditionEvaluation(sessionId, evaluation);
+    await this.store.updateSession(sessionId, {
+      status: evaluation.status === "ready" ? "ready" : "needs-input"
+    });
+    return this.store.readSnapshot(sessionId);
+  }
+
+  async updatePlan(sessionId: string, input: UpdatePlanInput): Promise<SessionSnapshot> {
+    const parsed = updatePlanSchema.parse(input);
+    const snapshot = await this.requireEditable(sessionId);
+    const plan = snapshot.plan;
+    if (plan === null) throw new Error(`plan-missing:${snapshot.planId}@${String(snapshot.planRevision)}`);
+    let next: TestPlan;
+    if ("steps" in parsed) {
+      next = applyPlanEdit(plan, {
+        expectedRevision: parsed.expectedRevision,
+        steps: parsed.steps
+      });
+    } else {
+      if (parsed.plan.id !== plan.id) throw new Error(`plan-id-mismatch:${parsed.plan.id}`);
+      next = testPlanSchema.parse({
+        ...parsed.plan,
+        revision: parsed.expectedRevision + 1
+      });
+    }
+    await this.store.savePlan({
+      sessionId,
+      plan: next,
+      expectedRevision: parsed.expectedRevision
+    });
+    const refreshed = await this.store.readSnapshot(sessionId);
+    const config = readConfig(refreshed);
+    await this.applyReadiness(
+      refreshed,
+      next,
+      config,
+      await this.loadSecrets(),
+      readConfirmations(refreshed)
+    );
+    await this.store.appendEvent(sessionId, {
+      type: "plan.updated",
+      payload: { planId: next.id, revision: next.revision }
+    });
+    return this.store.readSnapshot(sessionId);
+  }
+
+  async regenerateStep(
+    sessionId: string,
+    input: RegenerateStepInput
+  ): Promise<SessionSnapshot> {
+    const parsed = regenerateStepSchema.parse(input);
+    const snapshot = await this.requireEditable(sessionId);
+    const plan = snapshot.plan;
+    if (plan === null) throw new Error(`plan-missing:${snapshot.planId}@${String(snapshot.planRevision)}`);
+    const target = plan.steps.find((step) => step.id === parsed.stepId);
+    if (target === undefined) {
+      throw new Error(`plan-generation-invalid: 未找到步骤 ${parsed.stepId}`);
+    }
+    if (!isRegenerablePlanStep(target)) {
+      throw new Error(
+        `plan-generation-invalid: 步骤 ${target.id}（${target.kind}）不支持局部重生成`
+      );
+    }
+    const chat = await this.resolveChat();
+    const next = await regenerateTestPlanStep(
+      plan,
+      {
+        stepId: parsed.stepId,
+        instruction: parsed.instruction,
+        expectedRevision: parsed.expectedRevision
+      },
+      { chat }
+    );
+    await this.store.savePlan({
+      sessionId,
+      plan: next,
+      expectedRevision: parsed.expectedRevision
+    });
+    const refreshed = await this.store.readSnapshot(sessionId);
+    const config = readConfig(refreshed);
+    await this.applyReadiness(
+      refreshed,
+      next,
+      config,
+      await this.loadSecrets(),
+      readConfirmations(refreshed)
+    );
+    await this.store.appendEvent(sessionId, {
+      type: "plan.updated",
+      payload: { planId: next.id, revision: next.revision, stepId: parsed.stepId }
+    });
+    return this.store.readSnapshot(sessionId);
+  }
+
+  async regeneratePlan(
+    sessionId: string,
+    input: RegeneratePlanInput
+  ): Promise<SessionSnapshot> {
+    const parsed = regeneratePlanSchema.parse(input);
+    const snapshot = await this.requireEditable(sessionId);
+    const plan = snapshot.plan;
+    if (plan === null) throw new Error(`plan-missing:${snapshot.planId}@${String(snapshot.planRevision)}`);
+    const goal = parsed.goal ?? plan.source.intent;
+    const taskDesc = parsed.taskDesc ?? plan.source.taskDesc;
+    const chat = await this.resolveChat();
+    const generated = await generateTestPlan(
+      {
+        goal,
+        ...(taskDesc === undefined ? {} : { taskDesc })
+      },
+      { chat }
+    );
+    const next = testPlanSchema.parse({
+      ...generated,
+      id: plan.id,
+      revision: parsed.expectedRevision + 1
+    });
+    await this.store.savePlan({
+      sessionId,
+      plan: next,
+      expectedRevision: parsed.expectedRevision
+    });
+    const refreshed = await this.store.readSnapshot(sessionId);
+    const config = readConfig(refreshed);
+    await this.applyReadiness(
+      refreshed,
+      next,
+      config,
+      await this.loadSecrets(),
+      readConfirmations(refreshed)
+    );
+    await this.store.appendEvent(sessionId, {
+      type: "plan.regenerated",
+      payload: { planId: next.id, revision: next.revision }
+    });
+    return this.store.readSnapshot(sessionId);
+  }
+
+  async resolvePrecondition(
+    sessionId: string,
+    input: ResolvePreconditionInput
+  ): Promise<SessionSnapshot> {
+    const parsed = resolvePreconditionSchema.parse(input);
+    const snapshot = await this.requireEditable(sessionId);
+    if (
+      parsed.expectedPlanRevision !== undefined &&
+      parsed.expectedPlanRevision !== snapshot.planRevision
+    ) {
+      throw new Error(
+        `stale-plan: 期望 revision ${String(parsed.expectedPlanRevision)}，当前 ${String(snapshot.planRevision)}`
+      );
+    }
+    const plan = snapshot.plan;
+    if (plan === null) throw new Error(`plan-missing:${snapshot.planId}@${String(snapshot.planRevision)}`);
+    await this.appendConfirmation(sessionId, {
+      instruction: parsed.instruction,
+      planRevision: snapshot.planRevision,
+      actor: parsed.actor,
+      at: parsed.at ?? this.nowIso()
+    });
+    const refreshed = await this.store.readSnapshot(sessionId);
+    const config = readConfig(refreshed);
+    await this.applyReadiness(
+      refreshed,
+      plan,
+      config,
+      await this.loadSecrets(),
+      readConfirmations(refreshed)
+    );
+    return this.store.readSnapshot(sessionId);
+  }
+
+  async start(
+    sessionId: string,
+    options: SessionStartOptions
+  ): Promise<SessionCommandReceipt> {
+    const parsed = startOptionsSchema.parse(options);
+    return this.startAttempt(sessionId, parsed, "initial");
+  }
+
+  private async startAttempt(
+    sessionId: string,
+    options: SessionStartOptions,
+    kind: "initial" | "retry-case"
+  ): Promise<SessionCommandReceipt> {
+    if (this.startingSessions.has(sessionId)) {
+      throw new Error("session-running:starting");
+    }
+    this.startingSessions.add(sessionId);
+    try {
+      return await this.startAttemptUnlocked(sessionId, options, kind);
+    } finally {
+      this.startingSessions.delete(sessionId);
+    }
+  }
+
+  private async startAttemptUnlocked(
+    sessionId: string,
+    options: SessionStartOptions,
+    kind: "initial" | "retry-case"
+  ): Promise<SessionCommandReceipt> {
+    const snapshot = await this.store.readSnapshot(sessionId);
+    const duplicate = findReceipt(snapshot, options.commandId);
+    if (duplicate !== null) return duplicate;
+    if (
+      options.expectedPlanRevision !== undefined &&
+      options.expectedPlanRevision !== snapshot.planRevision
+    ) {
+      throw new Error(
+        `stale-plan: 期望 revision ${String(options.expectedPlanRevision)}，当前 ${String(snapshot.planRevision)}`
+      );
+    }
+    if (kind === "retry-case") {
+      if (!isTerminal(snapshot.status)) {
+        throw new Error(`session-not-terminal:${snapshot.status}`);
+      }
+    } else if (isTerminal(snapshot.status)) {
+      throw new Error(`session-terminal:${snapshot.status}`);
+    } else if (snapshot.status !== "ready" && snapshot.status !== "needs-input") {
+      throw new Error(`session-running:${snapshot.status}`);
+    }
+    const plan = snapshot.plan;
+    if (plan === null) {
+      throw new Error(`plan-missing:${snapshot.planId}@${String(snapshot.planRevision)}`);
+    }
+    const config = readConfig(snapshot);
+    const engine = resolveEngine(config.engine, plan, config.sourceNativeReady);
+    const secrets = await this.loadSecrets();
+    const confirmations = readConfirmations(snapshot);
+    const completedManual = completedManualStepIds(plan, confirmations, plan.revision);
+    const compileOptions = {
+      completedManualStepIds: completedManual,
+      lockedAppPackage: config.lockedAppPackage,
+      resetPolicy: config.resetPolicy ?? launchReset(plan)
+    };
+    let compiled: CompiledPlan;
+    if (engine === "native") {
+      const nativeResult = compileNativePlan(plan, compileOptions);
+      if (nativeResult.ok !== true) {
+        throw new Error(formatCompileFailure(nativeResult.issues));
+      }
+      compiled = nativeResult;
+    } else {
+      compiled = compileProxyPlan(plan, compileOptions);
+    }
+
+    const preflight = await this.runHostChecks(snapshot);
+    await this.store.appendEvent(sessionId, {
+      type: "host.preflight",
+      payload: {
+        checks: preflight.checks,
+        devicePresent: preflight.devicePresent,
+        acceptedWarnings: options.acceptedWarnings ?? []
+      }
+    });
+    const gate = guidedHostGate(
+      preflight.checks,
+      options.acceptedWarnings ?? [],
+      { devicePresent: preflight.devicePresent }
+    );
+    if (!gate.ok) {
+      throw new Error(
+        `host-preflight-blocked:${gate.blocked.map((issue) => issue.code).join(",")}`
+      );
+    }
+
+    const evaluation = this.evaluatePreconditions(
+      snapshot,
+      plan,
+      secrets,
+      confirmations,
+      config
+    );
+    await this.recordPreconditionEvaluation(sessionId, evaluation);
+    if (evaluation.status !== "ready") {
+      if (snapshot.status !== "needs-input") {
+        await this.store.updateSession(sessionId, { status: "needs-input" });
+      }
+      throw new Error(
+        `precondition-unmet:${evaluation.issues.map((issue) => issue.code).join(",")}`
+      );
+    }
+    for (const risk of gate.riskEvents) {
+      await this.store.appendEvent(sessionId, {
+        type: "host.risk-accepted",
+        payload: risk satisfies GuidedRiskEvent
+      });
+    }
+
+    const strictSoftAssertions =
+      options.strictSoftAssertions ?? config.strictSoftAssertions;
+    const attemptId = nextAttemptId(snapshot.attempts);
+    const directory = sessionAttemptDir(this.rootPath, sessionId, attemptId);
+    const materialized = materializeCompiledCase(compiled, directory);
+    const acceptedWarnings = options.acceptedWarnings ?? [];
+    const receipt = receiptFor(
+      sessionId,
+      options.commandId,
+      kind === "initial" ? "start" : "retry-case",
+      this.nowIso(),
+      attemptId
+    );
+    await this.store.appendEvent(sessionId, {
+      type: "command.received",
+      payload: receipt
+    });
+    await this.store.updateSession(sessionId, {
+      status: "running",
+      stopRequested: false,
+      finishedAt: null
+    });
+    await this.store.appendEvent(sessionId, {
+      type: "session.run-started",
+      attemptId,
+      payload: {
+        engine,
+        planRevision: plan.revision,
+        strictSoftAssertions,
+        acceptedWarnings,
+        receiptId: receipt.receiptId
+      }
+    });
+    await this.store.appendEvent(sessionId, {
+      type: "attempt.started",
+      attemptId,
+      payload: {
+        kind,
+        engine,
+        planRevision: plan.revision,
+        commandId: options.commandId
+      }
+    });
+
+    const state: ActiveRun = {
+      attemptId,
+      engine,
+      abort: false,
+      promise: Promise.resolve()
+    };
+    this.activeRuns.set(sessionId, state);
+    state.promise = this.runAttempt({
+      session: snapshot,
+      plan,
+      attemptId,
+      kind,
+      engine,
+      compiled,
+      testsPath: materialized.testsPath,
+      secrets,
+      resetPolicy: evaluation.resetPolicy,
+      lockedAppPackage: compiled.lockedAppPackage,
+      config,
+      strictSoftAssertions,
+      acceptedWarnings,
+      state
+    })
+      .catch((error) => {
+        const label = error instanceof Error ? error.name : "unknown";
+        logWarn(`Guided Session 后台执行异常：${sessionId} · ${label}`);
+      })
+      .finally(() => {
+        if (this.activeRuns.get(sessionId) === state) {
+          this.activeRuns.delete(sessionId);
+        }
+      });
+    return receipt;
+  }
+
+  async wait(sessionId: string): Promise<SessionSnapshot> {
+    const active = this.activeRuns.get(sessionId);
+    if (active !== undefined) {
+      await active.promise.catch(() => undefined);
+    }
+    return this.readSnapshot(sessionId);
+  }
+
+  async control(
+    sessionId: string,
+    request: SessionControlRequest
+  ): Promise<SessionCommandReceipt> {
+    const parsed = sessionControlRequestSchema.parse(request);
+    const snapshot = await this.store.readSnapshot(sessionId);
+    const duplicate = findReceipt(snapshot, parsed.commandId);
+    if (duplicate !== null) return duplicate;
+    if (
+      parsed.expectedPlanRevision !== undefined &&
+      parsed.expectedPlanRevision !== snapshot.planRevision
+    ) {
+      throw new Error(
+        `stale-plan: 期望 revision ${String(parsed.expectedPlanRevision)}，当前 ${String(snapshot.planRevision)}`
+      );
+    }
+    const sessionConfig = readConfig(snapshot);
+    const capabilities = capabilitiesFor(
+      sessionConfig.engine,
+      snapshot.plan,
+      snapshot.platform,
+      sessionConfig.sourceNativeReady
+    );
+    const unsupported = unsupportedControlReason(capabilities, parsed.command);
+    if (unsupported !== null) throw new Error(unsupported);
+
+    if (parsed.command.kind === "stop") {
+      if (isTerminal(snapshot.status)) {
+        throw new Error(`session-terminal:${snapshot.status}`);
+      }
+      if (snapshot.status !== "running") {
+        throw new Error(`session-not-running:${snapshot.status}`);
+      }
+      const active = this.activeRuns.get(sessionId);
+      if (active !== undefined) active.abort = true;
+      await this.store.updateSession(sessionId, { stopRequested: true });
+      const receipt = receiptFor(
+        sessionId,
+        parsed.commandId,
+        "stop",
+        this.nowIso(),
+        active?.attemptId
+      );
+      await this.store.appendEvent(sessionId, {
+        type: "command.received",
+        payload: receipt
+      });
+      await this.store.appendEvent(sessionId, {
+        type: "control.stop",
+        attemptId: active?.attemptId,
+        payload: {
+          commandId: parsed.commandId,
+          stop: capabilities.stop
+        }
+      });
+      return receipt;
+    }
+
+    if (parsed.command.kind === "retry-case") {
+      if (!isTerminal(snapshot.status)) {
+        throw new Error(`session-not-terminal:${snapshot.status}`);
+      }
+      const previous = readLastRunOptions(snapshot);
+      return this.startAttempt(
+        sessionId,
+        {
+          commandId: parsed.commandId,
+          ...(parsed.expectedPlanRevision === undefined
+            ? {}
+            : { expectedPlanRevision: parsed.expectedPlanRevision }),
+          ...(previous.acceptedWarnings === undefined
+            ? {}
+            : { acceptedWarnings: previous.acceptedWarnings }),
+          ...(previous.strictSoftAssertions === undefined
+            ? {}
+            : { strictSoftAssertions: previous.strictSoftAssertions })
+        },
+        "retry-case"
+      );
+    }
+
+    throw new Error(`unsupported-control:${parsed.command.kind}`);
+  }
+
+  async capabilities(sessionId: string): Promise<ExecutionCapabilities> {
+    const snapshot = await this.store.readSnapshot(sessionId);
+    const config = readConfig(snapshot);
+    return capabilitiesFor(
+      config.engine,
+      snapshot.plan,
+      snapshot.platform,
+      config.sourceNativeReady
+    );
+  }
+
+  async readSnapshot(sessionId: string): Promise<SessionSnapshot> {
+    return this.store.readSnapshot(sessionId);
+  }
+
+  async recoverInterrupted(): Promise<TestSession[]> {
+    const recovered = await this.store.recoverInterrupted(this.store.ownerId);
+    for (const session of recovered) {
+      this.activeRuns.delete(session.id);
+    }
+    return recovered;
+  }
+
+  async export(sessionId: string): Promise<SessionExport> {
+    const snapshot = await this.store.readSnapshot(sessionId);
+    const latest = [...snapshot.attempts].reverse()[0] ?? null;
+    const resultEvent = latest
+      ? [...snapshot.events]
+          .reverse()
+          .find(
+            (event) =>
+              event.type === "attempt.result" && event.attemptId === latest.attemptId
+          )
+      : undefined;
+    const payload = asRecord(resultEvent?.payload);
+    const failure = parseFailureClassification(payload?.failure);
+    const stepsByIndex = new Map<number, SessionTriageStepEvidence>();
+    if (latest !== null) {
+      for (const event of snapshot.events) {
+        if (
+          event.attemptId !== latest.attemptId ||
+          (event.type !== "step.finish" && event.type !== "step.observed")
+        ) {
+          continue;
+        }
+        const step = stepEvidenceFromPayload(event.payload);
+        if (step === null || step.index === undefined) continue;
+        const current = stepsByIndex.get(step.index);
+        stepsByIndex.set(step.index, {
+          ...(current ?? {}),
+          ...step,
+          ...(step.screenshotPath === undefined && current?.screenshotPath !== undefined
+            ? { screenshotPath: current.screenshotPath }
+            : {}),
+          ...(step.axPath === undefined && current?.axPath !== undefined
+            ? { axPath: current.axPath }
+            : {})
+        });
+      }
+      for (const raw of Array.isArray(payload?.traceSteps) ? payload.traceSteps : []) {
+        const parsedStep = parseExecutionEvidenceStep(raw);
+        if (parsedStep === null) continue;
+        const index = parsedStep.index;
+        const current = stepsByIndex.get(index);
+        if (current === undefined) {
+          stepsByIndex.set(index, {
+            index,
+            status: parsedStep.status,
+            stepId: parsedStep.stepId,
+            ...(parsedStep.screenshot === undefined
+              ? {}
+              : { screenshotPath: parsedStep.screenshot }),
+            ...(parsedStep.axPath === undefined ? {} : { axPath: parsedStep.axPath }),
+            ...(parsedStep.axSummary === undefined
+              ? {}
+              : { axSummary: parsedStep.axSummary })
+          });
+        }
+      }
+    }
+    const sessionConfig = readConfig(snapshot);
+    const capabilities = capabilitiesFor(
+      sessionConfig.engine,
+      snapshot.plan,
+      snapshot.platform,
+      sessionConfig.sourceNativeReady
+    );
+    const evidence: SessionTriageEvidence = {
+      failure,
+      traceId: latest?.traceId ?? null,
+      steps: [...stepsByIndex.values()].sort(
+        (left, right) => (left.index ?? 0) - (right.index ?? 0)
+      ),
+      logs: asStringArray(payload?.logs),
+      capabilities,
+      terminal: isTerminal(snapshot.status),
+      stopRequested: snapshot.stopRequested === true,
+      engine: asText(payload?.engine),
+      ...(typeof payload?.unresolvedAssertions === "number"
+        ? { unresolvedAssertions: payload.unresolvedAssertions }
+        : {}),
+      unverifiedCause: latest?.unverifiedCause ?? null
+    };
+    const {
+      plan: _plan,
+      attempts: _attempts,
+      events: _events,
+      warnings: _warnings,
+      ...session
+    } = snapshot;
+    return {
+      schemaVersion: 1,
+      session,
+      plan: snapshot.plan,
+      result: snapshot.result,
+      attempts: snapshot.attempts,
+      events: snapshot.events,
+      warnings: snapshot.warnings,
+      capabilities,
+      triage: buildSessionTriage(snapshot.result, evidence)
+    };
+  }
+
+  private async requireEditable(sessionId: string): Promise<SessionSnapshot> {
+    if (this.startingSessions.has(sessionId)) {
+      throw new Error("session-running:starting");
+    }
+    const snapshot = await this.store.readSnapshot(sessionId);
+    if (snapshot.status === "running" || snapshot.status === "paused") {
+      throw new Error(`session-running:${snapshot.status}`);
+    }
+    if (isTerminal(snapshot.status)) {
+      throw new Error(`session-terminal:${snapshot.status}`);
+    }
+    if (!EDITABLE_STATUSES.has(snapshot.status)) {
+      throw new Error(`session-not-editable:${snapshot.status}`);
+    }
+    return snapshot;
+  }
+
+  private async runHostChecks(session: TestSession): Promise<SessionHostPreflight> {
+    if (this.hostChecksOption !== null) return this.hostChecksOption(session);
+    if (this.runtime === null) throw new Error("session-host-checks-required");
+    return defaultHostChecks(this.runtime, session, this.env);
+  }
+
+  private async runTests(request: SessionRunRequest): Promise<SuiteRunReport | SessionRunOutcome> {
+    if (this.runTestsOption !== null) return this.runTestsOption(request);
+    if (this.runtime === null) throw new Error("session-runtime-required");
+    const result = await executeSuiteBatch(
+      this.runtime,
+      {
+        options: {
+          testsPath: request.testsPath,
+          deviceSerial: request.deviceSerial,
+          secrets: request.secrets,
+          resetPolicy: request.resetPolicy,
+          failOnSoftAssertions: request.strictSoftAssertions,
+          onCaseEvent: request.onCaseEvent,
+          onStepEvent: request.onStepEvent,
+          onTracePoll: request.onTracePoll,
+          shouldAbort: request.shouldAbort,
+          session: {
+            sessionId: request.sessionId,
+            attemptId: request.attemptId,
+            planId: request.plan.id,
+            planRevision: request.planRevision,
+            planStepIdByIndex: request.planStepIdByIndex
+          },
+          ...(request.model === null ? {} : { model: request.model }),
+          ...(request.lockedAppPackage === null
+            ? {}
+            : { lockedAppPackage: request.lockedAppPackage })
+        },
+        source: "session",
+        registration: {
+          sessionId: request.sessionId,
+          attemptId: request.attemptId
+        },
+        retry: 0,
+        quarantine: "skip",
+        logRegistration: false,
+        trigger: "session"
+      },
+      { log: this.logLine, env: this.env }
+    );
+    return {
+      report: result.report,
+      manifestPath: result.manifestPath,
+      runId: result.runId
+    };
+  }
+
+  private readTraceSteps(traceId: string): ExecutionEvidenceStepSummary[] | null {
+    if (this.readTraceStepsOption !== null) return this.readTraceStepsOption(traceId);
+    if (this.runtime === null) return null;
+    return readSafeTraceSteps(this.runtime.traceDir(traceId));
+  }
+
+  private async runAttempt(input: {
+    session: TestSession;
+    plan: TestPlan;
+    attemptId: string;
+    kind: SessionAttemptKind;
+    engine: SessionRunEngine;
+    compiled: CompiledPlan;
+    testsPath: string;
+    secrets: SecretEntry[];
+    resetPolicy: ResetPolicy | null;
+    lockedAppPackage: string | null;
+    config: SessionConfig;
+    strictSoftAssertions: boolean;
+    acceptedWarnings: string[];
+    state: ActiveRun;
+  }): Promise<void> {
+    const secretValues = input.secrets
+      .map((entry) => entry.value)
+      .filter((value) => value !== "");
+    const startedAt = this.nowIso();
+    const steps = new Map<number, SessionStepResult>();
+    const planStepIdByIndex =
+      input.compiled.engine === "native"
+        ? invertStepIndex(input.compiled.stepIndexById)
+        : {};
+    const planStepById = new Map(input.plan.steps.map((step) => [step.id, step]));
+    let traceId: string | null = null;
+    let observedTraceStatus = new Map<number, string>();
+
+    const recordStep = (
+      index: number,
+      status: unknown,
+      mappedStepId?: string
+    ): string => {
+      const planStepId = mappedStepId ?? planStepIdByIndex[index];
+      const stepId = planStepId ?? `trace-step-${String(index)}`;
+      const planStep = planStepId === undefined ? undefined : planStepById.get(planStepId);
+      steps.set(index, {
+        stepId,
+        index,
+        status: mapStepStatus(status),
+        ...(planStep?.kind === "assert" ? { severity: planStep.severity } : {})
+      });
+      return stepId;
+    };
+
+    const onCaseEvent: NonNullable<SuiteRunOptions["onCaseEvent"]> = async (event) => {
+      if (event.traceId !== null) traceId = event.traceId;
+      await this.store.appendEvent(input.session.id, {
+        type: event.phase === "start" ? "case.start" : "case.finish",
+        attemptId: input.attemptId,
+        payload: redactValue(
+          {
+            caseId: event.caseId,
+            traceId: event.traceId,
+            status: event.status,
+            error: event.error ?? null,
+            index: event.index,
+            total: event.total
+          },
+          secretValues
+        )
+      });
+    };
+
+    const onStepEvent: NonNullable<SuiteRunOptions["onStepEvent"]> = async (event) => {
+      traceId = event.traceId;
+      const eventStepId =
+        event.phase === "finish"
+          ? recordStep(event.stepIndex, event.status)
+          : planStepIdByIndex[event.stepIndex];
+      await this.store.appendEvent(input.session.id, {
+        type: event.phase === "start" ? "step.start" : "step.finish",
+        attemptId: input.attemptId,
+        payload: redactValue(
+          {
+            caseId: event.caseId,
+            traceId: event.traceId,
+            phase: event.phase,
+            stepIndex: event.stepIndex,
+            action: event.action,
+            status: event.status ?? null,
+            screenshotPath: event.screenshotPath ?? null,
+            axSummary: event.axSummary ?? null,
+            axPath: event.axPath ?? null,
+            stepId: eventStepId ?? null,
+            realtime: true
+          },
+          secretValues
+        )
+      });
+    };
+
+    const onTracePoll: NonNullable<SuiteRunOptions["onTracePoll"]> = async (event) => {
+      traceId = event.traceId;
+      if (input.session.platform !== "ios") return;
+      const observed = this.readTraceSteps(event.traceId);
+      if (observed === null) return;
+      for (const step of observed) {
+        const previous = observedTraceStatus.get(step.index);
+        if (previous === step.status) continue;
+        observedTraceStatus = new Map(observedTraceStatus).set(step.index, step.status);
+        recordStep(step.index, step.status);
+        await this.store.appendEvent(input.session.id, {
+          type: "step.observed",
+          attemptId: input.attemptId,
+          payload: redactValue(
+            {
+              traceId: event.traceId,
+              stepIndex: step.index,
+              action: step.action,
+              status: step.status,
+              realtime: false,
+              source: "trace-poll"
+            },
+            secretValues
+          )
+        });
+      }
+    };
+
+    try {
+      const runValue = await this.runTests({
+        sessionId: input.session.id,
+        attemptId: input.attemptId,
+        plan: input.plan,
+        planRevision: input.plan.revision,
+        planStepIdByIndex,
+        engine: input.engine,
+        platform: input.session.platform,
+        deviceSerial: input.session.deviceSerial,
+        testsPath: input.testsPath,
+        secrets: input.secrets,
+        resetPolicy: input.resetPolicy,
+        strictSoftAssertions: input.strictSoftAssertions,
+        lockedAppPackage: input.lockedAppPackage,
+        model: input.config.model,
+        acceptedWarnings: input.acceptedWarnings,
+        onCaseEvent,
+        onStepEvent,
+        onTracePoll,
+        shouldAbort: () => input.state.abort
+      });
+      const outcome = isRunOutcome(runValue)
+        ? runValue
+        : { report: runValue as SuiteRunReport };
+      const report = outcome.report;
+      const caseResult = Array.isArray(report.cases) ? report.cases[0] : undefined;
+
+      let finalTrace: ExecutionEvidenceStepSummary[] | null = null;
+      if (traceId !== null) {
+        try {
+          finalTrace = this.readTraceSteps(traceId);
+        } catch (error) {
+          logWarn(`Guided Session 读取 trace 步骤失败：${errorMessage(error)}`);
+        }
+      }
+      if (finalTrace !== null) {
+        if (input.engine === "proxy" || steps.size === 0) {
+          for (const step of finalTrace) {
+            recordStep(step.index, step.status);
+          }
+        }
+      }
+
+      const latest = await this.store.get(input.session.id);
+      const stopRequested =
+        input.state.abort || latest?.stopRequested === true;
+      const mapping = mapRunOutcome(
+        report,
+        caseResult,
+        input.engine,
+        stopRequested
+      );
+      const failure =
+        caseResult?.failure === null || caseResult?.failure === undefined
+          ? null
+          : redactFailure(caseResult.failure, secretValues);
+      const logs = [
+        caseResult?.evidence?.notesDir ?? null,
+        caseResult?.evidence?.stderrLog ?? null,
+        caseResult?.evidence?.stdoutLog ?? null
+      ].filter((entry): entry is string => entry !== null);
+      const unresolvedAssertions =
+        caseResult?.testSummary?.adherence?.unresolved ?? 0;
+      const reason =
+        mapping.reason === undefined ? undefined : redactSecrets(mapping.reason, secretValues);
+      const attemptTraceId = caseResult?.traceId ?? traceId;
+      await this.store.appendEvent(input.session.id, {
+        type: "attempt.result",
+        attemptId: input.attemptId,
+        payload: redactValue(
+          {
+            status: mapping.status,
+            verdict: mapping.verdict,
+            assertionFailures: mapping.assertionFailures,
+            reason: reason ?? null,
+            unverifiedCause: mapping.unverifiedCause ?? null,
+            traceId: attemptTraceId,
+            failure,
+            manifestPath: outcome.manifestPath ?? null,
+            runId: outcome.runId ?? null,
+            engine: input.engine,
+            stopRequested,
+            realtime: false,
+            traceSteps: finalTrace ?? [],
+            logs,
+            unresolvedAssertions
+          },
+          secretValues
+        )
+      });
+      await this.recordAttempt({
+        attemptId: input.attemptId,
+        sessionId: input.session.id,
+        planId: input.plan.id,
+        planRevision: input.plan.revision,
+        kind: input.kind,
+        status: mapping.status,
+        verdict: mapping.verdict,
+        assertionFailures: mapping.assertionFailures,
+        startedAt,
+        finishedAt: this.nowIso(),
+        steps: [...steps.values()].sort((left, right) => left.index - right.index),
+        ...(mapping.unverifiedCause === undefined
+          ? {}
+          : { unverifiedCause: mapping.unverifiedCause }),
+        ...(reason === undefined ? {} : { reason }),
+        traceId: attemptTraceId
+      }, { failOnSoftAssertions: input.strictSoftAssertions });
+    } catch (error) {
+      const reason = redactSecrets(errorMessage(error), secretValues);
+      await this.store.appendEvent(input.session.id, {
+        type: "attempt.result",
+        attemptId: input.attemptId,
+        payload: {
+          status: "error",
+          verdict: "unverified",
+          assertionFailures: { hard: 0, soft: 0 },
+          reason,
+          traceId,
+          failure: null,
+          engine: input.engine,
+          stopRequested: input.state.abort,
+          realtime: false,
+          traceSteps: []
+        }
+      });
+      await this.recordAttempt({
+        attemptId: input.attemptId,
+        sessionId: input.session.id,
+        planId: input.plan.id,
+        planRevision: input.plan.revision,
+        kind: input.kind,
+        status: "error",
+        verdict: "unverified",
+        assertionFailures: { hard: 0, soft: 0 },
+        startedAt,
+        finishedAt: this.nowIso(),
+        steps: [...steps.values()].sort((left, right) => left.index - right.index),
+        reason,
+        traceId
+      });
+    }
+  }
+
+  private async recordAttempt(
+    attempt: SessionAttempt,
+    options: { failOnSoftAssertions?: boolean } = {}
+  ): Promise<void> {
+    try {
+      await this.store.recordAttempt(attempt, options);
+    } catch (error) {
+      logWarn(
+        `Guided Session attempt 写入失败：${attempt.sessionId}/${attempt.attemptId} · ${errorMessage(error)}`
+      );
+      try {
+        await this.store.appendEvent(attempt.sessionId, {
+          type: "attempt.record-failed",
+          attemptId: attempt.attemptId,
+          payload: { reason: errorMessage(error) }
+        });
+      } catch (appendError) {
+        logWarn(
+          `Guided Session 失败事件写入失败：${attempt.sessionId}/${attempt.attemptId} · ${errorMessage(appendError)}`
+        );
+      }
+    }
+  }
+}
+
+const sessionServices = new WeakMap<Runtime, SessionService>();
+
+export function getSessionService(runtime: Runtime): SessionService {
+  const existing = sessionServices.get(runtime);
+  if (existing !== undefined) return existing;
+  const service = new SessionService(runtime.project.rootDir, { runtime });
+  sessionServices.set(runtime, service);
+  return service;
+}

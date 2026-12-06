@@ -381,6 +381,35 @@ function isCompleteAttempt(attempt: SessionAttempt): boolean {
   return attempt.kind !== "retry-step";
 }
 
+/** recordAttempt 不再用缺省 0 补计数：缺失/非法 kind、steps 或断言计数一律 fail closed。 */
+function requireAttemptPayload(attempt: SessionAttempt): SessionAttempt {
+  const candidate = attempt as Partial<SessionAttempt>;
+  if (
+    candidate.kind !== "initial" &&
+    candidate.kind !== "retry-case" &&
+    candidate.kind !== "retry-step"
+  ) {
+    throw new Error(`attempt-invalid:kind:${String(candidate.kind)}`);
+  }
+  if (!Array.isArray(candidate.steps)) {
+    throw new Error("attempt-invalid:steps");
+  }
+  const failures = candidate.assertionFailures as unknown;
+  if (failures === null || typeof failures !== "object" || Array.isArray(failures)) {
+    throw new Error("attempt-invalid:assertion-failures");
+  }
+  const record = failures as { hard?: unknown; soft?: unknown };
+  for (const [label, value] of [
+    ["hard", record.hard],
+    ["soft", record.soft]
+  ] as const) {
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+      throw new Error(`attempt-invalid:assertion-failures:${label}`);
+    }
+  }
+  return attempt;
+}
+
 function firstCompleteAttempt(
   attempts: readonly SessionAttempt[]
 ): SessionAttempt | null {
@@ -798,12 +827,7 @@ export class SessionStore {
     attempt: SessionAttempt,
     options: SessionGateOptions = {}
   ): Promise<SessionSnapshot> {
-    const normalized = sessionAttemptSchema.parse({
-      ...attempt,
-      kind: attempt.kind ?? "initial",
-      steps: attempt.steps ?? [],
-      assertionFailures: attempt.assertionFailures ?? { hard: 0, soft: 0 }
-    });
+    const normalized = sessionAttemptSchema.parse(requireAttemptPayload(attempt));
     return this.withSessionLock(normalized.sessionId, async () => {
       const document = this.requireDocument(normalized.sessionId);
       if (
