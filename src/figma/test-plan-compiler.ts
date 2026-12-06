@@ -10,7 +10,7 @@ import type {
   StructuredActionExpect,
   StructuredStepDependency
 } from "./structured-actions.js";
-import { validateStructuredActions } from "./structured-actions.js";
+import { hasMeaningfulExpect, validateStructuredActions } from "./structured-actions.js";
 import type {
   AssertPlanStep,
   AssertionSeverity,
@@ -30,6 +30,7 @@ export type PlanCompileIssueCode =
   | "native-invalid-action"
   | "native-assert-empty"
   | "native-explore-unsupported"
+  | "native-source-incomplete"
   | "native-launch-order"
   | "launch-context-conflict";
 
@@ -43,11 +44,12 @@ export type PlanCompileLossCode =
   | "assertion-severity-flattened"
   | "wait-timeout-flattened"
   | "dependency-flattened"
-  | "manual-not-confirmed";
+  | "manual-not-confirmed"
+  | "aos-expect-stripped";
 
 export interface PlanCompileLoss {
   code: PlanCompileLossCode;
-  stepId: string;
+  stepId?: string;
 }
 
 export interface PlanCompileOptions {
@@ -128,15 +130,6 @@ function addIssue(issues: PlanCompileIssue[], issue: PlanCompileIssue): void {
     return;
   }
   issues.push(issue);
-}
-
-function hasExpectation(expect: StructuredActionExpect | undefined): boolean {
-  if (expect === undefined) return false;
-  return (
-    expect.screen !== undefined ||
-    (expect.hints?.length ?? 0) > 0 ||
-    (expect.absent?.length ?? 0) > 0
-  );
 }
 
 function copyExpectation(expect: StructuredActionExpect): StructuredActionExpect {
@@ -232,6 +225,20 @@ function isUneditedProjection(sourceCase: GeneratedCase, plan: TestPlan): boolea
   }
 }
 
+function isNativeReadySource(sourceCase: GeneratedCase): boolean {
+  if (sourceCase.engine !== "native" && sourceCase.engine !== "auto") return false;
+  if (sourceCase.engineReason != null) return false;
+  if (
+    sourceCase.actions.some((action) => !hasMeaningfulExpect(action.expect))
+  ) {
+    return false;
+  }
+  return (
+    sourceCase.scriptProvenance == null ||
+    sourceCase.scriptProvenance.asserts === sourceCase.actions.length
+  );
+}
+
 function screensFor(
   sourceCase: GeneratedCase | undefined,
   steps: readonly PlanStep[],
@@ -290,6 +297,9 @@ function compileFastPath(
   context: LaunchContext,
   issues: PlanCompileIssue[]
 ): NativeCompileResult {
+  if (!isNativeReadySource(sourceCase)) {
+    addIssue(issues, { code: "native-source-incomplete" });
+  }
   if (sourceCase.exploreSteps.length > 0) {
     addIssue(issues, { code: "native-explore-unsupported" });
   }
@@ -410,12 +420,12 @@ export function compileNativePlan(
           ...(step.condition.timeoutMs === undefined
             ? {}
             : { timeoutMs: step.condition.timeoutMs }),
-          ...(hasExpectation(expect) ? { expect: copyExpectation(expect!) } : {})
+          ...(hasMeaningfulExpect(expect) ? { expect: copyExpectation(expect!) } : {})
         }
       });
       stepIndexById[step.id] = index;
     } else if (step.kind === "assert") {
-      if (!hasExpectation(step.expectation)) {
+      if (!hasMeaningfulExpect(step.expectation)) {
         addIssue(issues, { code: "native-assert-empty", stepId: step.id });
         continue;
       }
@@ -531,27 +541,52 @@ function proxyStepText(
   }
 }
 
+const AOS_EXPECT_MARKER = "【AOS-EXPECT】";
+
+function stripAosExpectBlock(value: string): {
+  taskDesc: string;
+  stripped: boolean;
+} {
+  const lines = value.split("\n");
+  const kept = lines.filter((line) => !line.includes(AOS_EXPECT_MARKER));
+  if (kept.length === lines.length) return { taskDesc: value, stripped: false };
+  return { taskDesc: kept.join("\n").trimEnd(), stripped: true };
+}
+
+function appendDependencyLosses(
+  plan: TestPlan,
+  losses: PlanCompileLoss[]
+): void {
+  for (const step of plan.steps) {
+    if ((step.dependsOn?.length ?? 0) > 0) {
+      losses.push({ code: "dependency-flattened", stepId: step.id });
+    }
+  }
+}
+
 function proxyTaskDesc(
   plan: TestPlan,
   lines: readonly string[],
   losses: PlanCompileLoss[]
 ): string {
   if (plan.steps.length === 0) {
-    const taskDesc = plan.source.taskDesc?.trim();
-    return taskDesc === undefined || taskDesc === ""
-      ? plan.source.intent
-      : taskDesc;
+    const raw = plan.source.taskDesc?.trim();
+    if (raw === undefined || raw === "") return plan.source.intent;
+    const stripped = stripAosExpectBlock(raw);
+    if (stripped.stripped) losses.push({ code: "aos-expect-stripped" });
+    return stripped.taskDesc.trim() === "" ? plan.source.intent : stripped.taskDesc;
   }
-  const header =
+  const rawHeader =
     plan.source.taskDesc === undefined
       ? `测试目标：${plan.source.intent}`
       : plan.source.taskDesc;
+  const strippedHeader = stripAosExpectBlock(rawHeader);
+  if (strippedHeader.stripped) losses.push({ code: "aos-expect-stripped" });
+  const header =
+    strippedHeader.taskDesc.trim() === ""
+      ? `测试目标：${plan.source.intent}`
+      : strippedHeader.taskDesc;
   const rendered = plan.steps.map((step, index) => `${String(index + 1)}. ${lines[index]}`);
-  for (const step of plan.steps) {
-    if ((step.dependsOn?.length ?? 0) > 0) {
-      losses.push({ code: "dependency-flattened", stepId: step.id });
-    }
-  }
   return `${header}\n\n步骤：\n${rendered.join("\n")}`;
 }
 
@@ -570,13 +605,18 @@ export function compileProxyPlan(
     (plan.source.taskDesc === undefined ||
       plan.source.taskDesc === sourceCase.taskDesc)
   ) {
+    const losses: PlanCompileLoss[] = [];
+    const lines = plan.steps.map((step) =>
+      proxyStepText(step, completedManual, losses)
+    );
+    appendDependencyLosses(plan, losses);
     return {
       ok: true,
       engine: "proxy",
       planId: plan.id,
       planRevision: plan.revision,
       taskDesc: sourceCase.taskDesc,
-      losses: [],
+      losses,
       generatedCase: {
         ...sourceCase,
         taskDesc: sourceCase.taskDesc,
@@ -591,7 +631,7 @@ export function compileProxyPlan(
         engine: "artemis",
         engineReason: null
       },
-      steps: plan.steps.map((step) => proxyStepText(step, completedManual, [])),
+      steps: lines,
       ...context
     };
   }
@@ -600,6 +640,7 @@ export function compileProxyPlan(
   const lines = plan.steps.map((step) =>
     proxyStepText(step, completedManual, losses)
   );
+  appendDependencyLosses(plan, losses);
   const taskDesc = proxyTaskDesc(plan, lines, losses);
   return {
     ok: true,

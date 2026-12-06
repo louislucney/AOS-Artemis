@@ -4,14 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { readTestsDocument } from "../dist/figma/design-store.js";
+import { readTestsDocument, toGeneratedCase } from "../dist/figma/design-store.js";
+import { preflightGeneratedTests } from "../dist/figma/preflight.js";
 import {
   compileNativePlan,
   compileProxyPlan,
   materializeCompiledCase
 } from "../dist/figma/test-plan-compiler.js";
 import { planFromGeneratedCase } from "../dist/figma/test-plan-generator.js";
-import { createTestPlan } from "../dist/figma/test-plan.js";
+import { applyPlanEdit, createTestPlan } from "../dist/figma/test-plan.js";
 
 function nativeCase(overrides = {}) {
   return {
@@ -54,6 +55,32 @@ function nativeCase(overrides = {}) {
     ],
     engine: "native",
     engineReason: null,
+    ...overrides
+  };
+}
+
+function sourceRecord(overrides = {}) {
+  return {
+    id: "case-source",
+    name: "源用例",
+    semanticId: null,
+    displayId: null,
+    preconditions: [],
+    taskDesc: "执行源用例",
+    screens: ["登录页", "首页"],
+    steps: ["点击登录"],
+    expectations: [{ kind: "assert", screen: "首页", hints: ["欢迎回来"] }],
+    actions: [
+      {
+        stepIndex: 0,
+        action: "tap",
+        target: { kind: "text", value: "登录" },
+        expect: { screen: "首页", hints: ["欢迎回来"] }
+      }
+    ],
+    engine: "native",
+    engineReason: null,
+    feature: null,
     ...overrides
   };
 }
@@ -201,6 +228,70 @@ test("Plan compiler: 未编辑既有 case 的 actions golden roundtrip 不变（
   assert.deepEqual(sourceCase, sourceSnapshot);
 });
 
+test("Plan compiler: 非 native/不完整 source 不进入 fast path，显式 native-source-incomplete", () => {
+  for (const record of [
+    sourceRecord({ engine: "artemis", engineReason: "explore-step" }),
+    sourceRecord({ engine: "artemis", engineReason: null }),
+    sourceRecord({ engine: null, engineReason: null }),
+    sourceRecord({ engine: "native", engineReason: "actions-incomplete" }),
+    sourceRecord({ engine: "artemis", engineReason: "prelude-unsupported" }),
+    sourceRecord({
+      expectations: [
+        { kind: "assert", screen: "首页", hints: ["欢迎回来"] },
+        { kind: "assert", screen: "首页", hints: ["欢迎回来"] }
+      ]
+    }),
+    sourceRecord({
+      actions: [
+        {
+          stepIndex: 0,
+          action: "tap",
+          target: { kind: "text", value: "登录" }
+        }
+      ]
+    })
+  ]) {
+    const sourceCase = toGeneratedCase(record);
+    const plan = planFromGeneratedCase(sourceCase, { planId: "plan-source-gate" });
+    const compiled = compileNativePlan(plan, { sourceCase });
+    assert.equal(compiled.ok, false);
+    assert.ok(
+      compiled.issues.some((issue) => issue.code === "native-source-incomplete"),
+      `应拒绝非 native/不完整 source：${record.engineReason ?? record.engine}`
+    );
+  }
+
+  const nativeSource = toGeneratedCase(
+    sourceRecord({
+      expectations: [
+        { kind: "assert", screen: "登录页", hints: ["登录"] },
+        { kind: "assert", screen: "首页", hints: ["欢迎回来"] }
+      ],
+      actions: [
+        {
+          stepIndex: 0,
+          action: "tap",
+          target: { kind: "text", value: "进入登录" },
+          expect: { screen: "登录页", hints: ["登录"] }
+        },
+        {
+          stepIndex: 1,
+          action: "tap",
+          target: { kind: "text", value: "登录" },
+          expect: { screen: "首页", hints: ["欢迎回来"] }
+        }
+      ],
+      steps: ["进入登录页", "点击登录"]
+    })
+  );
+  const nativeCompiled = compileNativePlan(
+    planFromGeneratedCase(nativeSource, { planId: "plan-source-native" }),
+    { sourceCase: nativeSource }
+  );
+  assert.equal(nativeCompiled.ok, true);
+  assert.deepEqual(nativeCompiled.generatedCase.actions, nativeSource.actions);
+});
+
 test("Plan compiler: 组内 assert 各占唯一下标并显式生成依赖", () => {
   const sourceCase = nativeCase();
   const plan = planFromGeneratedCase(sourceCase, { planId: "plan-projected" });
@@ -255,7 +346,20 @@ test("Plan compiler: proxy 复用未编辑 case 的 taskDesc，编辑后显式�
   assert.equal(reused.ok, true);
   assert.equal(reused.engine, "proxy");
   assert.equal(reused.taskDesc, sourceCase.taskDesc);
-  assert.deepEqual(reused.losses, []);
+  assert.ok(
+    reused.losses.some(
+      (loss) => loss.code === "structured-action-flattened" && loss.stepId === "s1"
+    )
+  );
+  assert.ok(
+    reused.losses.some(
+      (loss) => loss.code === "assertion-severity-flattened" && loss.stepId === "s2"
+    )
+  );
+  assert.ok(
+    reused.losses.some((loss) => loss.code === "dependency-flattened" && loss.stepId === "s2")
+  );
+  assert.ok(reused.losses.some((loss) => loss.code === "manual-not-confirmed") === false);
   assert.deepEqual(reused.generatedCase.actions, []);
   assert.equal(reused.generatedCase.engine, "artemis");
 
@@ -282,6 +386,29 @@ test("Plan compiler: proxy 复用未编辑 case 的 taskDesc，编辑后显式�
     edited.losses.some((loss) => loss.code === "manual-not-confirmed"),
     false
   );
+});
+
+test("Plan compiler: proxy 重建编辑计划时剥离陈旧 AOS-EXPECT 并登记 loss", () => {
+  const aosExpect =
+    '脚本断言（供 iOS 执行器自动核对，执行时无需处理）：【AOS-EXPECT】{"start":{"screen":"登录页","hints":["登录"]},"steps":[{"index":1,"screen":"首页","hints":["欢迎回来"],"kind":"assert"}]}';
+  const sourceCase = nativeCase({
+    taskDesc: `【设计流程端到端验证】登录成功\n开始前：打开应用并停留在「登录页」页。\n${aosExpect}`
+  });
+  const plan = planFromGeneratedCase(sourceCase, { planId: "plan-aos-expect" });
+  const edited = applyPlanEdit(plan, {
+    expectedRevision: 1,
+    steps: plan.steps.map((step, index) =>
+      index === 0 && step.kind === "action"
+        ? { ...step, action: { ...step.action, instruction: "点击登录按钮" } }
+        : step
+    )
+  });
+
+  const compiled = compileProxyPlan(edited, { sourceCase });
+  assert.equal(compiled.taskDesc.includes("【AOS-EXPECT】"), false);
+  assert.match(compiled.taskDesc, /【设计流程端到端验证】登录成功/);
+  assert.match(compiled.taskDesc, /点击登录按钮/);
+  assert.ok(compiled.losses.some((loss) => loss.code === "aos-expect-stripped"));
 });
 
 test("Plan compiler: 物化写入 attempt 目录，源 tests.json 保持不变", () => {
@@ -318,6 +445,37 @@ test("Plan compiler: 物化写入 attempt 目录，源 tests.json 保持不变",
       /attempt-tests-exists/
     );
     assert.equal(fs.readFileSync(sourceTests, "utf8"), sourceBody, "重复物化也不触碰源文件");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Plan compiler: 编辑后的 native Plan 物化后通过 preflight 结构化动作门禁", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aos-test-plan-preflight-"));
+  try {
+    const sourceCase = nativeCase();
+    const projected = planFromGeneratedCase(sourceCase, { planId: "plan-edited-preflight" });
+    const edited = applyPlanEdit(projected, {
+      expectedRevision: 1,
+      steps: projected.steps.map((step, index) =>
+        index === 0 && step.kind === "action"
+          ? { ...step, action: { ...step.action, instruction: "点击页面上的登录按钮" } }
+          : step
+      )
+    });
+    const compiled = compileNativePlan(edited, { sourceCase });
+    assert.equal(compiled.ok, true);
+    assert.deepEqual(
+      compiled.generatedCase.actions.map((action) => action.action),
+      ["tap", "wait", "type", "wait"]
+    );
+
+    const configDir = path.join(tmp, "attempt", "a1");
+    materializeCompiledCase(compiled, path.join(configDir, "design"));
+    const report = preflightGeneratedTests(configDir);
+    assert.ok(report);
+    assert.deepEqual(report.structuredActions.errors, []);
+    assert.equal(report.structuredActions.native, 1);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

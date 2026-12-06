@@ -89,6 +89,42 @@ test("preflightGeneratedTests: engine=native 的 actions 缺失/无 expect 显�
   );
 });
 
+test("preflightGeneratedTests: native wait+expect 覆盖紧邻动作，编辑计划不再误拒", () => {
+  const tests = JSON.stringify({
+    flows: [
+      {
+        id: "case-compiled",
+        name: "Compiled",
+        screens: ["Home"],
+        steps: ["点击登录", "应满足：屏幕「首页」，包含「欢迎回来」"],
+        taskDesc: "任务",
+        engine: "native",
+        actions: [
+          {
+            stepIndex: 0,
+            action: "tap",
+            target: { kind: "resource-id", value: "btn_login" }
+          },
+          {
+            stepIndex: 1,
+            action: "wait",
+            expect: { screen: "首页", hints: ["欢迎回来"] }
+          }
+        ],
+        expectations: [
+          { kind: "assert" },
+          { kind: "assert", screen: "首页", hints: ["欢迎回来"] }
+        ]
+      }
+    ]
+  });
+  const configDir = makeDesignDir({ tests });
+  const report = preflightGeneratedTests(configDir);
+  assert.ok(report);
+  assert.equal(report.structuredActions.native, 1);
+  assert.deepEqual(report.structuredActions.errors, []);
+});
+
 test("preflightGeneratedTests: explore-kind steps are not counted as weak assertions", () => {
   const tests = JSON.stringify({
     flows: [

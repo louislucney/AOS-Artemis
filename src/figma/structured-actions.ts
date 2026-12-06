@@ -194,8 +194,21 @@ export function validateStructuredActions(
   return { actions, errors };
 }
 
-/** Missing actions for assert steps → not native-ready. Explore steps are not
- * required; callers should also reject native when explore steps exist. */
+/** Missing actions for assert steps → not native-ready. A wait action with a
+ * meaningful expect covers its own step and the immediately preceding step
+ * (compiled Plan: action followed by its independent assert). Explore steps
+ * are not required; callers should also reject native when explore steps exist. */
+export function hasMeaningfulExpect(
+  expect: StructuredActionExpect | undefined
+): boolean {
+  return (
+    expect !== undefined &&
+    (expect.screen !== undefined ||
+      (expect.hints?.length ?? 0) > 0 ||
+      (expect.absent?.length ?? 0) > 0)
+  );
+}
+
 export function hasCompleteActions(
   actions: StructuredAction[],
   expectations: Array<{ kind?: StepKind }>
@@ -205,12 +218,9 @@ export function hasCompleteActions(
     if (expectation.kind === "explore") return true;
     const action = byStep.get(index);
     if (action === undefined) return false;
-    return (
-      action.expect !== undefined &&
-      (action.expect.screen !== undefined ||
-        (action.expect.hints?.length ?? 0) > 0 ||
-        (action.expect.absent?.length ?? 0) > 0)
-    );
+    if (hasMeaningfulExpect(action.expect)) return true;
+    const next = byStep.get(index + 1);
+    return next?.action === "wait" && hasMeaningfulExpect(next.expect);
   });
 }
 

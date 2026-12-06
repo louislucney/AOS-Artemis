@@ -43,6 +43,31 @@ test("structured actions: 合法动作解析、补全与 engine 选择", () => {
   );
 });
 
+test("structured actions: wait+expect 覆盖紧邻前一动作，旧 inline expect 行为不变", () => {
+  const compiled = validateStructuredActions(
+    [
+      {
+        stepIndex: 0,
+        action: "tap",
+        target: { kind: "resource-id", value: "login_button" }
+      },
+      {
+        stepIndex: 1,
+        action: "wait",
+        expect: { screen: "首页", hints: ["首页"] }
+      }
+    ],
+    2
+  );
+  assert.deepEqual(compiled.errors, []);
+  const expectations = [{ kind: "assert" }, { kind: "assert" }];
+  assert.equal(hasCompleteActions(compiled.actions, expectations), true);
+  assert.equal(engineForActions(compiled.actions, expectations).engine, "native");
+
+  const inline = validateStructuredActions([TAP], 1);
+  assert.equal(hasCompleteActions(inline.actions, [{ kind: "assert" }]), true);
+});
+
 test("structured actions: secretRef type 可省略 target（执行期按字段映射解析）", () => {
   const validation = validateStructuredActions(
     [
