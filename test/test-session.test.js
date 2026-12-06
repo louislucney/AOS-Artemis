@@ -207,6 +207,37 @@ test("SessionStore: 并发 savePlan 由 expectedRevision 与文件锁串行", as
   assert.equal((await store.get("s1")).planRevision, 2);
 });
 
+test("SessionStore: running/terminal 会话拒绝 savePlan，终态不可复活", async (t) => {
+  const { store } = makeStore(t);
+  await createSession(store);
+  await store.savePlan({ sessionId: "s1", plan: plan(1), expectedRevision: 1 });
+  await store.updateSession("s1", { status: "running" });
+  await assert.rejects(
+    () => store.savePlan({ sessionId: "s1", plan: plan(2, "s2"), expectedRevision: 1 }),
+    /session-running/
+  );
+  assert.equal((await store.get("s1")).planRevision, 1);
+
+  await store.recordAttempt(
+    attempt({
+      attemptId: "a1",
+      status: "completed",
+      verdict: "passed",
+      assertionFailures: { hard: 0, soft: 0 },
+      steps: [{ stepId: "s1", index: 0, status: "passed" }]
+    })
+  );
+  await assert.rejects(
+    () => store.updateSession("s1", { status: "ready" }),
+    /session-terminal-immutable/
+  );
+  await assert.rejects(
+    () => store.updateSession("s1", { status: "running" }),
+    /session-terminal-immutable/
+  );
+  assert.equal((await store.get("s1")).status, "completed");
+});
+
 test("SessionStore: completed/error/cancelled/needs-input 的 verdict 与 gate 映射", async (t) => {
   const { store } = makeStore(t);
   await createSession(store, { status: "needs-input" });
@@ -465,7 +496,10 @@ test("SessionStore: updateSession 不覆盖结果、不放行终态、attempt �
     /terminal-status-requires-attempt/
   );
 
-  await store.updateSession("s1", { status: "running" });
+  await assert.rejects(
+    () => store.updateSession("s1", { status: "running" }),
+    /session-terminal-immutable/
+  );
   const afterReady = await store.get("s1");
   assert.deepEqual(afterReady.result, before.result);
 
@@ -601,10 +635,12 @@ test("SessionStore: 恢复不洗掉已有首次完整 attempt 的 gate", async (
   const { root, store } = makeStore(t);
   await createSession(store);
   await store.recordAttempt(attempt());
-  await store.updateSession("s1", {
-    status: "running",
-    startedAt: "2026-01-01T00:01:00.000Z"
-  });
+  const file = sessionFile(root, "s1");
+  const document = JSON.parse(fs.readFileSync(file, "utf8"));
+  document.session.status = "running";
+  document.session.finishedAt = null;
+  document.updatedAt = "2026-01-01T00:01:00.000Z";
+  fs.writeFileSync(file, `${JSON.stringify(document, null, 2)}\n`);
 
   const next = new SessionStore(root, { ownerId: "owner-b" });
   const [recovered] = await next.recoverInterrupted("owner-b");

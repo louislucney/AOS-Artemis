@@ -125,6 +125,7 @@ function makeService(t, overrides = {}) {
     now: () => new Date(Date.UTC(2026, 11, 7, 0, 0, ++tick)),
     newId: () => ids.shift() ?? `sess-${String(++tick)}`,
     hostChecks: async () => ({ checks: [], devicePresent: true }),
+    gateCheck: async () => null,
     runTests: async (request) => makeReport(request),
     secrets: [],
     chat: async () => '{"steps":[{"kind":"action","instruction":"点击登录"}]}',
@@ -400,6 +401,34 @@ test("session CLI: 用法错误 exit 2，非法参数不启动 runtime/service",
   }
   assert.ok(io.errors.length >= cases.length);
   assert.equal(io.lines.some((line) => line.includes('"session"')), false);
+});
+
+test("session CLI: recover 显式收尾其它进程遗留的 running 会话", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aos-session-cli-recover-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dead = new SessionStore(root, { ownerId: "dead-owner" });
+  await dead.create({
+    id: "s-stale",
+    status: "running",
+    intent: { goal: "登录", platforms: ["android"] },
+    planId: "plan-stale",
+    platform: "android",
+    deviceSerial: "emulator-1",
+    startedAt: "2026-12-07T00:00:00.000Z"
+  });
+  const service = new SessionService(root, {
+    ownerId: "owner-cli",
+    hostChecks: async () => ({ checks: [], devicePresent: true }),
+    gateCheck: async () => null
+  });
+  const io = makeIo();
+  const code = await runSessionCommand(["recover", "--json"], io, { service });
+  assert.equal(code, 0, io.text());
+  assert.deepEqual(lastJson(io).recovered, ["s-stale"]);
+  const snapshot = await service.readSnapshot("s-stale");
+  assert.equal(snapshot.status, "error");
+  assert.equal(snapshot.result.verdict, "unverified");
+  assert.equal(snapshot.attempts[0].unverifiedCause, "process-restarted");
 });
 
 test("session CLI: buildRuntime 收到 --project 并在 finally dispose", async (t) => {

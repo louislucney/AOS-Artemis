@@ -84,6 +84,7 @@ export interface RunManifestCase {
   failure: { domain: FailureDomain; confidence: FailureConfidence; reason: string } | null;
   /** 执行结论；旧清单没有该字段，人工裁决 `verdict` 不在此读写。 */
   executionVerdict?: SuiteCaseResult["executionVerdict"];
+  executionError?: SuiteCaseResult["executionError"];
   assertionFailures?: SuiteCaseResult["assertionFailures"];
   /** UI 核验状态；旧清单没有该字段。 */
   ui?: UiVerification;
@@ -407,6 +408,9 @@ export function buildRunManifest(input: BuildRunManifestInput): RunManifest {
       ...(entry.executionVerdict === undefined
         ? {}
         : { executionVerdict: entry.executionVerdict }),
+      ...(entry.executionError === undefined
+        ? {}
+        : { executionError: entry.executionError }),
       ...(entry.assertionFailures === undefined
         ? {}
         : { assertionFailures: entry.assertionFailures }),

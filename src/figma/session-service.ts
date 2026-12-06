@@ -27,6 +27,10 @@ import { errorMessage, writeFileAtomic } from "../util.js";
 import { defaultListDevices } from "../workflow/devices.js";
 import type { GeneratedCase } from "./design-store.js";
 import { loadGeneratedCases } from "./design-store.js";
+import { gateIssueForTests } from "./gate.js";
+import { preflightGeneratedTests } from "./preflight.js";
+import { hasRealDataPolicy } from "./data-policy.js";
+import type { StructuredDevice } from "../structured/device.js";
 import {
   validateStepDependencies,
   validateStructuredActions
@@ -92,6 +96,8 @@ import {
   type SessionAssertionFailures,
   type SessionCommandReceipt,
   type SessionEvent,
+  type SessionIntervention,
+  type SessionInterventionRecord,
   type SessionResult,
   type SessionSnapshot,
   type SessionSourceSnapshotRef,
@@ -231,6 +237,53 @@ export interface SessionServiceOptions {
   chat?: ChatFn | null;
   env?: NodeJS.ProcessEnv;
   log?: (line: string) => void;
+  /** 测试注入：结构化设备边界（仍走真实 executeSuiteBatch/runGeneratedTests）。 */
+  structuredDevice?: StructuredDevice;
+  /** 测试注入：产物门禁求值；缺省执行真实三件套/真实数据预检。 */
+  gateCheck?: (input: {
+    session: TestSession;
+    plan: TestPlan;
+    generatedCase: GeneratedCase;
+  }) => Promise<string | null>;
+}
+
+export interface SessionLiveStep {
+  caseId?: string;
+  stepId?: string;
+  /** 引擎原始下标（native actions 0 基；trace 步骤保留其原值）。 */
+  index: number;
+  /** 计划步骤位置（0 基）；能映射时才写。 */
+  planIndex?: number;
+  phase: "start" | "finish" | "observed";
+  status?: SessionStepStatus;
+  severity?: "hard" | "soft";
+  action?: string;
+  at: string;
+  durationMs?: number;
+  current: boolean;
+  realtime: boolean;
+  screenshotPath?: string;
+  axPath?: string;
+  axSummary?: string;
+}
+
+export interface SessionLive {
+  attemptId: string;
+  engine: SessionRunEngine;
+  traceId: string | null;
+  startedAt: string | null;
+  lastEventAt: string | null;
+  currentStepId: string | null;
+  currentIndex: number | null;
+  currentRawIndex: number | null;
+  steps: SessionLiveStep[];
+}
+
+export interface SessionHostPreflightView {
+  at: string;
+  checks: GuidedHostCheck[];
+  devicePresent: boolean | null;
+  acceptedWarnings: string[];
 }
 
 export interface SessionExport {
@@ -243,6 +296,10 @@ export interface SessionExport {
   warnings: string[];
   capabilities: ExecutionCapabilities;
   triage: SessionTriage;
+  /** 运行中由服务端从 active attempt 事件投影；终态为 null，UI 不得自行推断。 */
+  live: SessionLive | null;
+  preflight: SessionHostPreflightView | null;
+  interventions: SessionInterventionRecord[];
 }
 
 interface SessionConfig {
@@ -251,6 +308,7 @@ interface SessionConfig {
   lockedAppPackage: string | null;
   model: string | null;
   resetPolicy?: ResetPolicy | null;
+  sourceTestsPath?: string | null;
 }
 
 interface ActiveRun {
@@ -552,7 +610,8 @@ function readConfig(snapshot: SessionSnapshot): SessionConfig {
     strictSoftAssertions: payload?.strictSoftAssertions === true,
     lockedAppPackage: asText(payload?.lockedAppPackage),
     model: asText(payload?.model),
-    resetPolicy
+    resetPolicy,
+    sourceTestsPath: asText(payload?.sourceTestsPath)
   };
 }
 
@@ -701,6 +760,271 @@ function snapshotWarnings(snapshot: SessionSnapshot): string[] {
   return [...warnings];
 }
 
+function readInterventions(
+  snapshot: SessionSnapshot
+): SessionInterventionRecord[] {
+  const out: SessionInterventionRecord[] = [];
+  for (const event of snapshot.events) {
+    if (event.type !== "session.intervention" || event.attemptId === undefined) continue;
+    const payload = asRecord(event.payload);
+    const at = asText(payload?.at) ?? event.at;
+    const kind = payload?.kind;
+    const planRevision = asPositiveInt(payload?.planRevision);
+    const stepId = asText(payload?.stepId);
+    if (
+      planRevision === null ||
+      (kind !== "pause" &&
+        kind !== "resume" &&
+        kind !== "retry" &&
+        kind !== "takeover" &&
+        kind !== "skip" &&
+        kind !== "stop")
+    ) {
+      continue;
+    }
+    out.push({
+      attemptId: event.attemptId,
+      at,
+      kind,
+      planRevision,
+      ...(stepId === null ? {} : { stepId })
+    });
+  }
+  return out;
+}
+
+function interventionsForAttempt(
+  snapshot: SessionSnapshot,
+  attemptId: string
+): SessionIntervention[] {
+  return readInterventions(snapshot)
+    .filter((entry) => entry.attemptId === attemptId)
+    .map(({ attemptId: _attemptId, ...entry }) => entry);
+}
+
+function readPreflight(snapshot: SessionSnapshot): SessionHostPreflightView | null {
+  for (let index = snapshot.events.length - 1; index >= 0; index -= 1) {
+    const event = snapshot.events[index]!;
+    if (event.type !== "host.preflight") continue;
+    const payload = asRecord(event.payload);
+    if (payload === null) continue;
+    const checks = Array.isArray(payload.checks)
+      ? payload.checks.filter(
+          (entry): entry is GuidedHostCheck =>
+            asRecord(entry) !== null &&
+            typeof (entry as GuidedHostCheck).ok === "boolean" &&
+            ((entry as GuidedHostCheck).reason === null ||
+              typeof (entry as GuidedHostCheck).reason === "string") &&
+            typeof (entry as GuidedHostCheck).message === "string"
+        )
+      : [];
+    return {
+      at: event.at,
+      checks,
+      devicePresent:
+        typeof payload.devicePresent === "boolean" ? payload.devicePresent : null,
+      acceptedWarnings: asStringArray(payload.acceptedWarnings)
+    };
+  }
+  return null;
+}
+
+function planPositionFor(
+  plan: TestPlan | null,
+  stepId: string | null,
+  rawIndex: number | null,
+  mapping: Readonly<Record<number, number>>
+): number | null {
+  if (stepId !== null && plan !== null) {
+    const position = plan.steps.findIndex((step) => step.id === stepId);
+    if (position >= 0) return position;
+  }
+  if (rawIndex !== null && Number.isInteger(mapping[rawIndex])) {
+    return mapping[rawIndex]!;
+  }
+  return null;
+}
+
+function buildLiveProjection(snapshot: SessionSnapshot): SessionLive | null {
+  if (snapshot.status !== "running") return null;
+  const runStarted = [...snapshot.events]
+    .reverse()
+    .find((event) => event.type === "session.run-started" && event.attemptId !== undefined);
+  const attemptId = runStarted?.attemptId ?? null;
+  if (attemptId === null) return null;
+  const attemptStarted = [...snapshot.events]
+    .reverse()
+    .find((event) => event.type === "attempt.started" && event.attemptId === attemptId);
+  const startedPayload = asRecord(attemptStarted?.payload);
+  const runPayload = asRecord(runStarted?.payload);
+  const engineValue = startedPayload?.engine ?? runPayload?.engine;
+  const engine: SessionRunEngine = engineValue === "native" ? "native" : "proxy";
+  const positionsRecord = asRecord(startedPayload?.planStepPositions);
+  const positions: Record<number, number> = {};
+  if (positionsRecord !== null) {
+    for (const [key, value] of Object.entries(positionsRecord)) {
+      const raw = Number.parseInt(key, 10);
+      if (Number.isInteger(raw) && typeof value === "number" && Number.isInteger(value)) {
+        positions[raw] = value;
+      }
+    }
+  }
+  interface LiveDraft {
+    step: SessionLiveStep;
+    startedAt?: string;
+    finishedAt?: string;
+  }
+  const drafts = new Map<string, LiveDraft>();
+  let traceId: string | null = null;
+  let lastEventAt: string | null = null;
+  for (const event of snapshot.events) {
+    if (event.attemptId !== attemptId) continue;
+    if (event.type === "case.start" || event.type === "case.finish") {
+      lastEventAt = event.at;
+      const payload = asRecord(event.payload);
+      if (asText(payload?.traceId) !== null) traceId = asText(payload?.traceId);
+      continue;
+    }
+    if (
+      event.type !== "step.start" &&
+      event.type !== "step.finish" &&
+      event.type !== "step.observed"
+    ) {
+      continue;
+    }
+    const payload = asRecord(event.payload);
+    if (payload === null) continue;
+    lastEventAt = event.at;
+    const rawIndex =
+      typeof payload.stepIndex === "number" && Number.isInteger(payload.stepIndex)
+        ? payload.stepIndex
+        : typeof payload.index === "number" && Number.isInteger(payload.index)
+          ? payload.index
+          : null;
+    const stepId = asText(payload.stepId);
+    if (rawIndex === null && stepId === null) continue;
+    const key = stepId ?? `#${String(rawIndex)}`;
+    const action = asText(payload.action);
+    const caseId = asText(payload.caseId);
+    const status =
+      payload.status === undefined || payload.status === null
+        ? null
+        : mapStepStatus(payload.status);
+    const screenshotPath = asText(payload.screenshotPath);
+    const axPath = asText(payload.axPath);
+    const axSummary = asText(payload.axSummary);
+    const planIndex =
+      typeof payload.planIndex === "number" && Number.isInteger(payload.planIndex)
+        ? payload.planIndex
+        : planPositionFor(snapshot.plan, stepId, rawIndex, positions);
+    const planStep =
+      planIndex === null ? undefined : snapshot.plan?.steps[planIndex];
+    const existing = drafts.get(key);
+    const base: SessionLiveStep = existing?.step ?? {
+      ...(caseId === null ? {} : { caseId }),
+      ...(stepId === null ? {} : { stepId }),
+      index: rawIndex ?? 0,
+      ...(planIndex === null ? {} : { planIndex }),
+      phase: "start",
+      ...(status === null ? {} : { status }),
+      ...(planStep?.kind === "assert" ? { severity: planStep.severity } : {}),
+      ...(action === null ? {} : { action }),
+      at: event.at,
+      current: false,
+      realtime: true,
+      ...(screenshotPath === null ? {} : { screenshotPath }),
+      ...(axPath === null ? {} : { axPath }),
+      ...(axSummary === null ? {} : { axSummary })
+    };
+    const step: SessionLiveStep = {
+      ...base,
+      ...(status === null ? {} : { status }),
+      ...(screenshotPath === null ? {} : { screenshotPath }),
+      ...(axPath === null ? {} : { axPath }),
+      ...(axSummary === null ? {} : { axSummary }),
+      phase: event.type === "step.observed" ? "observed" : event.type === "step.finish" ? "finish" : "start",
+      at: event.type === "step.start" ? event.at : base.at,
+      realtime: event.type !== "step.observed"
+    };
+    const startedAt = existing?.startedAt ?? (event.type === "step.start" ? event.at : undefined);
+    const finishedAt =
+      event.type === "step.finish" || event.type === "step.observed"
+        ? event.at
+        : existing?.finishedAt;
+    const startMs = startedAt === undefined ? Number.NaN : Date.parse(startedAt);
+    const finishMs = finishedAt === undefined ? Number.NaN : Date.parse(finishedAt);
+    if (Number.isFinite(startMs) && Number.isFinite(finishMs)) {
+      step.durationMs = Math.max(0, finishMs - startMs);
+    }
+    drafts.set(key, {
+      step,
+      ...(startedAt === undefined ? {} : { startedAt }),
+      ...(finishedAt === undefined ? {} : { finishedAt })
+    });
+  }
+  const steps = [...drafts.values()].map((draft) => draft.step);
+  if (steps.length === 0 && snapshot.plan !== null && snapshot.plan.steps.length === 0) {
+    return null;
+  }
+  const completedPositions = new Set<number>();
+  let runningPosition: number | null = null;
+  let runningRawIndex: number | null = null;
+  for (const step of steps) {
+    if (step.phase === "start") {
+      if (step.planIndex !== undefined) runningPosition = step.planIndex;
+      runningRawIndex = step.index;
+    } else if (step.planIndex !== undefined) {
+      completedPositions.add(step.planIndex);
+    }
+  }
+  const plan = snapshot.plan;
+  let currentIndex: number | null = null;
+  if (plan !== null) {
+    if (runningPosition !== null) currentIndex = runningPosition;
+    else {
+      const firstMapped = steps
+        .map((step) => step.planIndex)
+        .filter((value): value is number => value !== undefined)
+        .sort((left, right) => left - right)[0];
+      const implicitBefore = firstMapped ?? 0;
+      for (let position = 0; position < plan.steps.length; position += 1) {
+        if (position < implicitBefore) continue;
+        if (!completedPositions.has(position)) {
+          currentIndex = position;
+          break;
+        }
+      }
+      if (currentIndex === null && plan.steps.length > 0) {
+        currentIndex = plan.steps.length - 1;
+      }
+    }
+  }
+  const currentRawIndex =
+    runningRawIndex ??
+    steps.find((step) => step.planIndex !== undefined && step.planIndex === currentIndex)?.index ??
+    null;
+  for (const step of steps) {
+    step.current =
+      (currentIndex !== null && step.planIndex === currentIndex) ||
+      (currentRawIndex !== null && step.index === currentRawIndex);
+  }
+  const currentStepId =
+    plan !== null && currentIndex !== null
+      ? (plan.steps[currentIndex]?.id ?? null)
+      : null;
+  return {
+    attemptId,
+    engine,
+    traceId,
+    startedAt: runStarted?.at ?? attemptStarted?.at ?? null,
+    lastEventAt,
+    currentStepId,
+    currentIndex,
+    currentRawIndex,
+    steps
+  };
+}
+
 function invertStepIndex(stepIndexById: Readonly<Record<string, number>>): Record<number, string> {
   const out: Record<number, string> = {};
   for (const [stepId, index] of Object.entries(stepIndexById)) out[index] = stepId;
@@ -816,12 +1140,26 @@ function mapRunOutcome(
     };
   }
 
+  const nativeExecutionError =
+    caseResult.executionError?.signal === "native-execution-error" ||
+    (engine === "native" &&
+      (caseResult.status === "submit-error" || caseResult.status === "timeout"));
   if (caseResult.status === "submit-error" || caseResult.status === "timeout") {
     return {
       status: "error",
       verdict: "unverified",
       assertionFailures: counters,
-      reason: caseResult.error ?? `case-${caseResult.status}`
+      reason: caseResult.error ?? `case-${caseResult.status}`,
+      ...(nativeExecutionError ? { unverifiedCause: "native-execution-error" as const } : {})
+    };
+  }
+  if (nativeExecutionError) {
+    return {
+      status: "error",
+      verdict: "unverified",
+      assertionFailures: counters,
+      reason: caseResult.error ?? "native-execution-error",
+      unverifiedCause: "native-execution-error"
     };
   }
 
@@ -1008,6 +1346,8 @@ export class SessionService {
   private readonly chatOption: ChatFn | null | undefined;
   private readonly env: NodeJS.ProcessEnv;
   private readonly logLine: (line: string) => void;
+  private readonly structuredDeviceOption: StructuredDevice | null;
+  private readonly gateCheckOption: SessionServiceOptions["gateCheck"] | null;
   private readonly activeRuns = new Map<string, ActiveRun>();
   private readonly startingSessions = new Set<string>();
 
@@ -1031,6 +1371,8 @@ export class SessionService {
     this.chatOption = options.chat;
     this.env = options.env ?? process.env;
     this.logLine = options.log ?? ((line) => log(line));
+    this.structuredDeviceOption = options.structuredDevice ?? null;
+    this.gateCheckOption = options.gateCheck ?? null;
   }
 
   get ownerId(): string {
@@ -1244,7 +1586,9 @@ export class SessionService {
       strictSoftAssertions: input.strictSoftAssertions === true,
       lockedAppPackage: input.lockedAppPackage ?? null,
       model: input.model ?? null,
-      ...(input.resetPolicy === undefined ? {} : { resetPolicy: input.resetPolicy })
+      ...(input.resetPolicy === undefined ? {} : { resetPolicy: input.resetPolicy }),
+      sourceTestsPath:
+        input.testsPath === undefined ? null : path.resolve(input.testsPath)
     };
     await this.store.appendEvent(sessionId, {
       type: "session.configured",
@@ -1280,6 +1624,13 @@ export class SessionService {
       });
     } else {
       if (parsed.plan.id !== plan.id) throw new Error(`plan-id-mismatch:${parsed.plan.id}`);
+      if (parsed.plan.revision !== parsed.expectedRevision) {
+        throw new Error(
+          `stale-plan: 提交计划 revision ${String(parsed.plan.revision)} 与期望 ${String(
+            parsed.expectedRevision
+          )} 不一致`
+        );
+      }
       next = testPlanSchema.parse({
         ...parsed.plan,
         revision: parsed.expectedRevision + 1
@@ -1312,6 +1663,13 @@ export class SessionService {
   ): Promise<SessionSnapshot> {
     const parsed = regenerateStepSchema.parse(input);
     const snapshot = await this.requireEditable(sessionId);
+    if (parsed.expectedRevision !== snapshot.planRevision) {
+      throw new Error(
+        `stale-plan: 期望 revision ${String(parsed.expectedRevision)}，当前 ${String(
+          snapshot.planRevision
+        )}`
+      );
+    }
     const plan = snapshot.plan;
     if (plan === null) throw new Error(`plan-missing:${snapshot.planId}@${String(snapshot.planRevision)}`);
     const target = plan.steps.find((step) => step.id === parsed.stepId);
@@ -1360,6 +1718,13 @@ export class SessionService {
   ): Promise<SessionSnapshot> {
     const parsed = regeneratePlanSchema.parse(input);
     const snapshot = await this.requireEditable(sessionId);
+    if (parsed.expectedRevision !== snapshot.planRevision) {
+      throw new Error(
+        `stale-plan: 期望 revision ${String(parsed.expectedRevision)}，当前 ${String(
+          snapshot.planRevision
+        )}`
+      );
+    }
     const plan = snapshot.plan;
     if (plan === null) throw new Error(`plan-missing:${snapshot.planId}@${String(snapshot.planRevision)}`);
     const goal = parsed.goal ?? plan.source.intent;
@@ -1533,6 +1898,14 @@ export class SessionService {
       compiled = compileProxyPlan(plan, compileOptions);
     }
 
+    const artifactGate = await this.evaluateArtifactGate(
+      snapshot,
+      plan,
+      compiled.generatedCase,
+      config
+    );
+    if (artifactGate !== null) throw new Error(artifactGate);
+
     const preflight = await this.runHostChecks(snapshot);
     await this.store.appendEvent(sessionId, {
       type: "host.preflight",
@@ -1651,16 +2024,43 @@ export class SessionService {
         receiptId: `receipt-${options.commandId}`,
         attemptId: context.attemptId
       }),
-      buildAttemptStartedPayload: () => ({
-        kind,
-        engine,
-        planRevision: plan.revision,
-        commandId: options.commandId
-      })
+      buildAttemptStartedPayload: () => {
+        const planStepPositions: Record<number, number> = {};
+        if (engine === "native" && compiled.engine === "native") {
+          for (const [stepId, raw] of Object.entries(compiled.stepIndexById)) {
+            if (!Number.isInteger(raw)) continue;
+            if (planStepPositions[raw] !== undefined) continue;
+            const position = plan.steps.findIndex((step) => step.id === stepId);
+            if (position >= 0) planStepPositions[raw] = position;
+          }
+        } else {
+          for (let position = 0; position < plan.steps.length; position += 1) {
+            planStepPositions[position + 1] = position;
+          }
+        }
+        return {
+          kind,
+          engine,
+          planRevision: plan.revision,
+          commandId: options.commandId,
+          planStepPositions
+        };
+      }
     });
     if (begun.duplicate) return begun.receipt;
     if (begun.attemptId === null || testsPath === null) {
       throw new Error(`session-start-incomplete:${sessionId}`);
+    }
+    if (kind === "retry-case") {
+      await this.store.appendEvent(sessionId, {
+        type: "session.intervention",
+        attemptId: begun.attemptId,
+        payload: {
+          at: begun.receipt.acceptedAt,
+          kind: "retry",
+          planRevision: plan.revision
+        }
+      });
     }
 
     const state: ActiveRun = {
@@ -1739,6 +2139,21 @@ export class SessionService {
         commandId: parsed.commandId,
         stop: capabilities.stop
       });
+      const attemptId = [...snapshot.events]
+        .reverse()
+        .find((event) => event.type === "attempt.started" && event.attemptId !== undefined)
+        ?.attemptId;
+      if (attemptId !== undefined) {
+        await this.store.appendEvent(sessionId, {
+          type: "session.intervention",
+          attemptId,
+          payload: {
+            at: stopped.receipt.acceptedAt,
+            kind: "stop",
+            planRevision: snapshot.planRevision
+          }
+        });
+      }
       const active = this.activeRuns.get(sessionId);
       if (active !== undefined) active.abort = true;
       return stopped.receipt;
@@ -1782,6 +2197,20 @@ export class SessionService {
       snapshot.platform,
       snapshot.sourceSnapshot?.nativeReady
     );
+  }
+
+  async preflight(sessionId: string): Promise<SessionHostPreflight> {
+    const snapshot = await this.store.readSnapshot(sessionId);
+    const preflight = await this.runHostChecks(snapshot);
+    await this.store.appendEvent(sessionId, {
+      type: "host.preflight",
+      payload: {
+        checks: preflight.checks,
+        devicePresent: preflight.devicePresent,
+        acceptedWarnings: []
+      }
+    });
+    return preflight;
   }
 
   async readSnapshot(sessionId: string): Promise<SessionSnapshot> {
@@ -1894,7 +2323,10 @@ export class SessionService {
       events: snapshot.events,
       warnings: snapshotWarnings(snapshot),
       capabilities,
-      triage: buildSessionTriage(snapshot.result, evidence)
+      triage: buildSessionTriage(snapshot.result, evidence),
+      live: buildLiveProjection(snapshot),
+      preflight: readPreflight(snapshot),
+      interventions: readInterventions(snapshot)
     };
   }
 
@@ -1919,6 +2351,38 @@ export class SessionService {
     if (this.hostChecksOption !== null) return this.hostChecksOption(session);
     if (this.runtime === null) throw new Error("session-host-checks-required");
     return defaultHostChecks(this.runtime, session, this.env);
+  }
+
+  private async evaluateArtifactGate(
+    session: TestSession,
+    plan: TestPlan,
+    generatedCase: GeneratedCase,
+    config: SessionConfig
+  ): Promise<string | null> {
+    if (this.gateCheckOption !== null && this.gateCheckOption !== undefined) {
+      return this.gateCheckOption({ session, plan, generatedCase });
+    }
+    if (this.runtime === null) {
+      return "artifact-gate: 缺少项目运行时，无法核验 tests.json/tests.xlsx/【真实数据】";
+    }
+    const sourceTestsPath = config.sourceTestsPath ?? null;
+    if (sourceTestsPath === null) {
+      return (
+        "artifact-gate: Goal/手写计划会话没有可核验的源 tests.json；" +
+        "Guided Session 不豁免三件套与【真实数据】，请用 --tests/--case 或面板选择已生成用例"
+      );
+    }
+    if (!fs.existsSync(sourceTestsPath)) {
+      return `artifact-gate: 源 tests.json 不存在：${sourceTestsPath}`;
+    }
+    if (!hasRealDataPolicy(generatedCase.taskDesc)) {
+      return "artifact-gate: 物化用例 taskDesc 缺少【真实数据】约束（禁止伪造页面/假数据）";
+    }
+    const preflight = preflightGeneratedTests(this.runtime.configDirAbs, {
+      testsPath: sourceTestsPath
+    });
+    const issue = gateIssueForTests(sourceTestsPath, preflight);
+    return issue === null ? null : `artifact-gate: ${issue}`;
   }
 
   private async runTests(request: SessionRunRequest): Promise<SuiteRunReport | SessionRunOutcome> {
@@ -1948,7 +2412,10 @@ export class SessionService {
           ...(request.model === null ? {} : { model: request.model }),
           ...(request.lockedAppPackage === null
             ? {}
-            : { lockedAppPackage: request.lockedAppPackage })
+            : { lockedAppPackage: request.lockedAppPackage }),
+          ...(this.structuredDeviceOption === null
+            ? {}
+            : { structuredDevice: this.structuredDeviceOption })
         },
         source: "session",
         registration: {
@@ -1974,6 +2441,40 @@ export class SessionService {
     if (this.readTraceStepsOption !== null) return this.readTraceStepsOption(traceId);
     if (this.runtime === null) return null;
     return readSafeTraceSteps(this.runtime.traceDir(traceId));
+  }
+
+  private async writeEvidenceInterventions(
+    traceId: string | null,
+    interventions: readonly SessionIntervention[]
+  ): Promise<void> {
+    if (traceId === null || this.runtime === null || interventions.length === 0) return;
+    const file = path.join(this.runtime.traceDir(traceId), "execution-evidence.json");
+    try {
+      if (!fs.existsSync(file)) return;
+      const raw = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+      const record = asRecord(raw);
+      if (record === null) return;
+      const session = asRecord(record.session);
+      if (session === null) return;
+      writeFileAtomic(
+        file,
+        `${JSON.stringify(
+          { ...record, session: { ...session, interventions: [...interventions] } },
+          null,
+          2
+        )}\n`
+      );
+    } catch (error) {
+      logWarn(`Guided Session 写入证据干预失败：${traceId} · ${errorMessage(error)}`);
+    }
+  }
+
+  private async attemptInterventions(
+    sessionId: string,
+    attemptId: string
+  ): Promise<SessionIntervention[]> {
+    const snapshot = await this.store.readSnapshot(sessionId);
+    return interventionsForAttempt(snapshot, attemptId);
   }
 
   private async runAttempt(input: {
@@ -2221,14 +2722,26 @@ export class SessionService {
         startedAt,
         finishedAt: this.nowIso(),
         steps: [...steps.values()].sort((left, right) => left.index - right.index),
+        interventions: await this.attemptInterventions(input.session.id, input.attemptId),
         ...(mapping.unverifiedCause === undefined
           ? {}
           : { unverifiedCause: mapping.unverifiedCause }),
         ...(reason === undefined ? {} : { reason }),
         traceId: attemptTraceId
       }, { failOnSoftAssertions: input.strictSoftAssertions });
+      await this.writeEvidenceInterventions(
+        attemptTraceId,
+        interventionsForAttempt(
+          await this.store.readSnapshot(input.session.id),
+          input.attemptId
+        )
+      );
     } catch (error) {
       const reason = redactSecrets(errorMessage(error), secretValues);
+      const attemptInterventions = await this.attemptInterventions(
+        input.session.id,
+        input.attemptId
+      );
       await this.store.appendEvent(input.session.id, {
         type: "attempt.result",
         attemptId: input.attemptId,
@@ -2258,9 +2771,14 @@ export class SessionService {
         startedAt,
         finishedAt: this.nowIso(),
         steps: [...steps.values()].sort((left, right) => left.index - right.index),
+        interventions: attemptInterventions,
         reason,
+        ...(input.engine === "native"
+          ? { unverifiedCause: "native-execution-error" as const }
+          : {}),
         traceId
       });
+      await this.writeEvidenceInterventions(traceId, attemptInterventions);
     }
   }
 

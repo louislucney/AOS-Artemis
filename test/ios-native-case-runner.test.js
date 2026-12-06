@@ -226,6 +226,62 @@ test("case-runner: iOS native 设备错误归 environment", async () => {
   }
 });
 
+test("case-runner: iOS native 执行错误带显式 executionError，供 Session 映射 error", async () => {
+  for (const [name, actions, device] of [
+    [
+      "unsupported",
+      [{ stepIndex: 0, action: "back" }],
+      fakeDevice([node("login_button", "登录", "", 20, 200)], () => [])
+    ],
+    [
+      "secret",
+      [
+        {
+          stepIndex: 0,
+          action: "type",
+          target: { kind: "resource-id", value: "password" },
+          input: { kind: "secretRef", ref: "missing-secret" }
+        }
+      ],
+      fakeDevice([node("password", "密码", "", 20, 200)], () => [])
+    ],
+    [
+      "device",
+      [
+        {
+          stepIndex: 0,
+          action: "tap",
+          target: { kind: "resource-id", value: "login_button" }
+        }
+      ],
+      (() => {
+        const value = fakeDevice([], () => []);
+        value.nodes = async () => {
+          throw new Error("idb connection failed");
+        };
+        return value;
+      })()
+    ]
+  ]) {
+    const { runtime, root } = runtimeStub(device);
+    try {
+      const outcome = await executeCase(
+        nativeCase({ actions }),
+        contextStub(runtime, { secrets: [] })
+      );
+      assert.equal(outcome.result.status, "failed", name);
+      assert.equal(outcome.result.executionVerdict, "unverified", name);
+      assert.deepEqual(
+        outcome.result.executionError,
+        { signal: "native-execution-error" },
+        name
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test("case-runner: iOS native 软失败保持 passed，计数/汇总/证据不把 warning 当 passed", async () => {
   const login = [node("login_button", "登录", "", 20, 200)];
   const wrong = [node("home_title", "错误页", "", 20, 40)];

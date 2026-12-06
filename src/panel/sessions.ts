@@ -116,7 +116,8 @@ const SESSION_ACTIONS = [
   "regenerate-plan",
   "start",
   "control",
-  "resolve-precondition"
+  "resolve-precondition",
+  "recover"
 ] as const;
 
 type SessionAction = (typeof SESSION_ACTIONS)[number];
@@ -425,6 +426,12 @@ const resolvePreconditionActionSchema = z.strictObject({
   expectedPlanRevision: positiveRevision.optional()
 });
 
+const recoverActionSchema = z.strictObject({
+  action: z.literal("recover"),
+  project: projectField,
+  host: hostField
+});
+
 const sessionActionSchema = z.discriminatedUnion("action", [
   createActionSchema,
   updatePlanActionSchema,
@@ -432,7 +439,8 @@ const sessionActionSchema = z.discriminatedUnion("action", [
   regeneratePlanActionSchema,
   startActionSchema,
   controlActionSchema,
-  resolvePreconditionActionSchema
+  resolvePreconditionActionSchema,
+  recoverActionSchema
 ]);
 
 type SessionActionPayload = z.infer<typeof sessionActionSchema>;
@@ -550,6 +558,16 @@ function resolvePreconditionInputFrom(
   };
 }
 
+function projectArtemisTestsPath(rootPath: string, testsPath: string): string {
+  const resolvedRoot = path.resolve(rootPath);
+  const resolved = path.resolve(resolvedRoot, testsPath);
+  const artemisRoot = path.join(resolvedRoot, ".artemis");
+  if (!(resolved === artemisRoot || resolved.startsWith(artemisRoot + path.sep))) {
+    throw new PanelSessionPayloadError("testsPath 必须是项目 .artemis 范围内的 tests.json");
+  }
+  return resolved;
+}
+
 async function snapshotPayload(
   service: SessionService,
   sessionId: string,
@@ -587,9 +605,11 @@ const CONFLICT_BASES = new Set([
   "session-exists",
   "running-status-immutable",
   "terminal-status-requires-attempt",
+  "session-terminal-immutable",
   "needs-input-after-attempt",
   "precondition-unmet",
   "precondition-not-ready",
+  "artifact-gate",
   "plan-missing",
   "plan-id-mismatch",
   "plan-revision-gap",
@@ -670,6 +690,13 @@ export function classifySessionFailure(error: unknown): SessionFailure {
   if (base.startsWith("invalid-")) {
     return { status: 400, code: base.replaceAll("-", "_"), message: "会话或计划标识非法" };
   }
+  if (base === "plan-generation-unavailable") {
+    return {
+      status: 503,
+      code: "plan_generation_unavailable",
+      message: "计划生成需要可用 LLM：请先配置 active LLM，或改用 tests.json + caseId"
+    };
+  }
   if (BAD_REQUEST_BASES.has(base)) {
     const simple =
       base === "session-plan-required"
@@ -737,7 +764,19 @@ export async function runPanelSessionAction(
     const service = resolveSessionService(input.deps, runtime);
     switch (parsed.action) {
       case "create": {
-        const snapshot = await service.createSession(createInputFrom(parsed));
+        const createInput = createInputFrom(parsed);
+        if (createInput.testsPath !== undefined) {
+          createInput.testsPath = projectArtemisTestsPath(
+            input.rootPath,
+            createInput.testsPath
+          );
+        }
+        const snapshot = await service.createSession(createInput);
+        try {
+          await service.preflight(snapshot.id);
+        } catch (error) {
+          log(`面板会话创建后宿主预检失败：${snapshot.id} · ${errorMessage(error)}`);
+        }
         return {
           status: 200,
           body: await snapshotPayload(service, snapshot.id, "create"),
@@ -822,6 +861,19 @@ export async function runPanelSessionAction(
           body: await snapshotPayload(service, sessionId, "resolve-precondition"),
           auditAction,
           refs: { sessionId }
+        };
+      }
+      case "recover": {
+        const recovered = await service.recoverInterrupted();
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            action: "recover",
+            recovered: recovered.map((session) => session.id)
+          },
+          auditAction,
+          refs: {}
         };
       }
     }

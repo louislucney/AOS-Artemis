@@ -1336,7 +1336,10 @@ function toJsonView(view: PanelView): Record<string, unknown> {
       lossCodes: sessionLossCodes(warnings),
       capabilities: detail.capabilities,
       preconditions: sessionPreconditions(detail.events),
-      triage: detail.triage ?? null
+      triage: detail.triage ?? null,
+      live: detail.live ?? null,
+      preflight: detail.preflight ?? null,
+      interventions: detail.interventions ?? []
     };
   }
   if (view.kind === "create") {

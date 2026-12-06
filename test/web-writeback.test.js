@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -641,6 +642,55 @@ test("withFileLock：互斥串行、超时抛错、finally 释放锁文件", asy
       }),
     /boom/
   );
+  await assert.rejects(() => access(lockPath));
+});
+
+test("withFileLock：SIGKILL 遗留的 PID 锁不再等满 30s", async (t) => {
+  const dir = await tempDir(t);
+  const lockPath = path.join(dir, "stale.lock");
+  const moduleUrl = new URL("../dist/web/lock.js", import.meta.url).href;
+  const child = spawn(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { withFileLock } from ${JSON.stringify(moduleUrl)};
+await withFileLock(process.argv[1], async () => {
+  process.stdout.write("locked\\n");
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
+});`,
+      lockPath
+    ],
+    { stdio: ["ignore", "pipe", "inherit"] }
+  );
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("child did not acquire lock")), 10_000);
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      if (String(chunk).includes("locked")) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+    child.on("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`child exited early: ${String(code)}`));
+    });
+  });
+  child.kill("SIGKILL");
+  await new Promise((resolve) => child.once("exit", resolve));
+  await access(lockPath);
+  const started = Date.now();
+  const value = await withFileLock(lockPath, async () => "recovered", {
+    timeoutMs: 2_000,
+    pollMs: 10
+  });
+  assert.equal(value, "recovered");
+  assert.ok(Date.now() - started < 2_000);
   await assert.rejects(() => access(lockPath));
 });
 

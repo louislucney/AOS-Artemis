@@ -35,10 +35,30 @@ export const SESSION_UNVERIFIED_CAUSES = [
   "manual-required-skipped",
   "manual-optional-skipped",
   "no-executed",
-  "process-restarted"
+  "process-restarted",
+  "native-execution-error"
 ] as const;
 
 export type SessionUnverifiedCause = (typeof SESSION_UNVERIFIED_CAUSES)[number];
+
+export type SessionInterventionKind =
+  | "pause"
+  | "resume"
+  | "retry"
+  | "takeover"
+  | "skip"
+  | "stop";
+
+export interface SessionIntervention {
+  at: string;
+  kind: SessionInterventionKind;
+  planRevision: number;
+  stepId?: string;
+}
+
+export interface SessionInterventionRecord extends SessionIntervention {
+  attemptId: string;
+}
 
 const TERMINAL_SESSION_STATUSES = new Set<SessionStatus>([
   "completed",
@@ -89,6 +109,7 @@ export interface SessionAttempt {
   startedAt: string;
   finishedAt: string;
   steps: SessionStepResult[];
+  interventions?: SessionIntervention[];
   unverifiedCause?: SessionUnverifiedCause;
   reason?: string;
   traceId?: string | null;
@@ -264,6 +285,14 @@ const sessionAttemptKindSchema = z.enum(["initial", "retry-case", "retry-step"])
 const sessionStepStatusSchema = z.enum(["passed", "failed", "skipped", "warning"]);
 const sessionSeveritySchema = z.enum(["hard", "soft"]);
 const sessionUnverifiedCauseSchema = z.enum(SESSION_UNVERIFIED_CAUSES);
+const sessionInterventionKindSchema = z.enum([
+  "pause",
+  "resume",
+  "retry",
+  "takeover",
+  "skip",
+  "stop"
+]);
 
 const idSchema = z.string().trim().min(1);
 const nonNegativeIntSchema = z.number().int().nonnegative();
@@ -298,6 +327,13 @@ const sourceSnapshotRefSchema: z.ZodType<SessionSourceSnapshotRef> = z.strictObj
   path: z.string().trim().min(1),
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
   nativeReady: z.boolean()
+});
+
+const sessionInterventionSchema: z.ZodType<SessionIntervention> = z.strictObject({
+  at: z.string().min(1),
+  kind: sessionInterventionKindSchema,
+  planRevision: z.number().int().positive(),
+  stepId: z.string().trim().min(1).optional()
 });
 
 const testSessionSchema: z.ZodType<TestSession> = z
@@ -348,6 +384,7 @@ const sessionAttemptSchema: z.ZodType<SessionAttempt> = z
     startedAt: z.string().min(1),
     finishedAt: z.string().min(1),
     steps: z.array(sessionStepResultSchema),
+    interventions: z.array(sessionInterventionSchema).optional(),
     unverifiedCause: sessionUnverifiedCauseSchema.optional(),
     reason: z.string().optional(),
     traceId: z.string().nullable().optional(),
@@ -578,6 +615,7 @@ export function evaluateSessionGate(
       case "manual-required-skipped":
       case "no-executed":
       case "process-restarted":
+      case "native-execution-error":
         return {
           attemptId: attempt.attemptId,
           result: "fail",
@@ -823,6 +861,15 @@ export class SessionStore {
   async savePlan(input: SavePlanInput): Promise<TestPlan> {
     return this.withSessionLock(input.sessionId, async () => {
       const document = this.requireDocument(input.sessionId);
+      if (document.session.status === "running") {
+        throw new Error("session-running:running");
+      }
+      if (document.session.status === "paused") {
+        throw new Error("session-not-editable:paused");
+      }
+      if (TERMINAL_SESSION_STATUSES.has(document.session.status)) {
+        throw new Error(`session-terminal:${document.session.status}`);
+      }
       if (input.expectedRevision !== document.session.planRevision) {
         throw new Error(
           `stale-plan: 期望 revision ${String(input.expectedRevision)}，当前 ${String(document.session.planRevision)}`
@@ -1147,17 +1194,28 @@ export class SessionStore {
     return this.withSessionLock(sessionId, async () => {
       const document = this.requireDocument(sessionId);
       if (
+        patch.status === "needs-input" &&
+        (document.attempts.length > 0 || document.session.result !== null)
+      ) {
+        throw new Error(`needs-input-after-attempt:${sessionId}`);
+      }
+      if (TERMINAL_SESSION_STATUSES.has(document.session.status)) {
+        if (
+          patch.status !== undefined ||
+          patch.stopRequested !== undefined ||
+          patch.startedAt !== undefined ||
+          patch.finishedAt !== undefined
+        ) {
+          throw new Error(`session-terminal-immutable:${document.session.status}`);
+        }
+        return structuredClone(document.session);
+      }
+      if (
         document.session.status === "running" &&
         patch.status !== undefined &&
         patch.status !== "running"
       ) {
         throw new Error(`running-status-immutable:${patch.status}`);
-      }
-      if (
-        patch.status === "needs-input" &&
-        (document.attempts.length > 0 || document.session.result !== null)
-      ) {
-        throw new Error(`needs-input-after-attempt:${sessionId}`);
       }
       const session = testSessionSchema.parse({
         ...document.session,

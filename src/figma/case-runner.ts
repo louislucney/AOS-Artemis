@@ -229,6 +229,8 @@ export interface CaseRunContext {
   iosDeviceWda: IosDevice | null;
   /** 测试注入：Android 原生结构化 runner 的设备适配器。 */
   androidDevice?: StructuredDevice | null;
+  /** 测试注入：native iOS/Android 共用的结构化设备边界。 */
+  structuredDevice?: StructuredDevice | null;
   sleep: (ms: number) => Promise<void>;
   now: () => number;
   pollIntervalMs: number;
@@ -671,6 +673,7 @@ function nativeSubmitError(
       traceId: null,
       engine,
       executionVerdict: "unverified",
+      executionError: { signal: "native-execution-error" },
       assertionFailures: { hard: 0, soft: 0 },
       error: message,
       testSummary: null,
@@ -700,7 +703,9 @@ async function executeNativeCase(
     return nativeSubmitError(testCase, context, `${engine} 缺少 device_serial`, reset, engine);
   }
   let device: StructuredDevice | null;
-  if (platform === "ios") {
+  if (context.structuredDevice !== null && context.structuredDevice !== undefined) {
+    device = context.structuredDevice;
+  } else if (platform === "ios") {
     device = context.iosDeviceWda;
     if (device === null) {
       try {
@@ -899,6 +904,9 @@ async function executeNativeCase(
     engine,
     executionVerdict,
     assertionFailures: { hard: run.hardFailures, soft: run.softFailures },
+    ...(run.status === "error"
+      ? { executionError: { signal: "native-execution-error" as const } }
+      : {}),
     error: passed ? null : (run.error ?? `native-${platform}-failed`),
     testSummary: status?.testSummary ?? null,
     scriptProvenance: testCase.scriptProvenance,

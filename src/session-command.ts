@@ -32,9 +32,16 @@ interface ParsedFlags {
   keys: () => string[];
 }
 
-type SessionAction = "create" | "run" | "control" | "show" | "export";
+type SessionAction = "create" | "run" | "control" | "show" | "export" | "recover";
 
-const SESSION_ACTIONS = new Set<string>(["create", "run", "control", "show", "export"]);
+const SESSION_ACTIONS = new Set<string>([
+  "create",
+  "run",
+  "control",
+  "show",
+  "export",
+  "recover"
+]);
 
 const ACTION_FLAGS: Record<SessionAction, readonly string[]> = {
   create: ["goal", "tests", "case", "device", "engine", "project", "json"],
@@ -49,7 +56,8 @@ const ACTION_FLAGS: Record<SessionAction, readonly string[]> = {
   ],
   control: ["id", "kind", "command-id", "project", "json"],
   show: ["id", "project", "json"],
-  export: ["id", "out", "project", "json"]
+  export: ["id", "out", "project", "json"],
+  recover: ["project", "json"]
 };
 
 const BOOLEAN_FLAGS = new Set(["json", "strict-soft-assertions"]);
@@ -157,6 +165,7 @@ export function printSessionUsage(log: (line: string) => void = (line) => consol
   mobile-testing-mcp session control --id <id> --kind stop|retry-case --command-id <uuid> [--json]
   mobile-testing-mcp session show --id <id> [--json]
   mobile-testing-mcp session export --id <id> --out <file> [--json]
+  mobile-testing-mcp session recover [--project <dir>] [--json]
   mobile-testing-mcp session help
 
 说明:
@@ -165,6 +174,7 @@ export function printSessionUsage(log: (line: string) => void = (line) => consol
   create 用已生成用例（--tests + --case）或测试目标（--goal，需可用 LLM）建立计划；
   run 启动后等待终态；control 只开放 stop 与 retry-case（retry-case 同样等待本次终态，
   并沿用上次 run 的接受记录；新风险/损失请到面板/工作台或新建会话处理）。
+  recover 把其它进程遗留的 running/paused 会话显式收尾为 error/unverified（不自动续跑）。
   不提供交互式编辑、局部重生成、接管、暂停或单步控制；跨机执行走 suite runner。
   软断言默认只产生警告（exit 0）；--strict-soft-assertions 将软失败升级为 exit 1。
   设计能力损失与宿主风险必须显式接受：--accept-loss / --accept-risk。
@@ -230,6 +240,8 @@ function parseInvocation(argv: string[]): Invocation | null {
     requireValue(flags, "command-id");
   } else if (typed === "show") {
     requireValue(flags, "id");
+  } else if (typed === "recover") {
+    // 无必需参数
   } else {
     requireValue(flags, "id");
     requireValue(flags, "out");
@@ -387,6 +399,8 @@ function failureHint(message: string, context: FailureHintContext): string | nul
       return "用例不存在；请检查 --tests/--case。";
     case "plan-generation-unavailable":
       return "计划生成需要可用 LLM；请先配置 active LLM，或改用 --tests + --case。";
+    case "artifact-gate":
+      return `Guided Session 不豁免三件套/【真实数据】门禁：${rest}。请用 --tests + --case 指向已生成用例，或重新运行 figma_generate_tests。`;
     default:
       return null;
   }
@@ -488,6 +502,21 @@ async function runAction(
   if (action === "show") {
     const snapshot = await service.readSnapshot(requireValue(flags, "id"));
     return emitSnapshot(io, "show", snapshot, 0, json);
+  }
+
+  if (action === "recover") {
+    const recovered = await service.recoverInterrupted();
+    const ids = recovered.map((session) => session.id);
+    if (json) {
+      io.log(JSON.stringify({ ok: true, action: "recover", recovered: ids }, null, 2));
+    } else {
+      io.log(
+        ids.length === 0
+          ? "没有需要恢复的中断会话"
+          : `已恢复 ${String(ids.length)} 个中断会话：${ids.join(", ")}`
+      );
+    }
+    return 0;
   }
 
   const id = requireValue(flags, "id");

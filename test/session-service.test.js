@@ -9,6 +9,7 @@ import { manualInstructionHash } from "../dist/figma/session-preconditions.js";
 import { executeSuiteBatch } from "../dist/figma/suite-batch.js";
 import { loadLatestRunManifest } from "../dist/figma/run-manifest.js";
 import { SessionStore } from "../dist/figma/test-session.js";
+import { renderSessionWorkbench } from "../dist/console/session-page.js";
 import { baseConfig, loadTestRuntime, makeTempProject } from "./helpers.js";
 
 function nativePlan(overrides = {}) {
@@ -131,6 +132,7 @@ function makeServiceAt(t, root, overrides = {}) {
     now: () => new Date(Date.UTC(2026, 11, 7, 0, 0, ++tick)),
     newId: () => "sess-1",
     hostChecks: async () => ({ checks: [], devicePresent: true }),
+    gateCheck: async () => null,
     runTests: async () => makeReport(),
     secrets: [],
     chat: null,
@@ -213,6 +215,71 @@ test("SessionService: needs-input 不执行；native 编译失败不自动 proxy
   );
   assert.equal(runCalls, 0);
   assert.equal((await service.readSnapshot("sess-1")).status, "needs-input");
+});
+
+test("SessionService: Guided Session 不豁免三件套/真实数据门禁", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aos-session-gate-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const runtime = { configDirAbs: path.join(root, ".artemis", "design"), project: { rootDir: root } };
+  const service = new SessionService(root, {
+    runtime,
+    ownerId: "owner-gate",
+    newId: () => "sess-gate",
+    hostChecks: async () => ({ checks: [], devicePresent: true }),
+    runTests: async () => makeReport({}, { caseId: "plan-proxy", engine: "proxy" })
+  });
+  await service.createSession({
+    plan: proxyPlan(),
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy"
+  });
+  await assert.rejects(
+    () => service.start("sess-gate", { commandId: "start-no-source" }),
+    /artifact-gate.*源 tests\.json/
+  );
+
+  const designDir = path.join(root, ".artemis", "design");
+  fs.mkdirSync(designDir, { recursive: true });
+  const testsPath = path.join(designDir, "tests.json");
+  fs.writeFileSync(
+    testsPath,
+    `${JSON.stringify({
+      ok: true,
+      schemaVersion: 2,
+      meta: { source: "imported:excel" },
+      flows: [
+        {
+          id: "TC_GATE",
+          name: "登录",
+          taskDesc: "打开应用并登录（缺少真实数据标记）",
+          steps: ["打开应用", "点击登录", "看到首页"],
+          expectations: [{ kind: "assert" }, { kind: "assert" }, { kind: "assert" }],
+          actions: [],
+          engine: "artemis"
+        }
+      ]
+    })}\n`
+  );
+  fs.writeFileSync(path.join(designDir, "tests.xlsx"), "xlsx");
+  const second = new SessionService(root, {
+    runtime,
+    ownerId: "owner-gate-2",
+    newId: () => "sess-gate-2",
+    hostChecks: async () => ({ checks: [], devicePresent: true }),
+    runTests: async () => makeReport({}, { caseId: "TC_GATE", engine: "proxy" })
+  });
+  await second.createSession({
+    testsPath,
+    caseId: "TC_GATE",
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy"
+  });
+  await assert.rejects(
+    () => second.start("sess-gate-2", { commandId: "start-no-marker" }),
+    /artifact-gate.*真实数据/
+  );
 });
 
 test("SessionService: start 后台执行、commandId 幂等", async (t) => {
@@ -1147,7 +1214,7 @@ test("SessionService: 局部重生成只支持 action/manual，整体重生成�
     expectedRevision: 3,
     plan: {
       id: "plan-edit",
-      revision: 1,
+      revision: 3,
       source: { intent: "登录" },
       steps: [{ id: "s9", kind: "wait", condition: { timeoutMs: 1000 } }]
     }
@@ -1162,6 +1229,7 @@ test("SessionService: proxy 在真实结果完成后到达的 stop 不追改通�
     ownerId: "owner-a",
     newId: () => "sess-1",
     hostChecks: async () => ({ checks: [], devicePresent: true }),
+    gateCheck: async () => null,
     runTests: async () => {
       await other.control("sess-1", {
         commandId: "stop-after-pass",
@@ -1212,6 +1280,7 @@ test("SessionService: 两个 service 慢 host check 并发 start 只有一个执
       await hostGate;
       return { checks: [], devicePresent: true };
     },
+    gateCheck: async () => null,
     runTests: async () => {
       runCalls += 1;
       startedResolve();
@@ -1473,6 +1542,7 @@ test("SessionService: 并发失败的前置检查不能把 winner 从 running de
       await bEntered;
       return { checks: [], devicePresent: true };
     },
+    gateCheck: async () => null,
     secrets: [{ alias: "buyer", value: "secret-value", kind: "account" }],
     runTests: async () => {
       await runGate;
@@ -1486,6 +1556,7 @@ test("SessionService: 并发失败的前置检查不能把 winner 从 running de
       await releaseBLater;
       return { checks: [], devicePresent: true };
     },
+    gateCheck: async () => null,
     secrets: []
   });
   await a.createSession({
@@ -1608,6 +1679,7 @@ test("SessionService: 跨进程 stop 持久化并由 owner 观测后才映射取
     ownerId: "owner-a",
     newId: () => "sess-1",
     hostChecks: async () => ({ checks: [], devicePresent: true }),
+    gateCheck: async () => null,
     runTests: async (request) => {
       startedResolve();
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -1668,6 +1740,7 @@ test("SessionService: stop 在 running 后、activeRuns 前到达仍由 owner �
     ownerId: "owner-a",
     newId: () => "sess-1",
     hostChecks: async () => ({ checks: [], devicePresent: true }),
+    gateCheck: async () => null,
     runTests: async (request) => {
       const aborted = request.shouldAbort();
       return makeReport(
@@ -1710,6 +1783,7 @@ test("SessionService: recordAttempt 失败收尾为 error，不留下 running", 
     ownerId: "owner-a",
     newId: () => "sess-1",
     hostChecks: async () => ({ checks: [], devicePresent: true }),
+    gateCheck: async () => null,
     runTests: async () =>
       makeReport({}, { caseId: "plan-proxy", engine: "proxy" })
   });
@@ -1785,6 +1859,263 @@ test("SessionService: 未执行会话导出 triage，不伪造结论", async (t)
   assert.equal(exported.triage.verdict, null);
   assert.equal(exported.triage.nextSteps[0].kind, "none");
   assert.deepEqual(exported.capabilities.retryCase, true);
+});
+
+test("SessionService: 两个 service 的编辑/启动竞态不会在 running 后改 revision", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aos-session-plan-race-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let hostEnteredResolve;
+  const hostEntered = new Promise((resolve) => {
+    hostEnteredResolve = resolve;
+  });
+  let releaseHost;
+  const hostGate = new Promise((resolve) => {
+    releaseHost = resolve;
+  });
+  let runCalls = 0;
+  const base = {
+    ownerId: "owner-a",
+    newId: () => "sess-race",
+    hostChecks: async () => ({ checks: [], devicePresent: true }),
+    gateCheck: async () => null,
+    secrets: [],
+    runTests: async () => {
+      runCalls += 1;
+      return makeReport({}, { caseId: "plan-proxy", engine: "proxy" });
+    }
+  };
+  const a = new SessionService(root, base);
+  const b = new SessionService(root, {
+    ...base,
+    ownerId: "owner-b",
+    hostChecks: async () => {
+      hostEnteredResolve();
+      await hostGate;
+      return { checks: [], devicePresent: true };
+    }
+  });
+  await a.createSession({
+    plan: proxyPlan(),
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy"
+  });
+
+  const pendingStart = b.start("sess-race", { commandId: "start-race" });
+  await hostEntered;
+  const edited = await a.updatePlan("sess-race", {
+    expectedRevision: 1,
+    steps: [
+      {
+        id: "s1",
+        kind: "action",
+        action: { instruction: "点击注册" },
+        confidence: 0.5
+      }
+    ]
+  });
+  assert.equal(edited.plan.revision, 2);
+  releaseHost();
+  await assert.rejects(() => pendingStart, /stale-plan/);
+  assert.equal(runCalls, 0);
+  const snapshot = await a.readSnapshot("sess-race");
+  assert.equal(snapshot.status, "ready");
+  assert.equal(snapshot.planRevision, 2);
+
+  await a.start("sess-race", { commandId: "start-a" });
+  await a.wait("sess-race");
+  await assert.rejects(
+    () =>
+      b.updatePlan("sess-race", {
+        expectedRevision: 2,
+        steps: [
+          {
+            id: "s1",
+            kind: "action",
+            action: { instruction: "点击登录" },
+            confidence: 0.5
+          }
+        ]
+      }),
+    /session-terminal/
+  );
+  assert.equal((await a.readSnapshot("sess-race")).planRevision, 2);
+});
+
+test("SessionService: stop/retry 干预进入 attempt 证据投影", async (t) => {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  let startedResolve;
+  const started = new Promise((resolve) => {
+    startedResolve = resolve;
+  });
+  let calls = 0;
+  const { service } = makeService(t, {
+    runTests: async () => {
+      calls += 1;
+      if (calls === 1) {
+        startedResolve();
+        await gate;
+      }
+      return makeReport({}, { caseId: "plan-proxy", engine: "proxy" });
+    }
+  });
+  await service.createSession({
+    plan: proxyPlan(),
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy"
+  });
+  await service.start("sess-1", { commandId: "start-intervention" });
+  await started;
+  await service.control("sess-1", {
+    commandId: "stop-intervention",
+    command: { kind: "stop" }
+  });
+  release();
+  await service.wait("sess-1");
+  await service.control("sess-1", {
+    commandId: "retry-intervention",
+    command: { kind: "retry-case" }
+  });
+  await service.wait("sess-1");
+  const exported = await service.export("sess-1");
+  assert.deepEqual(
+    exported.interventions.map((entry) => [entry.attemptId, entry.kind]),
+    [
+      ["attempt-1", "stop"],
+      ["attempt-2", "retry"]
+    ]
+  );
+  assert.deepEqual(exported.attempts[0].interventions.map((entry) => entry.kind), ["stop"]);
+  assert.deepEqual(exported.attempts[1].interventions.map((entry) => entry.kind), ["retry"]);
+  assert.equal(exported.interventions[0].planRevision, 1);
+});
+
+test("SessionService: native 执行器错误映射 error/unverified 并保留原因", async (t) => {
+  for (const [status, error, signal] of [
+    ["failed", "step 0: unsupported-action", { signal: "native-execution-error" }],
+    ["submit-error", "native-ios 设备不可用：SIM-1", { signal: "native-execution-error" }],
+    ["failed", "step 0: secret-unresolved:buyer", { signal: "native-execution-error" }]
+  ]) {
+    const { service } = makeService(t, {
+      newId: () => `sess-${status}-${Math.random().toString(16).slice(2)}`,
+      runTests: async () =>
+        makeReport(
+          {},
+          {
+            caseId: "plan-native",
+            engine: "native-ios",
+            status,
+            error,
+            executionVerdict: "unverified",
+            executionError: signal
+          }
+        )
+    });
+    const created = await service.createSession({
+      plan: nativePlan(),
+      platform: "ios",
+      deviceSerial: "SIM-1",
+      engine: "native"
+    });
+    await service.start(created.id, { commandId: `start-${created.id}` });
+    const snapshot = await service.wait(created.id);
+    assert.equal(snapshot.status, "error");
+    assert.equal(snapshot.result.verdict, "unverified");
+    assert.equal(snapshot.result.gate.result, "fail");
+    assert.ok(snapshot.result.gate.reasons.includes("native-execution-error"));
+    assert.equal(snapshot.attempts[0].unverifiedCause, "native-execution-error");
+    assert.match(snapshot.attempts[0].reason, new RegExp(error.split(":")[0]));
+  }
+});
+
+test("SessionService: running export/live DOM 来自活动 attempt 事件，不等完成后 attempts", async (t) => {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  let startedResolve;
+  const started = new Promise((resolve) => {
+    startedResolve = resolve;
+  });
+  const { root, service } = makeService(t, {
+    runTests: async (request) => {
+      await request.onCaseEvent({
+        phase: "start",
+        caseId: "plan-native",
+        traceId: null,
+        status: "running",
+        index: 1,
+        total: 1
+      });
+      await request.onStepEvent({
+        caseId: "plan-native",
+        traceId: "trace-live",
+        phase: "start",
+        stepIndex: 0,
+        action: "tap"
+      });
+      startedResolve();
+      await gate;
+      await request.onStepEvent({
+        caseId: "plan-native",
+        traceId: "trace-live",
+        phase: "finish",
+        stepIndex: 0,
+        action: "tap",
+        status: "passed",
+        screenshotPath: "session-steps/step-0.png"
+      });
+      await request.onStepEvent({
+        caseId: "plan-native",
+        traceId: "trace-live",
+        phase: "finish",
+        stepIndex: 1,
+        action: "wait",
+        status: "passed"
+      });
+      return makeReport(
+        {},
+        { caseId: "plan-native", engine: "native-ios", traceId: "trace-live" }
+      );
+    }
+  });
+  await service.createSession({
+    plan: nativePlan(),
+    platform: "ios",
+    deviceSerial: "SIM-1",
+    engine: "native"
+  });
+  await service.start("sess-1", { commandId: "live-start" });
+  await started;
+
+  const running = await service.export("sess-1");
+  assert.equal(running.attempts.length, 0, "attempt 只在完成后落盘");
+  assert.ok(running.live, "运行中必须有服务端 live 投影");
+  assert.equal(running.live.attemptId, "attempt-1");
+  assert.equal(running.live.currentIndex, 1, "launch 不占用 native 0 基动作下标");
+  assert.equal(running.live.currentStepId, "s2");
+  assert.deepEqual(
+    running.live.steps.map((step) => [step.index, step.planIndex, step.phase]),
+    [[0, 1, "start"]]
+  );
+  const html = renderSessionWorkbench({
+    detail: running,
+    rootPath: root,
+    capabilities: { actions: false, usage: false, mode: "standalone", role: "viewer" }
+  });
+  assert.match(html, /data-step-id="s2"[^>]*data-step-status="running"/);
+  assert.match(html, />进行中</);
+  assert.match(html, /data-step-id="s2"[\s\S]*?data-step-current>当前步骤/);
+  assert.equal(html.includes("data-step-id=\"s1\" data-step-index=\"0\" data-step-status=\"pending\""), true);
+
+  release();
+  const terminal = await service.wait("sess-1");
+  assert.equal(terminal.status, "completed");
+  assert.equal((await service.export("sess-1")).live, null);
 });
 
 test("P0 E2E: native Plan 编辑→软警告→证据→重试仍保留首次 gate", async (t) => {
@@ -2086,6 +2417,7 @@ test("P0 集成: SessionService 转发批次执行选项与 session 登记", asy
     newId: () => "sess-forward",
     now: () => new Date("2026-12-07T00:00:00.000Z"),
     hostChecks: async () => ({ checks: [], devicePresent: true }),
+    gateCheck: async () => null,
     runBatch: async (batchRuntime, request, io) => {
       captured.push({ runtime: batchRuntime, request, io });
       const report = makeReport(

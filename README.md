@@ -288,6 +288,7 @@ node dist/cli.js session run --id <id> [--strict-soft-assertions] \
 node dist/cli.js session control --id <id> --kind stop|retry-case --command-id <uuid> [--json]
 node dist/cli.js session show --id <id> [--json]
 node dist/cli.js session export --id <id> --out <file> [--json]
+node dist/cli.js session recover [--project <dir>] [--json]
 ```
 
 - 所有命令都支持 `--project <dir>`；`--tests` 相对项目根解析。平台由 `--device` 自动判定（iOS 模拟器 UDID / 真机 UDID → iOS，其余 → Android）；设备须已授权并连接本机。
@@ -296,8 +297,10 @@ node dist/cli.js session export --id <id> --out <file> [--json]
 - `run` 缺省等待本次执行终态；`--strict-soft-assertions` 把软断言失败升级为门禁失败；`--command-id` 可选（缺省生成 UUID，便于幂等重试）。`--accept-risk` 只接受宿主风险 code（`insufficient-disk`/`unavailable`），`--accept-loss` 接受设计能力损失 code（执行错误会列出缺失 code）；未显式接受即 exit 2。`device-missing` 等硬失败不能通过 `--accept-risk` 绕过。
 - `control` 只开放 `stop` 与 `retry-case`，`retry-case` 同样等待本次终态并沿用上次 `run` 的 `--accept-risk/--accept-loss` 接受记录；本次新出现未接受的风险/损失时，CLI control 不接受这些参数，请到面板/工作台处理或新建会话。没有暂停、单步、接管、交互式编辑或局部重生成。
 - 退出码（`run` 与 `control retry-case` 同口径）：`0` 通过或仅默认软警告；`1` 测试失败、`unverified`、`cancelled`（主动停止/未完成）或严格软门禁失败；`2` 用法错误、前置/宿主/能力损失未接受、执行错误（会话 `error`）。`create` 成功（含 `needs-input`）为 0。历史 gate 不洗绿：重跑后仍可能因首次 attempt 的 gate fail 返回 1。
-- 会话持久化在 `.artemis/design/sessions/`；`show`/`export` 读取同一快照，`export` 写 schemaVersion 1 JSON（session/plan/attempts/events/triage）；`export --json` 额外把导出元数据写 stdout。`--json` 与文本同源，密钥不输出。
-- proxy 引擎只在用例边界观察（case-only）：执行中不提供步骤级实时观测/控制，步骤与证据在结束后读取 trace；native/iOS LLM 才逐步回传。范围边界：P0 仅本机单进程/单设备；不支持跨机下发、设备接管、UI 操作或步骤级控制。跨机回归用 `suite runner`/`suite task`，计划编辑用面板工作台。
+- 会话持久化在 `.artemis/design/sessions/`；`show`/`export` 读取同一快照，`export` 写 schemaVersion 1 JSON（session/plan/attempts/events/triage，运行中另含服务端 `live` 投影、`preflight` 安全摘要与 `interventions`）；`export --json` 额外把导出元数据写 stdout。`--json` 与文本同源，密钥不输出。会话侧车不自动清理，终态会话由人工归档删除。
+- `session recover` 只收尾其它进程遗留的 `running/paused` 会话（error/unverified，不自动续跑）；面板「恢复中断会话」同源。SIGKILL 遗留锁按 PID 存活检测清理。
+- `start` 不豁免三件套/`【真实数据】`：源 `tests.json` 缺配套 xlsx 或 taskDesc 缺标记时以 `artifact-gate` 失败（goal/无源计划同样 fail closed）；不会伪造 xlsx 或标记。
+- 观察能力：native Android/iOS 结构化执行器逐步回传真实步骤（可带截图/AX）；iOS LLM 是执行中轮询安全 trace（`realtime:false`）；Android/iOS proxy 只有 case 级，步骤在结束后从安全 trace 读取（不含截图/AX）。P0 仅本机单进程/单设备；不支持跨机下发、设备接管、UI 操作或步骤级控制。跨机回归用 `suite runner`/`suite task`，计划编辑用面板工作台。
 
 ### 多项目总览面板（overview-panel）
 

@@ -1396,6 +1396,9 @@ function fakeSessionService() {
     async createSession(input) {
       state.created = input;
       if (input.id === "exists") throw new Error("session-exists:exists");
+      if (input.goal === "no-llm") {
+        throw new Error("plan-generation-unavailable: 需要可用 LLM");
+      }
       return snapshot;
     },
     async updatePlan(sessionId, input) {
@@ -1467,6 +1470,13 @@ function fakeSessionService() {
     },
     async readSnapshot() {
       return snapshot;
+    },
+    async preflight() {
+      return { checks: [], devicePresent: true };
+    },
+    async recoverInterrupted() {
+      state.recovered = (state.recovered ?? 0) + 1;
+      return [{ id: "s-recovered" }];
     },
     async capabilities() {
       return capabilities;
@@ -1636,11 +1646,18 @@ test("session API: 角色/跨站/陈旧 revision/能力失败与幂等", async (
     action: "start",
     sessionId: "s1",
     commandId: "start-loss",
-    acceptedLossCodes: ["lossy-assert"]
+    acceptedLossCodes: ["lossy-assert"],
+    acceptedWarnings: ["insufficient-disk"]
   });
   assert.equal(lossy.status, 200);
   assert.equal(cleared, 1);
   assert.deepEqual(service.state.starts.at(-1).acceptedLossCodes, ["lossy-assert"]);
+  assert.deepEqual(service.state.starts.at(-1).acceptedWarnings, ["insufficient-disk"]);
+
+  const recovered = await post({ action: "recover" });
+  assert.equal(recovered.status, 200);
+  assert.deepEqual(JSON.parse(recovered.body).recovered, ["s-recovered"]);
+  assert.equal(service.state.recovered, 1);
 
   const retry = { action: "control", sessionId: "s1", commandId: "retry-1", command: { kind: "retry-case" } };
   const first = await post(retry);
@@ -1665,6 +1682,25 @@ test("session API: 角色/跨站/陈旧 revision/能力失败与幂等", async (
   assert.equal(created.status, 200);
   assert.equal(JSON.parse(created.body).action, "create");
   assert.equal(service.state.created.platform, "android");
+
+  const noLlm = await post({
+    action: "create",
+    platform: "android",
+    deviceSerial: "emulator-1",
+    goal: "no-llm"
+  });
+  assert.equal(noLlm.status, 503);
+  assert.equal(JSON.parse(noLlm.body).code, "plan_generation_unavailable");
+
+  const outside = await post({
+    action: "create",
+    platform: "android",
+    deviceSerial: "emulator-1",
+    testsPath: "/tmp/outside-tests.json",
+    caseId: "TC_1"
+  });
+  assert.equal(outside.status, 400);
+  assert.match(JSON.parse(outside.body).error, /\.artemis/);
 
   const planSteps = [
     { id: "s1", kind: "action", action: { instruction: "点击登录" }, confidence: 1 }

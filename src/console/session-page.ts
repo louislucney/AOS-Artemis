@@ -2,7 +2,8 @@ import path from "node:path";
 
 import type { ExecutionCapabilities } from "../figma/session-control.js";
 import type { SessionTriage, SessionTriageLink } from "../figma/session-result.js";
-import type { SessionExport } from "../figma/session-service.js";
+import type { SessionExport, SessionLive, SessionLiveStep } from "../figma/session-service.js";
+import { isRegenerablePlanStep } from "../figma/test-plan-generator.js";
 import type {
   SessionAttempt,
   SessionEvent,
@@ -144,14 +145,20 @@ function resumeFromLabel(value: string): string {
   return labels[value] ?? value;
 }
 
-function stepStatusLabel(status: SessionStepStatus | null): string {
+type StepDisplayStatus = SessionStepStatus | "running";
+
+function stepStatusLabel(status: StepDisplayStatus | null): string {
+  if (status === "running") return "进行中";
   return status === null ? "未执行" : STEP_STATUS_LABELS[status] ?? status;
 }
 
-function stepStatusTone(status: SessionStepStatus | null): "success" | "warning" | "error" | "neutral" {
+function stepStatusTone(
+  status: StepDisplayStatus | null
+): "success" | "warning" | "error" | "neutral" | "accent" {
   if (status === "passed") return "success";
   if (status === "failed") return "error";
   if (status === "warning") return "warning";
+  if (status === "running") return "accent";
   return "neutral";
 }
 
@@ -182,6 +189,31 @@ function asText(value: unknown): string | null {
 
 function latestAttempt(detail: SessionExport): SessionAttempt | null {
   return detail.attempts.length === 0 ? null : detail.attempts[detail.attempts.length - 1]!;
+}
+
+function liveFor(detail: SessionExport): SessionLive | null {
+  return detail.session.status === "running" ? (detail.live ?? null) : null;
+}
+
+function liveStepFor(
+  live: SessionLive | null,
+  step: PlanStep,
+  position: number
+): SessionLiveStep | null {
+  if (live === null) return null;
+  return (
+    live.steps.find((entry) => entry.planIndex === position) ??
+    live.steps.find((entry) => entry.stepId === step.id) ??
+    null
+  );
+}
+
+/** 轨迹内证据是 trace 相对路径（session-steps/...），面板产物路由只服务 .artemis。 */
+function traceArtifactPath(filePath: string, traceId: string | null): string {
+  if (traceId === null || traceId.trim() === "") return filePath;
+  if (filePath.startsWith(".artemis/") || filePath.startsWith(".artemis\\")) return filePath;
+  if (path.isAbsolute(filePath) || /^[a-z][a-z0-9+.-]*:/i.test(filePath)) return filePath;
+  return path.posix.join(".artemis", "traces", traceId, filePath);
 }
 
 function attemptStepFor(
@@ -388,7 +420,7 @@ function missingEvidence(
   return `<span data-evidence-missing="${kind}">${escapeHtml(label)}：尚未采集</span>`;
 }
 
-function stepBadge(status: SessionStepStatus | null): string {
+function stepBadge(status: StepDisplayStatus | null): string {
   const tone = stepStatusTone(status);
   const toneClass = tone === "neutral" ? "" : ` c-badge-${tone}`;
   const state = status ?? "pending";
@@ -400,7 +432,8 @@ function stepBadge(status: SessionStepStatus | null): string {
 function renderEvidence(
   links: readonly SessionTriageLink[],
   rootPath: string,
-  hostId: string | null
+  hostId: string | null,
+  traceId: string | null
 ): string {
   if (links.length === 0) {
     return `<p class="empty" data-evidence-missing="session">尚无证据：${missingEvidence(
@@ -419,7 +452,9 @@ function renderEvidence(
       const label = `${escapeHtml(evidenceLabel(link.kind))} · ${escapeHtml(link.label)}`;
       if (link.path === undefined || link.path === "") return `<li>${label}</li>`;
       const href =
-        link.kind === "trace" ? null : artifactHref(rootPath, link.path, hostId);
+        link.kind === "trace"
+          ? null
+          : artifactHref(rootPath, traceArtifactPath(link.path, traceId), hostId);
       return `<li>${label} · ${
         href === null
           ? `<code>${escapeHtml(link.path)}</code>`
@@ -446,6 +481,31 @@ function preconditionView(detail: SessionExport): {
     };
   }
   return null;
+}
+
+const ACCEPTABLE_HOST_RISKS = new Set(["insufficient-disk", "unavailable"]);
+
+interface HostRiskView {
+  code: string;
+  message: string;
+  waivable: boolean;
+}
+
+function hostRisks(detail: SessionExport): HostRiskView[] {
+  const checks = detail.preflight?.checks ?? [];
+  return checks
+    .filter((check) => !check.ok)
+    .map((check) => ({
+      code: check.reason ?? "host-check-failed",
+      message: check.message,
+      waivable: check.reason !== null && ACCEPTABLE_HOST_RISKS.has(check.reason)
+    }));
+}
+
+function riskCheckbox(code: string, message: string): string {
+  return `<label class="c-form-check"><input type="checkbox" name="acceptedWarning" value="${escapeHtml(
+    code
+  )}"> 接受宿主风险 <code>${escapeHtml(code)}</code> · ${escapeHtml(message)}</label>`;
 }
 
 function writesEnabled(capabilities: ConsoleCapabilities | undefined): boolean {
@@ -488,6 +548,38 @@ function pageShell(
   });
 }
 
+function renderSessionCreateForm(
+  data: SessionListPageData,
+  actionsEnabled: boolean
+): string {
+  if (!actionsEnabled) {
+    return cCard({
+      title: "新建会话",
+      body: '<p class="muted">只读角色不能创建会话。</p>'
+    });
+  }
+  const rootPath = data.rootPath ?? "";
+  const hostId = data.hostId ?? null;
+  return cCard({
+    title: "新建会话",
+    subtitle: "从已生成用例（tests.json + caseId）或测试目标启动；三件套与【真实数据】门禁在开始时核验。",
+    body: [
+      `<form class="c-form" data-session-create data-root="${escapeHtml(rootPath)}" data-host="${escapeHtml(hostId ?? "")}">`,
+      '<label>测试目标 <input type="text" name="goal" placeholder="例如：登录后查看订单（需 active LLM）"></label>',
+      '<p class="muted">或使用已生成用例：</p>',
+      '<label>tests.json（项目 .artemis 内） <input type="text" name="testsPath" placeholder=".artemis/design/tests.json"></label>',
+      '<label>用例 ID <input type="text" name="caseId" placeholder="例如 TC_000001"></label>',
+      '<label>设备 serial <input type="text" name="deviceSerial" required placeholder="emulator-5554 / 模拟器 UDID"></label>',
+      '<label>平台 <select name="platform"><option value="android">Android</option><option value="ios">iOS</option></select></label>',
+      '<label>引擎 <select name="engine"><option value="auto">auto</option><option value="proxy">proxy</option><option value="native">native</option></select></label>',
+      '<p class="c-form-actions"><button class="c-button c-button-primary" type="submit">创建会话</button> <span id="session-create-status" role="status" class="muted"></span></p>',
+      "</form>",
+      `<p class="muted">创建后可逐项编辑 Plan、查看宿主预检风险，并在工作台开始执行。<button class="c-button" type="button" data-session-recover>恢复中断会话</button> <span id="session-recover-status" role="status" class="muted"></span></p>`,
+      `<script>(function(){var form=document.querySelector("[data-session-create]");var statusEl=document.getElementById("session-create-status");function say(el,message,ok){if(!el)return;el.textContent=message;el.className=ok===true?"ok":ok===false?"err":"muted";}function post(body){body.project=form.getAttribute("data-root")||"";var host=form.getAttribute("data-host")||"";if(host)body.host=host;return fetch("/panel/api/sessions",{method:"POST",headers:{"Content-Type":"application/json","X-AOS-Console":"1"},body:JSON.stringify(body)}).then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j};}).catch(function(){return {ok:r.ok,j:{}};});});}if(form){form.addEventListener("submit",function(e){e.preventDefault();var goal=(form.querySelector('[name="goal"]').value||"").trim();var testsPath=(form.querySelector('[name="testsPath"]').value||"").trim();var caseId=(form.querySelector('[name="caseId"]').value||"").trim();var deviceSerial=(form.querySelector('[name="deviceSerial"]').value||"").trim();var platform=form.querySelector('[name="platform"]').value;var engine=form.querySelector('[name="engine"]').value;if(goal===""&&(testsPath===""||caseId==="")){say(statusEl,"请填写测试目标，或同时填写 tests.json 与用例 ID",false);return;}if((testsPath==="")!==(caseId==="")){say(statusEl,"tests.json 与用例 ID 必须成对填写",false);return;}if(deviceSerial===""){say(statusEl,"请填写设备 serial",false);return;}var body={action:"create",platform:platform,deviceSerial:deviceSerial,engine:engine};if(goal!=="")body.goal=goal;else{body.testsPath=testsPath;body.caseId=caseId;}var button=form.querySelector('button[type="submit"]');if(button)button.disabled=true;post(body).then(function(res){if(!res.ok||res.j.ok===false){if(button)button.disabled=false;say(statusEl,(res.j&&res.j.error)||("HTTP "+res.status),false);return;}var id=res.j.session&&res.j.session.id;if(!id){if(button)button.disabled=false;say(statusEl,"创建成功但响应缺少会话 ID",false);return;}var url="/panel?project="+encodeURIComponent(form.getAttribute("data-root")||"")+"&section=session&id="+encodeURIComponent(id);var host=form.getAttribute("data-host")||"";if(host)url+="&host="+encodeURIComponent(host);location.href=url;}).catch(function(err){if(button)button.disabled=false;say(statusEl,"请求失败："+(err&&err.message?err.message:err),false);});});}var recover=document.querySelector("[data-session-recover]");if(recover){recover.addEventListener("click",function(){recover.disabled=true;var body={action:"recover"};body.project=form?form.getAttribute("data-root")||"":"";var host=form?form.getAttribute("data-host")||"":"";if(host)body.host=host;fetch("/panel/api/sessions",{method:"POST",headers:{"Content-Type":"application/json","X-AOS-Console":"1"},body:JSON.stringify(body)}).then(function(r){return r.json();}).then(function(j){if(j&&j.ok===false){recover.disabled=false;say(document.getElementById("session-recover-status"),j.error||"恢复失败",false);return;}var ids=Array.isArray(j.recovered)?j.recovered:[];say(document.getElementById("session-recover-status"),ids.length===0?"没有需要恢复的中断会话":"已恢复 "+ids.length+" 个会话",true);if(ids.length>0)location.reload();}).catch(function(err){recover.disabled=false;say(document.getElementById("session-recover-status"),"请求失败："+(err&&err.message?err.message:err),false);});});}})();</script>`
+    ].join("\n")
+  });
+}
+
 export function renderSessionListPage(data: SessionListPageData): string {
   const rootPath = data.rootPath ?? "";
   const hostId = data.hostId ?? null;
@@ -514,6 +606,7 @@ export function renderSessionListPage(data: SessionListPageData): string {
         data.sessions.length
       )} 个会话（共 ${String(total)} 个）；完整审计请用会话快照/服务接口。</p>`
     : "";
+  const actionsEnabled = writesEnabled(data.capabilities);
   return pageShell(
     data,
     "引导会话",
@@ -529,6 +622,7 @@ export function renderSessionListPage(data: SessionListPageData): string {
       cStat({ label: "待补充", value: String(needsInput) }),
       cStat({ label: "失败结论", value: String(failed) }),
       "</div>",
+      renderSessionCreateForm(data, actionsEnabled),
       cCard({
         title: "会话列表",
         subtitle: "先计划、可编辑、时间线、可干预；点会话进入 Guided Run 工作台。",
@@ -536,7 +630,7 @@ export function renderSessionListPage(data: SessionListPageData): string {
           data.sessions.length === 0
             ? cEmpty({
                 title: "暂无引导会话",
-                body: "用 POST /panel/api/sessions 创建 create 动作后，会话会出现在这里。"
+                body: "用上方「新建会话」表单从已生成用例或测试目标创建。"
               })
             : cTable({
                 columns: ["会话", "状态", "平台 / 设备", "计划", "尝试", "结论", "最近更新"],
@@ -571,6 +665,7 @@ export function renderSessionWorkbench(input: SessionWorkbenchData | SessionExpo
   const lossCodes = sessionLossCodes(warnings);
   const triage = detail.triage ?? null;
   const attempt = latestAttempt(detail);
+  const live = liveFor(detail);
   const precondition = preconditionView(detail);
   const actionsEnabled = writesEnabled(data.capabilities);
   const editable = actionsEnabled && EDITABLE_STATUSES.has(session.status) && detail.plan !== null;
@@ -581,20 +676,26 @@ export function renderSessionWorkbench(input: SessionWorkbenchData | SessionExpo
     retryCase: capabilities.retryCase
   };
   const hints = sessionShortcutHints(shortcutCapabilities, session.status);
-  const timeline = renderTimeline(data, detail, attempt, now);
+  const timeline = renderTimeline(data, detail, attempt, live, now);
   const planCard = editable
     ? renderPlanEditor(detail.plan!, session, rootPath, hostId)
     : renderPlanReadOnly(detail.plan, session.status);
   const controlCard = renderControlCard(
     detail,
     attempt,
+    live,
     triage,
     lossCodes,
     warnings,
     actionsEnabled
   );
   const preconditionCard = renderPreconditionCard(data, precondition, actionsEnabled, editable);
-  const evidence = renderEvidence(triage?.evidence ?? [], rootPath, hostId);
+  const evidence = renderEvidence(
+    triage?.evidence ?? [],
+    rootPath,
+    hostId,
+    live?.traceId ?? attempt?.traceId ?? null
+  );
   const triageBody = triage === null ? '<p class="empty">暂无 Triage</p>' : renderTriage(triage);
   const attemptsBody = renderAttempts(detail.attempts);
   const eventsBody = renderEvents(detail.events);
@@ -609,7 +710,7 @@ export function renderSessionWorkbench(input: SessionWorkbenchData | SessionExpo
     ["人工接管", yesNo(capabilities.takeover)],
     ["续跑起点", resumeFromLabel(capabilities.resumeFrom)]
   ];
-  const currentPosition = currentStepPosition(detail, attempt);
+  const currentPosition = currentStepPosition(detail, attempt, live);
   const shortcutHelp =
     hints.length === 0
       ? '<p class="muted">当前引擎未提供暂停 / 重试步骤快捷键；干预请使用页面按钮。</p>'
@@ -716,44 +817,57 @@ function renderTimeline(
   data: SessionWorkbenchData,
   detail: SessionExport,
   attempt: SessionAttempt | null,
+  live: SessionLive | null,
   now: Date
 ): string {
   const capabilities = detail.capabilities;
   const rootPath = data.rootPath ?? "";
   const hostId = data.hostId ?? null;
   if (capabilities.observation === "case") {
-    return renderCaseTimeline(detail, attempt, capabilities);
+    return renderCaseTimeline(detail, attempt, live, capabilities);
   }
   const plan = detail.plan;
   if (plan === null || plan.steps.length === 0) {
     return '<p class="empty">暂无计划步骤</p>';
   }
-  const timings = timingByStep(detail, attempt);
+  const timings = live === null ? timingByStep(detail, attempt) : new Map<string, StepTiming>();
   const evidence = buildEvidenceIndex(detail.triage ?? null);
-  const eventEvidence = stepEventEvidence(detail, attempt);
-  const current = currentStepPosition(detail, attempt);
+  const eventEvidence = live === null ? stepEventEvidence(detail, attempt) : new Map<string, StepEventEvidence>();
+  const traceId = live?.traceId ?? attempt?.traceId ?? null;
+  const current = currentStepPosition(detail, attempt, live);
   const items = plan.steps.map((step, position) => {
-    const result = attemptStepFor(attempt, step, position);
+    const result = live === null ? attemptStepFor(attempt, step, position) : null;
+    const active = liveStepFor(live, step, position);
     const observed = indexedEntry(eventEvidence, step, position);
-    const status = result?.status ?? observed?.status ?? null;
+    const status: StepDisplayStatus | null =
+      active !== null
+        ? (active.status ?? (active.phase === "start" ? "running" : null))
+        : (result?.status ?? observed?.status ?? null);
     const timing = indexedEntry(timings, step, position);
     const links = linkForStep(evidence, step, position);
-    const screenshotPath = links.screenshot?.path ?? observed?.screenshotPath;
+    const screenshotPath = active?.screenshotPath ?? links.screenshot?.path ?? observed?.screenshotPath;
     const screenshotHref =
-      screenshotPath === undefined ? null : artifactHref(rootPath, screenshotPath, hostId);
+      screenshotPath === undefined
+        ? null
+        : artifactHref(rootPath, traceArtifactPath(screenshotPath, traceId), hostId);
     const screenshot =
       screenshotPath === undefined
-        ? missingEvidence("screenshot", "截图")
+        ? active !== null && active.phase === "start"
+          ? '<span data-evidence-pending="screenshot">截图：进行中</span>'
+          : missingEvidence("screenshot", "截图")
         : `截图：${
             screenshotHref === null
               ? `<code>${escapeHtml(path.basename(screenshotPath))}</code>`
               : `<a href="${escapeHtml(screenshotHref)}"><code>${escapeHtml(path.basename(screenshotPath))}</code></a>`
           }`;
-    const axPath = links.ax?.path ?? observed?.axPath;
-    const axHref = axPath === undefined ? null : artifactHref(rootPath, axPath, hostId);
+    const axPath = active?.axPath ?? links.ax?.path ?? observed?.axPath;
+    const axHref =
+      axPath === undefined ? null : artifactHref(rootPath, traceArtifactPath(axPath, traceId), hostId);
     const axLabel =
-      links.ax?.label ??
-      (observed?.axSummary === undefined ? undefined : `AX：${observed.axSummary}`);
+      active?.axSummary !== undefined
+        ? `AX：${active.axSummary}`
+        : links.ax?.label ??
+          (observed?.axSummary === undefined ? undefined : `AX：${observed.axSummary}`);
     const ax =
       axPath === undefined
         ? axLabel === undefined
@@ -764,7 +878,14 @@ function renderTimeline(
               ? `<code>${escapeHtml(path.basename(axPath))}</code>`
               : `<a href="${escapeHtml(axHref)}"><code>${escapeHtml(path.basename(axPath))}</code></a>`
           }`;
-    const duration = stepDuration(timing, attempt, detail, now);
+    const duration =
+      active !== null
+        ? active.durationMs === undefined
+          ? active.phase === "start"
+            ? `进行中 ${formatDuration(now.getTime() - Date.parse(active.at))}`
+            : "耗时未采集"
+          : formatDuration(active.durationMs)
+        : stepDuration(timing, attempt, detail, now);
     return [
       `<li data-timeline-step data-step-id="${escapeHtml(step.id)}" data-step-index="${String(position)}" data-step-status="${escapeHtml(status ?? "pending")}">`,
       `<p>${stepBadge(status)} `,
@@ -782,11 +903,13 @@ function renderTimeline(
 function renderCaseTimeline(
   detail: SessionExport,
   attempt: SessionAttempt | null,
+  live: SessionLive | null,
   capabilities: ExecutionCapabilities
 ): string {
+  const activeAttemptId = live?.attemptId ?? attempt?.attemptId ?? null;
   const events = detail.events.filter((event) => {
     if (event.type !== "case.start" && event.type !== "case.finish") return false;
-    return attempt === null || event.attemptId === undefined || event.attemptId === attempt.attemptId;
+    return activeAttemptId === null || event.attemptId === activeAttemptId;
   });
   const items = events.map((event) => {
     const payload = asRecord(event.payload);
@@ -824,8 +947,14 @@ function renderCaseTimeline(
   ].join("");
 }
 
-function currentStepPosition(detail: SessionExport, attempt: SessionAttempt | null): number {
+function currentStepPosition(
+  detail: SessionExport,
+  attempt: SessionAttempt | null,
+  live: SessionLive | null = liveFor(detail)
+): number {
   if (detail.session.status !== "running" || detail.plan === null) return -1;
+  if (live !== null && live.currentIndex !== null) return live.currentIndex;
+  if (live !== null) return 0;
   if (attempt === null) return 0;
   const executedIds = new Set(attempt.steps.map((step) => step.stepId));
   const executedIndexes = new Set(attempt.steps.map((step) => step.index));
@@ -872,6 +1001,9 @@ function editorRow(step: PlanStep, position: number): string {
     step.kind === "action" || step.kind === "manual"
       ? `<label>指令 / 内容 <textarea data-step-text rows="2">${escapeHtml(text)}</textarea></label>`
       : "";
+  const regen = isRegenerablePlanStep(step)
+    ? '<p class="c-form-actions"><label>单步重生成指令 <input type="text" data-step-regen placeholder="改写该步骤的指令"></label> <button class="c-button" type="button" data-step-regenerate>重生成该步骤</button></p>'
+    : '<p class="muted">该步骤类型不支持单步重生成（仅 action/manual）。</p>';
   return [
     `<li data-plan-step data-step-id="${escapeHtml(step.id)}" data-step-kind="${escapeHtml(step.kind)}">`,
     '<div class="c-form-actions">',
@@ -883,8 +1015,7 @@ function editorRow(step: PlanStep, position: number): string {
     "</div>",
     textField,
     `<details><summary>高级 JSON（${escapeHtml(step.kind)}）</summary><textarea data-step-json rows="5">${escapeHtml(json)}</textarea></details>`,
-    '<p class="c-form-actions"><label>单步重生成指令 <input type="text" data-step-regen placeholder="改写该步骤的指令"></label> ',
-    '<button class="c-button" type="button" data-step-regenerate>重生成该步骤</button></p>',
+    regen,
     "</li>"
   ].join("");
 }
@@ -920,6 +1051,7 @@ function renderPlanEditor(
 function renderControlCard(
   detail: SessionExport,
   attempt: SessionAttempt | null,
+  live: SessionLive | null,
   triage: SessionTriage | null,
   lossCodes: readonly string[],
   warnings: readonly string[],
@@ -928,6 +1060,9 @@ function renderControlCard(
   const session = detail.session;
   const capabilities = detail.capabilities;
   const revision = detail.plan?.revision ?? session.planRevision;
+  const risks = hostRisks(detail);
+  const waivableRisks = risks.filter((risk) => risk.waivable);
+  const hardRisks = risks.filter((risk) => !risk.waivable);
   const parts: string[] = [];
   if (!actionsEnabled) {
     parts.push(
@@ -952,7 +1087,7 @@ function renderControlCard(
         );
       }
       if (capabilities.retryStep) {
-        const current = currentStepPosition(detail, attempt);
+        const current = currentStepPosition(detail, attempt, live);
         const stepId =
           current >= 0 && detail.plan !== null ? detail.plan.steps[current]?.id : undefined;
         parts.push(
@@ -1001,8 +1136,25 @@ function renderControlCard(
           }</fieldset>`
         );
         parts.push(
+          `<fieldset id="session-risk-area">${
+            waivableRisks.length > 0
+              ? `<legend>宿主风险（必须逐项勾选后才能开始）</legend>${waivableRisks
+                  .map((risk) => riskCheckbox(risk.code, risk.message))
+                  .join("")}<p class="muted" id="session-risk-note" role="status">需勾选全部可降级宿主风险后才能开始</p>`
+              : '<legend>宿主风险</legend><p class="muted">未发现可降级宿主警告。</p>'
+          }${
+            hardRisks.length === 0
+              ? ""
+              : `<p class="muted" data-host-blocked>宿主硬阻断（不可豁免）：${hardRisks
+                  .map((risk) => `<code>${escapeHtml(risk.code)}</code> ${escapeHtml(risk.message)}`)
+                  .join("；")}</p>`
+          }</fieldset>`
+        );
+        parts.push(
           `<p class="c-form-actions"><button class="c-button c-button-primary" type="button" data-session-start${
-            lossCodes.length > 0 ? " disabled" : ""
+            lossCodes.length > 0 || waivableRisks.length > 0 || hardRisks.length > 0
+              ? " disabled"
+              : ""
           }>开始执行</button> <span class="muted">需真实设备与运行环境</span></p>`
         );
       } else {
@@ -1033,6 +1185,13 @@ function renderControlCard(
   });
 }
 
+function preconditionIssues(issues: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(issues)) return [];
+  return issues
+    .map((entry) => asRecord(entry))
+    .filter((entry): entry is Record<string, unknown> => entry !== null);
+}
+
 function renderPreconditionCard(
   data: SessionWorkbenchData,
   precondition: ReturnType<typeof preconditionView>,
@@ -1040,6 +1199,7 @@ function renderPreconditionCard(
   editable: boolean
 ): string {
   const body: string[] = [];
+  const issues = precondition === null ? [] : preconditionIssues(precondition.issues);
   if (precondition === null) {
     body.push('<p class="empty">尚未求值</p>');
   } else {
@@ -1052,18 +1212,27 @@ function renderPreconditionCard(
       );
     }
   }
-  if (editable && actionsEnabled) {
-    const needsResolution =
-      data.detail.session.status === "needs-input" ||
-      (precondition !== null && precondition.status !== "ready");
-    if (needsResolution) {
-      body.push(
-        `<form data-session-resolve-precondition class="c-form" data-root="${escapeHtml(data.rootPath ?? "")}" data-host="${escapeHtml(data.hostId ?? "")}" data-session-id="${escapeHtml(data.detail.session.id)}" data-expected-revision="${String(data.detail.plan?.revision ?? data.detail.session.planRevision)}">`,
-        '<label>人工确认说明 <textarea name="instruction" rows="2" placeholder="例如：已验证短信验证码并完成登录"></textarea></label>',
-        '<p class="c-form-actions"><button class="c-button" type="button" data-session-resolve-precondition-button>记录人工确认</button> <span id="session-precondition-status" role="status" class="muted"></span></p>',
-        "</form>"
-      );
-    }
+  const missingSecrets = issues
+    .filter((issue) => issue.code === "missing-secret")
+    .map((issue) => (typeof issue.alias === "string" ? issue.alias : ""))
+    .filter((alias) => alias !== "");
+  if (missingSecrets.length > 0) {
+    body.push(
+      `<p class="muted">缺少账号 secret：<code>${missingSecrets
+        .map((alias) => escapeHtml(alias))
+        .join("、")}</code>。请在项目 <code>.env</code> 配置对应 secret（或面板密钥入口）后重新求值；这不是人工确认可替代的输入。</p>`
+    );
+  }
+  const manualIssues = issues.filter(
+    (issue) => issue.code === "manual-unconfirmed" || issue.code === "manual-stale"
+  );
+  if (editable && actionsEnabled && manualIssues.length > 0) {
+    body.push(
+      `<form data-session-resolve-precondition class="c-form" data-root="${escapeHtml(data.rootPath ?? "")}" data-host="${escapeHtml(data.hostId ?? "")}" data-session-id="${escapeHtml(data.detail.session.id)}" data-expected-revision="${String(data.detail.plan?.revision ?? data.detail.session.planRevision)}">`,
+      '<label>人工确认说明 <textarea name="instruction" rows="2" placeholder="例如：已验证短信验证码并完成登录"></textarea></label>',
+      '<p class="c-form-actions"><button class="c-button" type="button" data-session-resolve-precondition-button>记录人工确认</button> <span id="session-precondition-status" role="status" class="muted"></span></p>',
+      "</form>"
+    );
   }
   return cCard({ title: "前置条件", body: body.join("\n") });
 }
@@ -1232,10 +1401,13 @@ function renderActionScript(
   };
   const startPrelude = canStart
     ? `var lossInputs=function(){return Array.prototype.slice.call(document.querySelectorAll('input[name="acceptedLossCode"]'));};
+var riskInputs=function(){return Array.prototype.slice.call(document.querySelectorAll('input[name="acceptedWarning"]'));};
+var acceptableRisk={ "insufficient-disk": true, "unavailable": true };
+function showRisks(codes){var area=document.getElementById("session-risk-area");if(!area)return;var previous=riskInputs();var merged=[];var seen={};var checked={};for(var p=0;p<previous.length;p+=1){var previousCode=String(previous[p].value||"").trim();if(previousCode==="")continue;if(!seen[previousCode]){seen[previousCode]=true;merged.push(previousCode);}if(previous[p].checked)checked[previousCode]=true;}for(var c=0;c<codes.length;c+=1){var code=String(codes[c]||"").trim();if(code===""||seen[code])continue;seen[code]=true;merged.push(code);}area.textContent="";var waivable=[];var hard=[];for(var m=0;m<merged.length;m+=1){if(acceptableRisk[merged[m]]===true)waivable.push(merged[m]);else hard.push(merged[m]);}var legend=document.createElement("legend");legend.textContent=waivable.length>0?"宿主风险（必须逐项勾选后才能开始）":"宿主风险";area.appendChild(legend);for(var w=0;w<waivable.length;w+=1){var value=waivable[w];var label=document.createElement("label");label.className="c-form-check";var input=document.createElement("input");input.type="checkbox";input.name="acceptedWarning";input.value=value;input.checked=checked[value]===true;label.appendChild(input);label.appendChild(document.createTextNode(" 接受宿主风险 "));var codeEl=document.createElement("code");codeEl.textContent=value;label.appendChild(codeEl);area.appendChild(label);}if(hard.length>0){var blocked=document.createElement("p");blocked.className="muted";blocked.setAttribute("data-host-blocked","");blocked.textContent="宿主硬阻断（不可豁免）："+hard.join("、");area.appendChild(blocked);}var note=document.createElement("p");note.className="muted";note.id="session-risk-note";note.setAttribute("role","status");area.appendChild(note);syncLosses();}
 function showLosses(codes){var area=document.getElementById("session-loss-area");if(!area)return;var previous=lossInputs();var merged=[];var seen={};var checked={};for(var p=0;p<previous.length;p+=1){var previousCode=String(previous[p].value||"").trim();if(previousCode==="")continue;if(!seen[previousCode]){seen[previousCode]=true;merged.push(previousCode);}if(previous[p].checked)checked[previousCode]=true;}for(var c=0;c<codes.length;c+=1){var code=String(codes[c]||"").trim();if(code===""||seen[code])continue;seen[code]=true;merged.push(code);}area.textContent="";var legend=document.createElement("legend");legend.textContent="执行损失（必须逐项勾选后才能开始）";area.appendChild(legend);for(var m=0;m<merged.length;m+=1){var value=merged[m];var label=document.createElement("label");label.className="c-form-check";var input=document.createElement("input");input.type="checkbox";input.name="acceptedLossCode";input.value=value;input.checked=checked[value]===true;label.appendChild(input);label.appendChild(document.createTextNode(" 接受损失 "));var codeEl=document.createElement("code");codeEl.textContent=value;label.appendChild(codeEl);area.appendChild(label);}var note=document.createElement("p");note.className="muted";note.id="session-loss-note";note.setAttribute("role","status");area.appendChild(note);syncLosses();}
-function syncLosses(){var start=document.querySelector("[data-session-start]");if(!start)return;var boxes=lossInputs();var missing=0;for(var i=0;i<boxes.length;i+=1){if(!boxes[i].checked)missing+=1;}start.disabled=missing>0;var note=document.getElementById("session-loss-note");if(note)note.textContent=boxes.length===0?"未预见执行损失":missing>0?"需勾选全部损失后才能开始":"已接受全部损失，可以开始";}
-function startSession(button){var boxes=lossInputs();var accepted=[];for(var i=0;i<boxes.length;i+=1){if(boxes[i].checked)accepted.push(boxes[i].value);}if(boxes.length>0&&accepted.length!==boxes.length){say(actionStatus,"请先勾选全部损失",false);return;}button.disabled=true;var startBody={action:"start",commandId:commandId("start"),expectedPlanRevision:config.revision};if(accepted.length>0)startBody.acceptedLossCodes=accepted;post(startBody).then(function(res){if(!res.ok||res.j.ok===false){var j=res.j||{};if(j.code==="accepted_loss_required"){var codes=Array.isArray(j.lossCodes)?j.lossCodes:[];if(codes.length===0&&typeof j.error==="string"&&j.error.indexOf(":")>=0){codes=j.error.slice(j.error.indexOf(":")+1).split(",");}codes=codes.map(function(code){return String(code).trim();}).filter(function(code){return code!=="";});if(codes.length>0){showLosses(codes);button.disabled=true;say(actionStatus,"开始前需接受执行损失；已列出，请逐项勾选后重试",false);return;}}button.disabled=false;say(actionStatus,failureMessage(res),false);return;}if(window.aosFlash)window.aosFlash("已开始执行 · 已写入审计");location.reload();}).catch(function(err){button.disabled=false;say(actionStatus,"请求失败："+(err&&err.message?err.message:err),false);});}
-document.addEventListener("change",function(e){if(e.target&&e.target.name==="acceptedLossCode")syncLosses();});
+function syncLosses(){var start=document.querySelector("[data-session-start]");if(!start)return;var boxes=lossInputs();var risks=riskInputs();var missing=0;for(var i=0;i<boxes.length;i+=1){if(!boxes[i].checked)missing+=1;}for(var r=0;r<risks.length;r+=1){if(!risks[r].checked)missing+=1;}var blocked=document.querySelector("[data-host-blocked]");start.disabled=missing>0||!!blocked;var note=document.getElementById("session-loss-note");if(note)note.textContent=boxes.length===0?"未预见执行损失":missing>0?"需勾选全部损失后才能开始":"已接受全部损失，可以开始";var riskNote=document.getElementById("session-risk-note");if(riskNote)riskNote.textContent=risks.length===0?"未发现可降级宿主警告":missing>0?"需勾选全部可降级宿主风险后才能开始":"已接受全部宿主风险，可以开始";}
+function startSession(button){var boxes=lossInputs();var accepted=[];for(var i=0;i<boxes.length;i+=1){if(boxes[i].checked)accepted.push(boxes[i].value);}if(boxes.length>0&&accepted.length!==boxes.length){say(actionStatus,"请先勾选全部损失",false);return;}var risks=riskInputs();var warnings=[];for(var r=0;r<risks.length;r+=1){if(risks[r].checked)warnings.push(risks[r].value);}if(risks.length>0&&warnings.length!==risks.length){say(actionStatus,"请先勾选全部可降级宿主风险",false);return;}button.disabled=true;var startBody={action:"start",commandId:commandId("start"),expectedPlanRevision:config.revision};if(accepted.length>0)startBody.acceptedLossCodes=accepted;if(warnings.length>0)startBody.acceptedWarnings=warnings;post(startBody).then(function(res){if(!res.ok||res.j.ok===false){var j=res.j||{};if(j.code==="accepted_loss_required"){var codes=Array.isArray(j.lossCodes)?j.lossCodes:[];if(codes.length===0&&typeof j.error==="string"&&j.error.indexOf(":")>=0){codes=j.error.slice(j.error.indexOf(":")+1).split(",");}codes=codes.map(function(code){return String(code).trim();}).filter(function(code){return code!=="";});if(codes.length>0){showLosses(codes);button.disabled=true;say(actionStatus,"开始前需接受执行损失；已列出，请逐项勾选后重试",false);return;}}if(j.code==="host_preflight_blocked"){var riskCodes=[];if(typeof j.error==="string"&&j.error.indexOf(":")>=0){riskCodes=j.error.slice(j.error.indexOf(":")+1).split(",").map(function(code){return String(code).trim();}).filter(function(code){return code!=="";});}if(riskCodes.length>0){showRisks(riskCodes);button.disabled=true;say(actionStatus,"开始前需接受可降级宿主风险或修复硬阻断；已列出，请处理后重试",false);return;}}button.disabled=false;say(actionStatus,failureMessage(res),false);return;}if(window.aosFlash)window.aosFlash("已开始执行 · 已写入审计");location.reload();}).catch(function(err){button.disabled=false;say(actionStatus,"请求失败："+(err&&err.message?err.message:err),false);});}
+document.addEventListener("change",function(e){if(e.target&&(e.target.name==="acceptedLossCode"||e.target.name==="acceptedWarning"))syncLosses();});
 syncLosses();
 `
     : "";
@@ -1270,8 +1442,8 @@ if(add){addStep();return;}
     : "";
   const planFunctions = editablePlan
     ? `function renumber(){var list=document.getElementById("session-plan-steps");if(!list)return;var rows=list.querySelectorAll("[data-plan-step]");for(var i=0;i<rows.length;i+=1){var label=rows[i].querySelector("[data-step-position]");if(label)label.textContent="Step "+(i+1);}}
-function stepSkeleton(kind,text){if(kind==="action")return {kind:"action",action:{instruction:text||"新步骤"},confidence:1};if(kind==="manual")return {kind:"manual",instruction:text||"人工检查"};if(kind==="launch")return {kind:"launch",app:"demo.app",reset:"none"};if(kind==="assert")return {kind:"assert",expectation:{kind:"text",value:text||"文本"},severity:"hard"};return {kind:"wait",condition:{timeoutMs:1000}};}
-function addStep(){var tpl=document.getElementById("session-new-step-template");var list=document.getElementById("session-plan-steps");if(!tpl||!list)return;var kindEl=document.querySelector("[data-step-add-kind]");var textEl=document.querySelector("[data-step-add-text]");var kind=kindEl?kindEl.value:"action";var text=textEl?textEl.value.trim():"";var fragment=tpl.content?tpl.content.cloneNode(true):null;if(!fragment)return;var row=fragment.querySelector("[data-plan-step]");if(!row)return;var id="step-"+Date.now()+"-"+Math.floor(Math.random()*1000);row.setAttribute("data-step-id",id);row.setAttribute("data-step-kind",kind);var idLabel=row.querySelector("[data-step-id-label]");if(idLabel)idLabel.textContent=id;var textArea=row.querySelector("[data-step-text]");if(textArea&&(kind==="action"||kind==="manual"))textArea.value=text;var jsonArea=row.querySelector("[data-step-json]");if(jsonArea){var skeleton=stepSkeleton(kind,text);skeleton.id=id;jsonArea.value=JSON.stringify(skeleton,null,2);}list.appendChild(fragment);renumber();var added=list.lastElementChild;if(added){var focus=added.querySelector("[data-step-text]")||added.querySelector("[data-step-json]");if(focus)focus.focus();}}
+function stepSkeleton(kind,text){if(kind==="action")return {kind:"action",action:{instruction:text||"新步骤"},confidence:1};if(kind==="manual")return {kind:"manual",instruction:text||"人工检查"};if(kind==="launch")return {kind:"launch",app:"demo.app",reset:"none"};if(kind==="assert")return {kind:"assert",expectation:{hints:[text||"文本"]},severity:"hard"};return {kind:"wait",condition:{timeoutMs:1000}};}
+function addStep(){var tpl=document.getElementById("session-new-step-template");var list=document.getElementById("session-plan-steps");if(!tpl||!list)return;var kindEl=document.querySelector("[data-step-add-kind]");var textEl=document.querySelector("[data-step-add-text]");var kind=kindEl?kindEl.value:"action";var text=textEl?textEl.value.trim():"";var fragment=tpl.content?tpl.content.cloneNode(true):null;if(!fragment)return;var row=fragment.querySelector("[data-plan-step]");if(!row)return;var id="step-"+Date.now()+"-"+Math.floor(Math.random()*1000);row.setAttribute("data-step-id",id);row.setAttribute("data-step-kind",kind);var idLabel=row.querySelector("[data-step-id-label]");if(idLabel)idLabel.textContent=id;var textArea=row.querySelector("[data-step-text]");if(textArea&&(kind==="action"||kind==="manual"))textArea.value=text;var jsonArea=row.querySelector("[data-step-json]");if(jsonArea){var skeleton=stepSkeleton(kind,text);skeleton.id=id;jsonArea.value=JSON.stringify(skeleton,null,2);}var regenWrap=row.querySelector("[data-step-regenerate]");if(regenWrap){var holder=regenWrap.closest("p");if(holder)holder.hidden=!(kind==="action"||kind==="manual");}list.appendChild(fragment);renumber();var added=list.lastElementChild;if(added){var focus=added.querySelector("[data-step-text]")||added.querySelector("[data-step-json]");if(focus)focus.focus();}}
 var planForm=document.getElementById("session-plan-form");
 if(planForm){planForm.addEventListener("submit",function(e){e.preventDefault();var statusEl=document.getElementById("session-plan-status");var rows=planForm.querySelectorAll("[data-plan-step]");var steps=[];for(var i=0;i<rows.length;i+=1){var row=rows[i];var id=row.getAttribute("data-step-id")||"";var kind=row.getAttribute("data-step-kind")||"action";var jsonArea=row.querySelector("[data-step-json]");var textArea=row.querySelector("[data-step-text]");var parsed=null;if(jsonArea&&jsonArea.value.trim()!==""){try{parsed=JSON.parse(jsonArea.value);}catch(err){say(statusEl,"JSON 解析失败："+(err&&err.message?err.message:err),false);return;}}if(parsed===null||typeof parsed!=="object")parsed={};parsed.id=id;parsed.kind=kind;if(kind==="action"){var text=textArea&&textArea.value.trim()!==""?textArea.value.trim():"";parsed.action=parsed.action&&typeof parsed.action==="object"?parsed.action:{};if(text!=="")parsed.action.instruction=text;if(!parsed.action.instruction){say(statusEl,"Step "+(i+1)+" 缺少 action 指令",false);return;}if(typeof parsed.confidence!=="number")parsed.confidence=1;}else if(kind==="manual"){var manual=textArea&&textArea.value.trim()!==""?textArea.value.trim():"";if(manual!=="")parsed.instruction=manual;if(!parsed.instruction){say(statusEl,"Step "+(i+1)+" 缺少 manual 指令",false);return;}}steps.push(parsed);}if(steps.length===0){say(statusEl,"计划至少需要一个步骤",false);return;}postAction({action:"update-plan",expectedRevision:config.revision,steps:steps},"计划已保存",planForm.querySelector('button[type="submit"]'));});}
 `
@@ -1314,11 +1486,11 @@ var configRoot=${jsLiteral(rootPath)};var configHost=${jsLiteral(hostId)};var co
 var timeline=document.getElementById("session-timeline");var statusEls=document.querySelectorAll('[data-session-stat="status"]');var attemptEls=document.querySelectorAll('[data-session-stat="attempts"]');var note=document.getElementById("session-live-note");var end=document.getElementById("session-live-end");
 var timer=null;var stopped=false;
 function labels(status){var map={planning:"规划中",ready:"就绪","needs-input":"待补充",running:"执行中",paused:"已暂停",completed:"已完成",cancelled:"已取消",error:"错误"};return map[status]||status;}
-function stepLabels(status){var map={passed:"通过",failed:"失败",skipped:"跳过",warning:"警告",pending:"未执行"};return map[status]||status;}
+function stepLabels(status){var map={passed:"通过",failed:"失败",skipped:"跳过",warning:"警告",running:"进行中",pending:"未执行"};return map[status]||status;}
 function editableFocus(){var active=document.activeElement;if(!active)return false;if(active.closest&&active.closest("form"))return true;var tag=active.tagName;return tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT"||active.isContentEditable===true;}
 function stopPolling(terminal){stopped=true;if(timer!==null){clearInterval(timer);timer=null;}if(end)end.hidden=!terminal;if(!terminal&&note)note.textContent="已暂停：轮询停止；恢复后刷新查看最新状态。";}
-function toneClass(status){if(status==="passed")return " c-badge-success";if(status==="failed")return " c-badge-error";if(status==="warning")return " c-badge-warning";return "";}
-function render(data){if(!data||data.view!=="session")return;var session=data.session||{};if(configId&&session.id!==configId)return;var status=session.status||"";document.documentElement.setAttribute("data-session-status",status);for(var i=0;i<statusEls.length;i+=1)statusEls[i].textContent=labels(status);for(var a=0;a<attemptEls.length;a+=1)attemptEls[a].textContent=String((data.attempts||[]).length);var latest=(data.attempts||[])[(data.attempts||[]).length-1]||null;var steps=latest&&latest.steps?latest.steps:[];var nodes=timeline?timeline.querySelectorAll("[data-timeline-step]"):[];var executed={};for(var e=0;e<steps.length;e+=1){if(steps[e].stepId)executed[steps[e].stepId]=true;if(typeof steps[e].index==="number")executed["#"+(steps[e].index)]=true;}var currentIndex=-1;if(status==="running"){for(var c=0;c<nodes.length;c+=1){var cid=nodes[c].getAttribute("data-step-id");var cindex=Number(nodes[c].getAttribute("data-step-index"));if(!executed[cid]&&!executed["#"+(cindex+1)]){currentIndex=c;break;}}if(currentIndex<0&&nodes.length>0)currentIndex=nodes.length-1;}for(var n=0;n<nodes.length;n+=1){var node=nodes[n];var stepId=node.getAttribute("data-step-id");var index=Number(node.getAttribute("data-step-index"));var found=null;for(var s=0;s<steps.length;s+=1){if(steps[s].stepId===stepId||steps[s].index===index+1){found=steps[s];break;}}if(found){var state=found.status||"pending";node.setAttribute("data-step-status",state);var badge=node.querySelector("[data-step-badge]");if(badge){badge.textContent=stepLabels(state);badge.className="c-badge"+toneClass(state);badge.setAttribute("data-step-status",state);}}var marker=node.querySelector("[data-step-current]");if(marker)marker.hidden=n!==currentIndex;var duration=node.querySelector("[data-step-duration]");if(duration){if(status==="running"&&n===currentIndex)duration.textContent="进行中";else if(duration.textContent.indexOf("进行中")===0)duration.textContent="已完成";}}
+function toneClass(status){if(status==="passed")return " c-badge-success";if(status==="failed")return " c-badge-error";if(status==="warning")return " c-badge-warning";if(status==="running")return " c-badge-accent";return "";}
+function render(data){if(!data||data.view!=="session")return;var session=data.session||{};if(configId&&session.id!==configId)return;var status=session.status||"";document.documentElement.setAttribute("data-session-status",status);for(var i=0;i<statusEls.length;i+=1)statusEls[i].textContent=labels(status);for(var a=0;a<attemptEls.length;a+=1)attemptEls[a].textContent=String((data.attempts||[]).length);var live=data.live||null;var steps=live&&live.steps?live.steps:[];if(status!=="running"){var latest=(data.attempts||[])[(data.attempts||[]).length-1]||null;if(latest&&latest.steps){steps=latest.steps.map(function(step){return {stepId:step.stepId,planIndex:typeof step.index==="number"?step.index-1:undefined,index:step.index,phase:"finish",status:step.status};});}}var nodes=timeline?timeline.querySelectorAll("[data-timeline-step]"):[];var currentIndex=live&&typeof live.currentIndex==="number"?live.currentIndex:-1;for(var n=0;n<nodes.length;n+=1){var node=nodes[n];var stepId=node.getAttribute("data-step-id");var index=Number(node.getAttribute("data-step-index"));var found=null;for(var s=0;s<steps.length;s+=1){var candidate=steps[s];if(candidate.planIndex===index||candidate.stepId===stepId){found=candidate;break;}}var state=found?(found.status||(found.phase==="start"?"running":"pending")):"pending";node.setAttribute("data-step-status",state);var badge=node.querySelector("[data-step-badge]");if(badge){badge.textContent=stepLabels(state);badge.className="c-badge"+toneClass(state);badge.setAttribute("data-step-status",state);}var marker=node.querySelector("[data-step-current]");if(marker)marker.hidden=index!==currentIndex;var duration=node.querySelector("[data-step-duration]");if(duration){if(found&&typeof found.durationMs==="number")duration.textContent=found.durationMs<1000?Math.round(found.durationMs)+"ms":(found.durationMs/1000).toFixed(1)+"s";else if(index===currentIndex)duration.textContent="进行中";else if(status!=="running")duration.textContent="已完成";}}
 var stamp=document.getElementById("session-live-updated");if(stamp){try{stamp.textContent=new Date().toLocaleTimeString("zh-CN",{hour12:false});}catch(e){stamp.textContent="刚刚";}}
 if(status!=="running"&&status!==runningStatus){stopPolling(status==="completed"||status==="cancelled"||status==="error");}}
 function tick(){if(stopped||document.hidden||editableFocus())return;if(document.querySelector("dialog[open]"))return;var url="/panel.json"+location.search;fetch(url,{cache:"no-store",headers:{"X-AOS-No-Cache":"1"}}).then(function(r){return r.ok?r.json():null;}).then(function(data){if(data)render(data);}).catch(function(){});}

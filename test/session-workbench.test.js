@@ -4,14 +4,17 @@ import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 
+import ExcelJS from "exceljs";
+
 import { MemoryStore } from "../dist/db/memory.js";
 import { handlePanelRequest } from "../dist/panel/web.js";
+import { handleArtifactRequest } from "../dist/panel/artifact-route.js";
 import { runPanelSessionAction } from "../dist/panel/sessions.js";
 import { capabilitiesForEngine } from "../dist/figma/session-control.js";
 import { SessionService } from "../dist/figma/session-service.js";
 import { shouldHandleSessionShortcut } from "../dist/console/session-shortcuts.js";
 import { renderSessionWorkbench } from "../dist/console/session-page.js";
-import { baseConfig, makeTempDir } from "./helpers.js";
+import { baseConfig, loadTestRuntime, makeTempDir, makeTempProject } from "./helpers.js";
 
 function createFakeDom() {
   const all = [];
@@ -288,7 +291,7 @@ function planFixture(instruction = "点击登录") {
       {
         id: "s3",
         kind: "assert",
-        expectation: { kind: "text", value: "首页" },
+        expectation: { hints: ["首页"] },
         severity: "hard"
       },
       { id: "s4", kind: "wait", condition: { timeoutMs: 1000 } },
@@ -871,12 +874,24 @@ test("workbench: running 轮询更新徽章/当前步骤/耗时（VM）", async 
       session: { id: "s1", status: "running" },
       attempts: [
         {
-          steps: [
-            { stepId: "s1", index: 0, status: "passed" },
-            { stepId: "s2", index: 1, status: "passed" }
-          ]
+          steps: [{ stepId: "s1", index: 1, status: "passed" }]
         }
-      ]
+      ],
+      live: {
+        attemptId: "attempt-1",
+        currentIndex: 1,
+        steps: [
+          {
+            stepId: "s1",
+            planIndex: 0,
+            index: 0,
+            phase: "finish",
+            status: "passed",
+            durationMs: 3000
+          },
+          { stepId: "s2", planIndex: 1, index: 1, phase: "start" }
+        ]
+      }
     },
     {
       view: "session",
@@ -884,11 +899,12 @@ test("workbench: running 轮询更新徽章/当前步骤/耗时（VM）", async 
       attempts: [
         {
           steps: [
-            { stepId: "s1", index: 0, status: "passed" },
-            { stepId: "s2", index: 1, status: "passed" }
+            { stepId: "s1", index: 1, status: "passed" },
+            { stepId: "s2", index: 2, status: "passed" }
           ]
         }
-      ]
+      ],
+      live: null
     }
   ];
   const fetch = async () => ({
@@ -916,7 +932,7 @@ test("workbench: running 轮询更新徽章/当前步骤/耗时（VM）", async 
   assert.match(firstBadge.className, /c-badge-success/);
   assert.equal(firstBadge.getAttribute("data-step-status"), "passed");
   assert.equal(first.querySelector("[data-step-current]").hidden, true);
-  assert.equal(first.querySelector("[data-step-duration]").textContent, "已完成");
+  assert.equal(first.querySelector("[data-step-duration]").textContent, "3.0s");
   assert.equal(second.querySelector("[data-step-current]").hidden, false, "全部步骤完成后仍保留当前标记");
   assert.equal(second.querySelector("[data-step-duration]").textContent, "进行中");
   assert.equal(statusStat.textContent, "执行中");
@@ -1406,6 +1422,31 @@ test("workbench: 只读角色不渲染写控件（viewer）", () => {
   assert.ok(!html.includes('name="acceptedLossCode"'), "viewer 无损失勾选控件");
 });
 
+test("workbench: 宿主预检按 code 展示可降级勾选与硬阻断", () => {
+  const detail = detailFixture({ status: "ready" });
+  detail.preflight = {
+    at: "2026-12-06T10:00:00.000Z",
+    devicePresent: true,
+    acceptedWarnings: [],
+    checks: [
+      { ok: false, reason: "insufficient-disk", message: "磁盘余量不足" },
+      { ok: false, reason: "unavailable", message: "设备忙" },
+      { ok: false, reason: "device-not-booted", message: "设备未启动" }
+    ]
+  };
+  detail.warnings = ["loss:proxy-assertions-unresolved"];
+  const html = renderSessionWorkbench({ rootPath: "/tmp/demo", detail });
+  assert.match(html, /name="acceptedWarning" value="insufficient-disk"/);
+  assert.match(html, /name="acceptedWarning" value="unavailable"/);
+  assert.ok(!html.includes('name="acceptedWarning" value="device-not-booted"'));
+  assert.match(html, /data-host-blocked/);
+  assert.match(html, /设备未启动/);
+  assert.match(html, /acceptedWarnings/);
+  assert.match(html, /function showRisks/);
+  assert.match(html, /host_preflight_blocked/);
+  assert.match(html, /data-session-start/);
+});
+
 test("workbench: 四种能力 profile × 状态均无非法按钮且内联脚本可解析", () => {
   for (const engine of ["native", "ios-llm", "proxy", "mystery"]) {
     for (const status of ["ready", "running", "completed"]) {
@@ -1445,6 +1486,11 @@ test("workbench: 会话列表渲染状态与截断说明", async () => {
   assert.match(list.body, /s-list/);
   assert.match(list.body, /已完成/);
   assert.match(list.body, /失败/);
+  assert.match(list.body, /data-session-create/);
+  for (const name of ["goal", "testsPath", "caseId", "deviceSerial", "platform", "engine"]) {
+    assert.match(list.body, new RegExp(`name="${name}"`), `create form 缺少 ${name}`);
+  }
+  assert.match(list.body, /data-session-recover/);
   assert.equal((list.body.match(/<h1[ >]/g) ?? []).length, 1);
 });
 
@@ -1484,6 +1530,194 @@ function panelSessionReport(caseId) {
   };
 }
 
+test("P0 垂直：真实 SessionService+executeSuiteBatch+runGeneratedTests 只假设备边界", async (t) => {
+  const project = makeTempProject({ config: baseConfig() });
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  const { runtime } = await loadTestRuntime(project);
+  const designDir = path.join(project, ".artemis", "design");
+  fs.mkdirSync(designDir, { recursive: true });
+  const realData =
+    "【真实数据】数据必须经被测应用的真实请求链路准备（界面操作或其后端 API 请求），禁止伪造/写死页面或数据。";
+  const testsPath = path.join(designDir, "tests.json");
+  fs.writeFileSync(
+    testsPath,
+    `${JSON.stringify(
+      {
+        ok: true,
+        schemaVersion: 2,
+        meta: { source: "imported:excel" },
+        flows: [
+          {
+            id: "TC_VERTICAL",
+            name: "登录后看首页",
+            semanticId: null,
+            displayId: "TC_VERTICAL",
+            preconditions: [],
+            taskDesc: `${realData}\n打开应用，点击登录，确认进入首页。`,
+            screens: ["登录", "首页"],
+            feature: null,
+            steps: ["点击登录"],
+            expectations: [{ kind: "assert" }],
+            actions: [
+              {
+                stepIndex: 0,
+                action: "tap",
+                target: { kind: "text", value: "登录" },
+                expect: { screen: "首页", hints: ["首页"] }
+              }
+            ],
+            dependencies: [],
+            engine: "native",
+            engineReason: null
+          }
+        ]
+      },
+      null,
+      2
+    )}\n`
+  );
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("测试用例");
+  sheet.addRow(["#", "用例名称", "步骤", "执行器"]);
+  sheet.addRow([1, "登录后看首页", "打开应用；点击登录；确认首页", "TC_VERTICAL"]);
+  await workbook.xlsx.writeFile(path.join(designDir, "tests.xlsx"));
+
+  let failAssertion = true;
+  let tapEnteredResolve;
+  const tapEntered = new Promise((resolve) => {
+    tapEnteredResolve = resolve;
+  });
+  let releaseTap;
+  const tapGate = new Promise((resolve) => {
+    releaseTap = resolve;
+  });
+  let tapped = false;
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=",
+    "base64"
+  );
+  const device = {
+    serial: "emulator-1",
+    platform: "android",
+    capabilities: { back: "keyevent" },
+    async size() {
+      return { width: 1080, height: 1920 };
+    },
+    async nodes() {
+      return tapped && !failAssertion
+        ? [{ id: "home", label: "首页", value: "", type: "Text", rect: { x: 10, y: 20, width: 200, height: 40 } }]
+        : [{ id: "login", label: "登录", value: "", type: "Button", rect: { x: 20, y: 200, width: 120, height: 44 } }];
+    },
+    async tap() {
+      tapped = true;
+      tapEnteredResolve();
+      await tapGate;
+    },
+    async inputText() {},
+    async swipe() {},
+    async launch() {},
+    async terminate() {
+      return true;
+    },
+    async openUrl() {},
+    async screenshot() {
+      return png;
+    },
+    async handleAlerts() {
+      return { handled: 0, tapped: [] };
+    }
+  };
+  const service = new SessionService(project, {
+    runtime,
+    ownerId: "owner-vertical",
+    newId: () => "sess-vertical",
+    hostChecks: async () => ({ checks: [], devicePresent: true }),
+    structuredDevice: device,
+    secrets: []
+  });
+  const created = await service.createSession({
+    testsPath,
+    caseId: "TC_VERTICAL",
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "native"
+  });
+  assert.equal(created.plan.steps.some((step) => step.kind === "launch"), false);
+  await service.start("sess-vertical", { commandId: "vertical-start" });
+  await tapEntered;
+
+  const running = await service.export("sess-vertical");
+  assert.equal(running.attempts.length, 0);
+  assert.ok(running.live);
+  assert.equal(running.live.engine, "native");
+  assert.equal(running.live.steps[0].planIndex, 0);
+  assert.equal(running.live.steps[0].phase, "start");
+  assert.equal(running.live.currentIndex, 0);
+  const runningHtml = renderSessionWorkbench({
+    detail: running,
+    rootPath: project,
+    capabilities: { actions: false, usage: false, mode: "standalone", role: "viewer" }
+  });
+  assert.match(runningHtml, /data-step-status="running"/);
+  assert.match(runningHtml, /data-step-current>当前步骤/);
+
+  releaseTap();
+  const failed = await service.wait("sess-vertical");
+  assert.equal(failed.status, "completed");
+  assert.equal(failed.result.verdict, "failed");
+  assert.equal(failed.result.gate.result, "fail");
+  const failedExport = await service.export("sess-vertical");
+  const screenshotLink = failedExport.triage.evidence.find(
+    (link) => link.kind === "screenshot"
+  );
+  assert.ok(screenshotLink?.path, "失败证据必须有截图");
+  const traceId = failedExport.attempts[0].traceId;
+  assert.ok(traceId);
+  const artifactPath = path.posix.join(
+    ".artemis",
+    "traces",
+    traceId,
+    screenshotLink.path
+  );
+  const artifact = await handleArtifactRequest(
+    new URL(
+      `http://x/panel/artifact?project=${encodeURIComponent(project)}&path=${encodeURIComponent(artifactPath)}`
+    ),
+    {
+      store: runtime.store,
+      env: {},
+      workspaceRoot: path.dirname(project),
+      localHostId: null
+    }
+  );
+  assert.equal(artifact.status, 200);
+  assert.equal(artifact.contentType, "image/png");
+
+  failAssertion = false;
+  tapped = false;
+  await service.control("sess-vertical", {
+    commandId: "vertical-retry",
+    command: { kind: "retry-case" }
+  });
+  const retried = await service.wait("sess-vertical");
+  assert.equal(retried.result.verdict, "passed");
+  assert.equal(retried.result.gate.attemptId, failed.result.gate.attemptId);
+  assert.equal(retried.result.gate.result, "fail");
+  assert.deepEqual(
+    retried.attempts[1].interventions.map((entry) => entry.kind),
+    ["retry"]
+  );
+  const evidenceFile = path.join(
+    runtime.traceDir(retried.attempts[1].traceId),
+    "execution-evidence.json"
+  );
+  const evidence = JSON.parse(fs.readFileSync(evidenceFile, "utf8"));
+  assert.deepEqual(
+    evidence.session.interventions.map((entry) => entry.kind),
+    ["retry"]
+  );
+});
+
 test("P0 E2E: 面板真实会话损失接受→执行→工作台能力", async (t) => {
   const root = makeTempDir("aos-session-panel-e2e-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -1492,6 +1726,7 @@ test("P0 E2E: 面板真实会话损失接受→执行→工作台能力", async 
     newId: () => "sess-panel",
     now: () => new Date("2026-12-07T00:00:00.000Z"),
     hostChecks: async () => ({ checks: [], devicePresent: true }),
+    gateCheck: async () => null,
     runTests: async () => panelSessionReport("plan-panel"),
     secrets: [],
     chat: null

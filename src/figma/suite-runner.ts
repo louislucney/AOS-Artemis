@@ -29,7 +29,9 @@ import {
   type UiSummary,
   type UiVerification
 } from "../ui/verification.js";
-import { executeCase } from "./case-runner.js";import { designFlowsPath } from "./design-source.js";
+import { executeCase } from "./case-runner.js";
+import type { StructuredDevice } from "../structured/device.js";
+import { designFlowsPath } from "./design-source.js";
 import { designDir, loadDesignFlowGraph, loadGeneratedCases, type GeneratedCase } from "./design-store.js";
 import {
   hitsFromRunSteps,
@@ -115,6 +117,8 @@ export interface SuiteCaseResult {
   engine?: "native-ios" | "native-android" | "proxy";
   /** 执行结论；与人工裁决 `verdict` 完全分离。旧产物没有该字段。 */
   executionVerdict?: SuiteExecutionVerdict;
+  /** 执行器级错误信号（运行环境/unsupported/secret 等），用于 Session 映射 error。 */
+  executionError?: { signal: "native-execution-error" };
   /** 断言失败计数；执行错误只记 status/failure，不伪造断言失败。 */
   assertionFailures: { hard: number; soft: number };
   quarantined?: boolean;
@@ -212,6 +216,8 @@ export interface SuiteRunOptions {
   onTracePoll?: (event: { traceId: string; status: string | null }) => void | Promise<void>;
   /** Session 证据上下文；缺省不写 session 扩展。 */
   session?: SuiteSessionContext;
+  /** 测试注入：结构化设备边界（native iOS/Android 共用）；缺省按平台解析真实设备。 */
+  structuredDevice?: StructuredDevice;
   pollIntervalMs?: number;
   pollTimeoutMs?: number;
   reset?: SuiteResetFn;
@@ -738,7 +744,10 @@ export async function runGeneratedTests(
       collectIosLogs,
       ...(options.onStepEvent === undefined ? {} : { onStepEvent: options.onStepEvent }),
       ...(options.onTracePoll === undefined ? {} : { onTracePoll: options.onTracePoll }),
-      ...(options.session === undefined ? {} : { session: options.session })
+      ...(options.session === undefined ? {} : { session: options.session }),
+      ...(options.structuredDevice === undefined
+        ? {}
+        : { structuredDevice: options.structuredDevice })
     });
     if (outcome.submitted) submitted += 1;
     if (outcome.submitError && !firstSubmitError) firstSubmitError = outcome.submitError;
