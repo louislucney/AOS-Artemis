@@ -307,7 +307,7 @@ export interface GuidedHostCheck {
 }
 
 export interface GuidedHostGateIssue {
-  code: Exclude<GuidedHostCheckReason, null> | "unknown-failure";
+  code: Exclude<GuidedHostCheckReason, null> | "unknown-failure" | "device-missing";
   message: string;
   serial?: string;
   source?: string;
@@ -327,6 +327,11 @@ export interface GuidedHostGateResult {
   riskEvents: GuidedRiskEvent[];
 }
 
+export interface GuidedHostGateOptions {
+  /** false 为显式缺设备（硬失败）；true 或 null/未知不凭空制造失败。 */
+  devicePresent?: boolean | null;
+}
+
 function isGuidedHostWarning(reason: GuidedHostCheckReason): reason is GuidedHostWarningCode {
   return reason === "insufficient-disk" || reason === "unavailable";
 }
@@ -339,10 +344,11 @@ function checkedTarget(result: GuidedHostCheck): { serial?: string; source?: str
 }
 
 /** Guided Session 的宿主门禁：只有显式列名接受的 insufficient-disk/unavailable
- * 可以风险继续；其余 reason（含 device-not-booted）始终阻断。 */
+ * 可以风险继续；device-missing 与其余 reason（含 device-not-booted）始终阻断。 */
 export function guidedHostGate(
   results: readonly GuidedHostCheck[],
-  acceptedWarnings: readonly string[] = []
+  acceptedWarnings: readonly string[] = [],
+  options: GuidedHostGateOptions = {}
 ): GuidedHostGateResult {
   const accepted = new Set<GuidedHostWarningCode>();
   for (const code of acceptedWarnings) {
@@ -352,6 +358,12 @@ export function guidedHostGate(
   }
   const blocked: GuidedHostGateIssue[] = [];
   const riskEvents: GuidedRiskEvent[] = [];
+  if (options.devicePresent === false) {
+    blocked.push({
+      code: "device-missing",
+      message: "没有可用设备：Guided Session 不能在没有设备时启动"
+    });
+  }
   for (const result of results) {
     const target = checkedTarget(result);
     if (isGuidedHostWarning(result.reason)) {

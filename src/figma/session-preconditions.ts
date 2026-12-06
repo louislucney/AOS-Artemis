@@ -18,6 +18,7 @@ export type Precondition =
 export type PreconditionIssueCode =
   | "missing-secret"
   | "manual-unconfirmed"
+  | "manual-stale"
   | "unsupported-precondition"
   | "invalid-precondition"
   | "conflicting-reset-policy";
@@ -32,11 +33,13 @@ export interface PreconditionIssue {
 
 export interface ManualConfirmation {
   instruction: string;
+  planRevision: number;
   actor: string;
   at: string;
 }
 
 export interface SessionPreconditionInput {
+  currentPlanRevision: number;
   preconditions?: readonly Precondition[];
   secrets?: readonly SecretEntry[];
   manualConfirmations?: readonly ManualConfirmation[];
@@ -65,18 +68,53 @@ function hasSecret(secrets: readonly SecretEntry[], alias: string): boolean {
   );
 }
 
-function isConfirmed(
+function manualConfirmationIssue(
   confirmations: readonly ManualConfirmation[],
-  instruction: string
-): boolean {
-  return confirmations.some(
+  instruction: string,
+  currentPlanRevision: number
+): PreconditionIssue | null {
+  const matching = confirmations.filter(
     (entry) =>
       entry !== null &&
       typeof entry === "object" &&
-      trimmedText(entry.instruction) === instruction &&
+      trimmedText(entry.instruction) === instruction
+  );
+  const unconfirmed = (message: string): PreconditionIssue => ({
+    code: "manual-unconfirmed",
+    kind: "manual",
+    instruction,
+    message
+  });
+  if (matching.length === 0) {
+    return unconfirmed(`人工前置「${instruction}」尚未确认（需要带 actor/at 的确认记录）`);
+  }
+  if (!Number.isFinite(currentPlanRevision)) {
+    return unconfirmed(`人工前置「${instruction}」无法确认：缺少当前计划版本`);
+  }
+  const revisions = matching
+    .map((entry) => entry.planRevision)
+    .filter((value) => Number.isFinite(value));
+  if (revisions.length === 0) {
+    return unconfirmed(`人工前置「${instruction}」的确认记录缺少计划版本`);
+  }
+  const current = matching.filter((entry) => entry.planRevision === currentPlanRevision);
+  if (current.length === 0) {
+    return {
+      code: "manual-stale",
+      kind: "manual",
+      instruction,
+      message: `人工前置「${instruction}」的确认记录属于旧计划版本，需在当前版本重新确认`
+    };
+  }
+  const valid = current.some(
+    (entry) =>
       trimmedText(entry.actor) !== "" &&
       Number.isFinite(Date.parse(trimmedText(entry.at)))
   );
+  if (!valid) {
+    return unconfirmed(`人工前置「${instruction}」尚未确认（需要带 actor/at 的确认记录）`);
+  }
+  return null;
 }
 
 function invalidPrecondition(
@@ -91,7 +129,7 @@ function invalidPrecondition(
 }
 
 export function evaluateSessionPreconditions(
-  input: SessionPreconditionInput = {}
+  input: SessionPreconditionInput
 ): SessionPreconditionResult {
   const issues: PreconditionIssue[] = [];
   const preconditions = Array.isArray(input.preconditions) ? input.preconditions : [];
@@ -137,14 +175,16 @@ export function evaluateSessionPreconditions(
           issues.push(invalidPrecondition("manual 前置条件缺少 instruction", "manual"));
           break;
         }
-        if (!reportedManual.has(instruction) && !isConfirmed(confirmations, instruction)) {
-          reportedManual.add(instruction);
-          issues.push({
-            code: "manual-unconfirmed",
-            kind: "manual",
+        if (!reportedManual.has(instruction)) {
+          const issue = manualConfirmationIssue(
+            confirmations,
             instruction,
-            message: `人工前置「${instruction}」尚未确认（需要带 actor/at 的确认记录）`
-          });
+            input.currentPlanRevision
+          );
+          if (issue !== null) {
+            reportedManual.add(instruction);
+            issues.push(issue);
+          }
         }
         break;
       }
@@ -208,6 +248,7 @@ export {
   guidedHostGate,
   type GuidedHostCheck,
   type GuidedHostGateIssue,
+  type GuidedHostGateOptions,
   type GuidedHostGateResult,
   type GuidedHostWarningCode,
   type GuidedRiskEvent

@@ -188,3 +188,19 @@ test("guided host gate: 未知接受项不豁免，正常结果放行", () => {
   assert.equal(guidedHostGate([{ ok: true, reason: null, message: "正常" }], []).ok, true);
   assert.equal(guidedHostGate([{ ok: false, reason: null, message: "未知失败" }], []).ok, false);
 });
+
+test("guided host gate: 缺设备是硬输入，acceptedWarnings 不能豁免", () => {
+  const clean = { ok: true, reason: null, message: "正常" };
+  assert.equal(guidedHostGate([], [], { devicePresent: false }).ok, false);
+  assert.equal(guidedHostGate([clean], [], { devicePresent: false }).ok, false);
+  assert.equal(
+    guidedHostGate([unavailableWarning], ["unavailable"], { devicePresent: false }).ok,
+    false
+  );
+  const gate = guidedHostGate([diskWarning], ["insufficient-disk"], { devicePresent: false });
+  assert.equal(gate.ok, false);
+  assert.equal(gate.blocked.some((issue) => issue.code === "device-missing"), true);
+  assert.equal(guidedHostGate([clean], [], { devicePresent: true }).ok, true);
+  assert.equal(guidedHostGate([clean], [], { devicePresent: null }).ok, true);
+  assert.equal(guidedHostGate([clean], []).ok, true);
+});

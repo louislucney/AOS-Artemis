@@ -10,6 +10,7 @@ const secrets = [{ alias: "buyer", value: "s3cr3t-value", kind: "account" }];
 
 test("preconditions: 缺账号 secret 时 needs-input 且不回显值", () => {
   const result = evaluateSessionPreconditions({
+    currentPlanRevision: 1,
     preconditions: [{ kind: "account", alias: "buyer" }],
     secrets: []
   });
@@ -21,6 +22,7 @@ test("preconditions: 缺账号 secret 时 needs-input 且不回显值", () => {
 
 test("preconditions: 账号 alias 大小写不敏感命中现有 secret", () => {
   const result = evaluateSessionPreconditions({
+    currentPlanRevision: 1,
     preconditions: [{ kind: "account", alias: "BUYER" }],
     secrets,
     env: {}
@@ -28,24 +30,74 @@ test("preconditions: 账号 alias 大小写不敏感命中现有 secret", () => 
   assert.deepEqual(result, { status: "ready", resetPolicy: null });
 });
 
-test("preconditions: manual 需要带 actor/at 的确认记录", () => {
+test("preconditions: manual 需要带 actor/at 且绑定当前 Plan revision", () => {
   const preconditions = [{ kind: "manual", instruction: "先完成短信验证" }];
-  const missing = evaluateSessionPreconditions({ preconditions, manualConfirmations: [] });
+  const base = { currentPlanRevision: 2, preconditions };
+
+  const missing = evaluateSessionPreconditions({ ...base, manualConfirmations: [] });
   assert.equal(missing.status, "needs-input");
   assert.equal(missing.issues[0].code, "manual-unconfirmed");
 
-  const unowned = evaluateSessionPreconditions({
-    preconditions,
+  const stale = evaluateSessionPreconditions({
+    ...base,
     manualConfirmations: [
-      { instruction: "先完成短信验证", actor: "", at: "2026-12-07T00:00:00Z" }
+      {
+        instruction: "先完成短信验证",
+        planRevision: 1,
+        actor: "alice",
+        at: "2026-12-07T00:00:00Z"
+      }
+    ]
+  });
+  assert.equal(stale.status, "needs-input");
+  assert.equal(stale.issues[0].code, "manual-stale");
+
+  const unscoped = evaluateSessionPreconditions({
+    ...base,
+    manualConfirmations: [
+      { instruction: "先完成短信验证", actor: "alice", at: "2026-12-07T00:00:00Z" }
+    ]
+  });
+  assert.equal(unscoped.status, "needs-input");
+  assert.equal(unscoped.issues[0].code, "manual-unconfirmed");
+
+  const unowned = evaluateSessionPreconditions({
+    ...base,
+    manualConfirmations: [
+      {
+        instruction: "先完成短信验证",
+        planRevision: 2,
+        actor: "",
+        at: "2026-12-07T00:00:00Z"
+      }
     ]
   });
   assert.equal(unowned.status, "needs-input");
+  assert.equal(unowned.issues[0].code, "manual-unconfirmed");
+
+  const invalidAt = evaluateSessionPreconditions({
+    ...base,
+    manualConfirmations: [
+      {
+        instruction: "先完成短信验证",
+        planRevision: 2,
+        actor: "alice",
+        at: "not-a-date"
+      }
+    ]
+  });
+  assert.equal(invalidAt.status, "needs-input");
+  assert.equal(invalidAt.issues[0].code, "manual-unconfirmed");
 
   const confirmed = evaluateSessionPreconditions({
-    preconditions,
+    ...base,
     manualConfirmations: [
-      { instruction: "先完成短信验证", actor: "alice", at: "2026-12-07T00:00:00Z" }
+      {
+        instruction: "先完成短信验证",
+        planRevision: 2,
+        actor: "alice",
+        at: "2026-12-07T00:00:00Z"
+      }
     ]
   });
   assert.equal(confirmed.status, "ready");
@@ -53,6 +105,7 @@ test("preconditions: manual 需要带 actor/at 的确认记录", () => {
 
 test("preconditions: api.seed/deepLink 显式 unsupported，不回显请求内容", () => {
   const seed = evaluateSessionPreconditions({
+    currentPlanRevision: 1,
     preconditions: [
       {
         kind: "api.seed",
@@ -65,6 +118,7 @@ test("preconditions: api.seed/deepLink 显式 unsupported，不回显请求内�
   assert.equal(JSON.stringify(seed).includes("seed-secret"), false);
 
   const deepLink = evaluateSessionPreconditions({
+    currentPlanRevision: 1,
     preconditions: [{ kind: "deepLink", url: "app://open?token=deep-secret" }]
   });
   assert.equal(deepLink.status, "needs-input");
@@ -75,6 +129,7 @@ test("preconditions: api.seed/deepLink 显式 unsupported，不回显请求内�
 test("preconditions: appReset 映射 ResetPolicy，冲突/非法 fail-closed", () => {
   assert.deepEqual(
     evaluateSessionPreconditions({
+      currentPlanRevision: 1,
       preconditions: [{ kind: "appReset", mode: "fresh" }],
       env: {}
     }),
@@ -82,6 +137,7 @@ test("preconditions: appReset 映射 ResetPolicy，冲突/非法 fail-closed", (
   );
 
   const conflict = evaluateSessionPreconditions({
+    currentPlanRevision: 1,
     preconditions: [
       { kind: "appReset", mode: "fresh" },
       { kind: "appReset", mode: "reuse" }
@@ -92,7 +148,46 @@ test("preconditions: appReset 映射 ResetPolicy，冲突/非法 fail-closed", (
   assert.equal(conflict.issues[0].code, "conflicting-reset-policy");
 
   const invalid = evaluateSessionPreconditions({
+    currentPlanRevision: 1,
     preconditions: [{ kind: "appReset", mode: "sometimes" }],
+    env: {}
+  });
+  assert.equal(invalid.status, "needs-input");
+  assert.equal(invalid.issues[0].code, "invalid-precondition");
+});
+
+test("preconditions: 显式 resetPolicy 的优先级与校验", () => {
+  assert.deepEqual(
+    evaluateSessionPreconditions({
+      currentPlanRevision: 1,
+      preconditions: [{ kind: "appReset", mode: "fresh" }],
+      resetPolicy: "fresh",
+      env: { AOS_RESET_POLICY: "reuse" }
+    }),
+    { status: "ready", resetPolicy: "fresh" }
+  );
+
+  const conflict = evaluateSessionPreconditions({
+    currentPlanRevision: 1,
+    preconditions: [{ kind: "appReset", mode: "fresh" }],
+    resetPolicy: "reuse",
+    env: {}
+  });
+  assert.equal(conflict.status, "needs-input");
+  assert.equal(conflict.issues[0].code, "conflicting-reset-policy");
+
+  assert.deepEqual(
+    evaluateSessionPreconditions({
+      currentPlanRevision: 1,
+      resetPolicy: "fresh",
+      env: { AOS_RESET_POLICY: "reuse" }
+    }),
+    { status: "ready", resetPolicy: "fresh" }
+  );
+
+  const invalid = evaluateSessionPreconditions({
+    currentPlanRevision: 1,
+    resetPolicy: "invalid",
     env: {}
   });
   assert.equal(invalid.status, "needs-input");
@@ -101,28 +196,37 @@ test("preconditions: appReset 映射 ResetPolicy，冲突/非法 fail-closed", (
 
 test("preconditions: 未声明 appReset 时沿用项目复位策略", () => {
   assert.deepEqual(
-    evaluateSessionPreconditions({ env: { AOS_RESET_POLICY: "reuse" } }),
+    evaluateSessionPreconditions({
+      currentPlanRevision: 1,
+      env: { AOS_RESET_POLICY: "reuse" }
+    }),
     { status: "ready", resetPolicy: "reuse" }
   );
   assert.equal(
-    evaluateSessionPreconditions({ env: { AOS_RESET_POLICY: "bogus" } }).status,
+    evaluateSessionPreconditions({
+      currentPlanRevision: 1,
+      env: { AOS_RESET_POLICY: "bogus" }
+    }).status,
     "ready"
   );
 });
 
 test("preconditions: 未知或字段缺失的前置条件 invalid-precondition", () => {
   const unknown = evaluateSessionPreconditions({
+    currentPlanRevision: 1,
     preconditions: [{ kind: "launchApp" }]
   });
   assert.equal(unknown.status, "needs-input");
   assert.equal(unknown.issues[0].code, "invalid-precondition");
 
   const missingAlias = evaluateSessionPreconditions({
+    currentPlanRevision: 1,
     preconditions: [{ kind: "account" }]
   });
   assert.equal(missingAlias.issues[0].code, "invalid-precondition");
 
   const missingInstruction = evaluateSessionPreconditions({
+    currentPlanRevision: 1,
     preconditions: [{ kind: "manual" }]
   });
   assert.equal(missingInstruction.issues[0].code, "invalid-precondition");
@@ -130,6 +234,7 @@ test("preconditions: 未知或字段缺失的前置条件 invalid-precondition",
 
 test("preconditions: 多前置按输入顺序汇总全部 issues", () => {
   const result = evaluateSessionPreconditions({
+    currentPlanRevision: 1,
     preconditions: [
       { kind: "account", alias: "buyer" },
       { kind: "manual", instruction: "验证手机号" },
