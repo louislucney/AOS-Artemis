@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { z } from "zod";
 
 import { writeFileAtomic } from "../util.js";
+import { withFileLock } from "../web/lock.js";
 import type { TestIntent, TestPlan } from "./test-plan.js";
 import { testIntentSchema, testPlanSchema } from "./test-plan.js";
 
@@ -27,6 +29,22 @@ export type SessionVerdict =
 export type SessionAttemptStatus = "completed" | "error" | "cancelled";
 export type SessionAttemptKind = "initial" | "retry-case" | "retry-step";
 export type SessionStepStatus = "passed" | "failed" | "skipped" | "warning";
+
+export const SESSION_UNVERIFIED_CAUSES = [
+  "proxy-assertions-unresolved",
+  "manual-required-skipped",
+  "manual-optional-skipped",
+  "no-executed",
+  "process-restarted"
+] as const;
+
+export type SessionUnverifiedCause = (typeof SESSION_UNVERIFIED_CAUSES)[number];
+
+const TERMINAL_SESSION_STATUSES = new Set<SessionStatus>([
+  "completed",
+  "cancelled",
+  "error"
+]);
 
 export interface SessionAssertionFailures {
   hard: number;
@@ -65,6 +83,7 @@ export interface SessionAttempt {
   startedAt: string;
   finishedAt: string;
   steps: SessionStepResult[];
+  unverifiedCause?: SessionUnverifiedCause;
   reason?: string;
   traceId?: string | null;
   recovered?: boolean;
@@ -178,6 +197,7 @@ const sessionAttemptStatusSchema = z.enum(["completed", "error", "cancelled"]);
 const sessionAttemptKindSchema = z.enum(["initial", "retry-case", "retry-step"]);
 const sessionStepStatusSchema = z.enum(["passed", "failed", "skipped", "warning"]);
 const sessionSeveritySchema = z.enum(["hard", "soft"]);
+const sessionUnverifiedCauseSchema = z.enum(SESSION_UNVERIFIED_CAUSES);
 
 const idSchema = z.string().trim().min(1);
 const nonNegativeIntSchema = z.number().int().nonnegative();
@@ -208,22 +228,39 @@ const sessionStepResultSchema: z.ZodType<SessionStepResult> = z.strictObject({
   severity: sessionSeveritySchema.optional()
 });
 
-const testSessionSchema: z.ZodType<TestSession> = z.strictObject({
-  id: idSchema,
-  sessionGroupId: idSchema,
-  projectId: z.string().min(1),
-  taskId: z.string().nullable(),
-  status: sessionStatusSchema,
-  intent: testIntentSchema,
-  planId: idSchema,
-  planRevision: z.number().int().positive(),
-  platform: z.enum(["ios", "android"]),
-  deviceSerial: z.string(),
-  stopRequested: z.boolean().optional(),
-  startedAt: z.string().nullable(),
-  finishedAt: z.string().nullable(),
-  result: sessionResultSchema.nullable()
-});
+const testSessionSchema: z.ZodType<TestSession> = z
+  .strictObject({
+    id: idSchema,
+    sessionGroupId: idSchema,
+    projectId: z.string().min(1),
+    taskId: z.string().nullable(),
+    status: sessionStatusSchema,
+    intent: testIntentSchema,
+    planId: idSchema,
+    planRevision: z.number().int().positive(),
+    platform: z.enum(["ios", "android"]),
+    deviceSerial: z.string(),
+    stopRequested: z.boolean().optional(),
+    startedAt: z.string().nullable(),
+    finishedAt: z.string().nullable(),
+    result: sessionResultSchema.nullable()
+  })
+  .superRefine((session, ctx) => {
+    if (TERMINAL_SESSION_STATUSES.has(session.status) && session.result === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "终态 session 必须有 result",
+        path: ["result"]
+      });
+    }
+    if (session.status === "needs-input" && session.result !== null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "needs-input session 不得携带 result",
+        path: ["result"]
+      });
+    }
+  });
 
 const sessionAttemptSchema: z.ZodType<SessionAttempt> = z
   .strictObject({
@@ -238,6 +275,7 @@ const sessionAttemptSchema: z.ZodType<SessionAttempt> = z
     startedAt: z.string().min(1),
     finishedAt: z.string().min(1),
     steps: z.array(sessionStepResultSchema),
+    unverifiedCause: sessionUnverifiedCauseSchema.optional(),
     reason: z.string().optional(),
     traceId: z.string().nullable().optional(),
     recovered: z.boolean().optional()
@@ -279,12 +317,6 @@ const storedSessionDocumentSchema: z.ZodType<StoredSessionDocument> =
     session: testSessionSchema,
     attempts: z.array(sessionAttemptSchema)
   });
-
-const UNVERIFIED_GATE_FAIL_REASONS = new Set([
-  "manual-required-skipped",
-  "manual-skipped",
-  "no-executed"
-]);
 
 const SESSION_DIR = "sessions";
 const SESSION_PLAN_DIR = "session-plans";
@@ -379,14 +411,14 @@ export function evaluateSessionGate(
     return {
       attemptId: attempt.attemptId,
       result: "fail",
-      reasons: [attemptReason(attempt, "error")]
+      reasons: [attempt.unverifiedCause ?? attemptReason(attempt, "error")]
     };
   }
   if (attempt.status === "cancelled") {
     return {
       attemptId: attempt.attemptId,
       result: "fail",
-      reasons: [attemptReason(attempt, "cancelled")]
+      reasons: [attempt.unverifiedCause ?? attemptReason(attempt, "cancelled")]
     };
   }
   if (attempt.verdict === "failed") {
@@ -412,9 +444,30 @@ export function evaluateSessionGate(
     };
   }
   if (attempt.verdict === "unverified") {
-    const reason = attempt.reason?.trim() ?? "";
-    if (UNVERIFIED_GATE_FAIL_REASONS.has(reason)) {
-      return { attemptId: attempt.attemptId, result: "fail", reasons: [reason] };
+    switch (attempt.unverifiedCause) {
+      case "proxy-assertions-unresolved":
+      case "manual-optional-skipped":
+        return { attemptId: attempt.attemptId, result: "pass", reasons: [] };
+      case "manual-required-skipped":
+      case "no-executed":
+      case "process-restarted":
+        return {
+          attemptId: attempt.attemptId,
+          result: "fail",
+          reasons: [attempt.unverifiedCause]
+        };
+      case undefined:
+        return {
+          attemptId: attempt.attemptId,
+          result: "fail",
+          reasons: ["unverified-cause-missing"]
+        };
+      default:
+        return {
+          attemptId: attempt.attemptId,
+          result: "fail",
+          reasons: ["unverified-cause-invalid"]
+        };
     }
   }
   return { attemptId: attempt.attemptId, result: "pass", reasons: [] };
@@ -469,6 +522,20 @@ export class SessionStore {
       sessionFile(this.rootPath, document.session.id),
       `${JSON.stringify(document, null, 2)}\n`
     );
+  }
+
+  private sessionLockFile(sessionId: string): string {
+    return path.join(
+      sessionsDir(this.rootPath),
+      `${assertSegment(sessionId, "session-id")}.lock`
+    );
+  }
+
+  private withSessionLock<T>(
+    sessionId: string,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    return withFileLock(this.sessionLockFile(sessionId), fn);
   }
 
   private scanEvents(sessionId: string): EventScan {
@@ -541,43 +608,48 @@ export class SessionStore {
   async create(input: CreateSessionInput): Promise<TestSession> {
     const id = input.id ?? this.newId();
     assertSegment(id, "session-id");
-    if (this.readDocument(id) !== null) {
-      throw new Error(`session-exists:${id}`);
-    }
     assertSegment(input.planId, "plan-id");
-    const session = testSessionSchema.parse({
-      id,
-      sessionGroupId: input.sessionGroupId ?? id,
-      projectId:
-        input.projectId === undefined || input.projectId.trim() === ""
-          ? path.basename(this.rootPath) || "project"
-          : input.projectId,
-      taskId: input.taskId ?? null,
-      status: input.status ?? "planning",
-      intent: input.intent,
-      planId: input.planId,
-      planRevision: input.planRevision ?? 1,
-      platform: input.platform,
-      deviceSerial: input.deviceSerial,
-      ...(input.stopRequested === undefined
-        ? {}
-        : { stopRequested: input.stopRequested }),
-      startedAt: input.startedAt ?? null,
-      finishedAt: input.finishedAt ?? null,
-      result: null
+    if (input.status !== undefined && TERMINAL_SESSION_STATUSES.has(input.status)) {
+      throw new Error(`terminal-status-requires-attempt:${input.status}`);
+    }
+    return this.withSessionLock(id, async () => {
+      if (this.readDocument(id) !== null) {
+        throw new Error(`session-exists:${id}`);
+      }
+      const session = testSessionSchema.parse({
+        id,
+        sessionGroupId: input.sessionGroupId ?? id,
+        projectId:
+          input.projectId === undefined || input.projectId.trim() === ""
+            ? path.basename(this.rootPath) || "project"
+            : input.projectId,
+        taskId: input.taskId ?? null,
+        status: input.status ?? "planning",
+        intent: input.intent,
+        planId: input.planId,
+        planRevision: input.planRevision ?? 1,
+        platform: input.platform,
+        deviceSerial: input.deviceSerial,
+        ...(input.stopRequested === undefined
+          ? {}
+          : { stopRequested: input.stopRequested }),
+        startedAt: input.startedAt ?? null,
+        finishedAt: input.finishedAt ?? null,
+        result: null
+      });
+      this.writeDocument({
+        schemaVersion: 1,
+        ownerId: this.ownerId,
+        updatedAt: this.nowIso(),
+        session,
+        attempts: []
+      });
+      this.appendEventLocked(id, {
+        type: "session.created",
+        payload: { status: session.status }
+      });
+      return structuredClone(session);
     });
-    this.writeDocument({
-      schemaVersion: 1,
-      ownerId: this.ownerId,
-      updatedAt: this.nowIso(),
-      session,
-      attempts: []
-    });
-    await this.appendEvent(id, {
-      type: "session.created",
-      payload: { status: session.status }
-    });
-    return structuredClone(session);
   }
 
   async get(sessionId: string): Promise<TestSession | null> {
@@ -586,46 +658,80 @@ export class SessionStore {
   }
 
   async savePlan(input: SavePlanInput): Promise<TestPlan> {
-    const document = this.requireDocument(input.sessionId);
-    if (input.expectedRevision !== document.session.planRevision) {
-      throw new Error(
-        `stale-plan: 期望 revision ${String(input.expectedRevision)}，当前 ${String(document.session.planRevision)}`
-      );
-    }
-    const plan = testPlanSchema.parse(input.plan);
-    assertSegment(plan.id, "plan-id");
-    if (plan.id !== document.session.planId) {
-      throw new Error(`plan-id-mismatch: ${plan.id}`);
-    }
-    const file = sessionPlanFile(this.rootPath, plan.id, plan.revision);
-    if (fs.existsSync(file)) {
-      throw new Error(
-        `plan-revision-immutable:${plan.id}@${String(plan.revision)}`
-      );
-    }
-    if (
-      plan.revision !== document.session.planRevision &&
-      plan.revision !== document.session.planRevision + 1
-    ) {
-      throw new Error(
-        `plan-revision-gap: 当前 ${String(document.session.planRevision)}，提交 ${String(plan.revision)}`
-      );
-    }
-    writeFileAtomic(file, `${JSON.stringify(plan, null, 2)}\n`);
-    document.session.planRevision = plan.revision;
-    document.updatedAt = this.nowIso();
-    this.writeDocument(document);
-    await this.appendEvent(input.sessionId, {
-      type: "plan.saved",
-      payload: { planId: plan.id, revision: plan.revision }
+    return this.withSessionLock(input.sessionId, async () => {
+      const document = this.requireDocument(input.sessionId);
+      if (input.expectedRevision !== document.session.planRevision) {
+        throw new Error(
+          `stale-plan: 期望 revision ${String(input.expectedRevision)}，当前 ${String(document.session.planRevision)}`
+        );
+      }
+      const plan = testPlanSchema.parse(input.plan);
+      assertSegment(plan.id, "plan-id");
+      if (plan.id !== document.session.planId) {
+        throw new Error(`plan-id-mismatch: ${plan.id}`);
+      }
+      const currentRevision = document.session.planRevision;
+      const file = sessionPlanFile(this.rootPath, plan.id, plan.revision);
+      if (fs.existsSync(file)) {
+        let existing: TestPlan | null = null;
+        try {
+          const parsed = testPlanSchema.safeParse(
+            JSON.parse(fs.readFileSync(file, "utf8"))
+          );
+          existing = parsed.success ? parsed.data : null;
+        } catch {
+          existing = null;
+        }
+        if (existing === null || !isDeepStrictEqual(existing, plan)) {
+          throw new Error(
+            `plan-revision-immutable:${plan.id}@${String(plan.revision)}`
+          );
+        }
+        if (plan.revision === currentRevision) {
+          return structuredClone(plan);
+        }
+        if (plan.revision === currentRevision + 1) {
+          document.session.planRevision = plan.revision;
+          document.updatedAt = this.nowIso();
+          this.writeDocument(document);
+          this.appendEventLocked(input.sessionId, {
+            type: "plan.saved",
+            payload: {
+              planId: plan.id,
+              revision: plan.revision,
+              recovered: true
+            }
+          });
+          return structuredClone(plan);
+        }
+        throw new Error(
+          `plan-revision-gap: 当前 ${String(currentRevision)}，提交 ${String(plan.revision)}`
+        );
+      }
+      if (
+        plan.revision !== currentRevision &&
+        plan.revision !== currentRevision + 1
+      ) {
+        throw new Error(
+          `plan-revision-gap: 当前 ${String(currentRevision)}，提交 ${String(plan.revision)}`
+        );
+      }
+      writeFileAtomic(file, `${JSON.stringify(plan, null, 2)}\n`);
+      document.session.planRevision = plan.revision;
+      document.updatedAt = this.nowIso();
+      this.writeDocument(document);
+      this.appendEventLocked(input.sessionId, {
+        type: "plan.saved",
+        payload: { planId: plan.id, revision: plan.revision }
+      });
+      return structuredClone(plan);
     });
-    return structuredClone(plan);
   }
 
-  async appendEvent(
+  private appendEventLocked(
     sessionId: string,
     input: SessionEventInput
-  ): Promise<SessionEvent> {
+  ): SessionEvent {
     this.requireDocument(sessionId);
     const { events } = this.scanEvents(sessionId);
     const seq = events.reduce((max, event) => Math.max(max, event.seq), 0) + 1;
@@ -643,30 +749,49 @@ export class SessionStore {
     return structuredClone(event);
   }
 
+  async appendEvent(
+    sessionId: string,
+    input: SessionEventInput
+  ): Promise<SessionEvent> {
+    return this.withSessionLock(sessionId, async () =>
+      this.appendEventLocked(sessionId, input)
+    );
+  }
+
   async updateSession(
     sessionId: string,
     patch: UpdateSessionPatch
   ): Promise<TestSession> {
-    const document = this.requireDocument(sessionId);
-    const session = testSessionSchema.parse({
-      ...document.session,
-      ...(patch.status === undefined ? {} : { status: patch.status }),
-      ...(patch.stopRequested === undefined
-        ? {}
-        : { stopRequested: patch.stopRequested }),
-      ...(patch.startedAt === undefined ? {} : { startedAt: patch.startedAt }),
-      ...(patch.finishedAt === undefined ? {} : { finishedAt: patch.finishedAt }),
-      ...(patch.taskId === undefined ? {} : { taskId: patch.taskId })
+    if (patch.status !== undefined && TERMINAL_SESSION_STATUSES.has(patch.status)) {
+      throw new Error(`terminal-status-requires-attempt:${patch.status}`);
+    }
+    return this.withSessionLock(sessionId, async () => {
+      const document = this.requireDocument(sessionId);
+      if (
+        patch.status === "needs-input" &&
+        (document.attempts.length > 0 || document.session.result !== null)
+      ) {
+        throw new Error(`needs-input-after-attempt:${sessionId}`);
+      }
+      const session = testSessionSchema.parse({
+        ...document.session,
+        ...(patch.status === undefined ? {} : { status: patch.status }),
+        ...(patch.stopRequested === undefined
+          ? {}
+          : { stopRequested: patch.stopRequested }),
+        ...(patch.startedAt === undefined ? {} : { startedAt: patch.startedAt }),
+        ...(patch.finishedAt === undefined ? {} : { finishedAt: patch.finishedAt }),
+        ...(patch.taskId === undefined ? {} : { taskId: patch.taskId })
+      });
+      document.session = session;
+      document.updatedAt = this.nowIso();
+      this.writeDocument(document);
+      this.appendEventLocked(sessionId, {
+        type: "session.updated",
+        payload: { status: session.status }
+      });
+      return structuredClone(session);
     });
-    if (session.status === "needs-input") session.result = null;
-    document.session = session;
-    document.updatedAt = this.nowIso();
-    this.writeDocument(document);
-    await this.appendEvent(sessionId, {
-      type: "session.updated",
-      payload: { status: session.status }
-    });
-    return structuredClone(session);
   }
 
   async recordAttempt(
@@ -679,47 +804,52 @@ export class SessionStore {
       steps: attempt.steps ?? [],
       assertionFailures: attempt.assertionFailures ?? { hard: 0, soft: 0 }
     });
-    const document = this.requireDocument(normalized.sessionId);
-    if (document.attempts.some((entry) => entry.attemptId === normalized.attemptId)) {
-      throw new Error(`attempt-exists:${normalized.attemptId}`);
-    }
-    if (normalized.planId !== document.session.planId) {
-      throw new Error(`attempt-plan-mismatch:${normalized.planId}`);
-    }
-
-    const session = document.session;
-    if (isCompleteAttempt(normalized)) {
-      const existingFirst = firstCompleteAttempt(document.attempts);
-      const first = existingFirst ?? normalized;
-      const gate =
-        session.result?.gate ??
-        evaluateSessionGate(first, options);
-      session.status = normalized.status;
-      session.startedAt = session.startedAt ?? normalized.startedAt;
-      session.finishedAt = normalized.finishedAt;
-      session.result = {
-        attemptId: normalized.attemptId,
-        verdict: normalized.verdict,
-        assertionFailures: { ...normalized.assertionFailures },
-        gate: structuredClone(gate)
-      };
-    }
-    document.attempts.push(normalized);
-    document.updatedAt = this.nowIso();
-    this.writeDocument(document);
-    await this.appendEvent(normalized.sessionId, {
-      type: "attempt.recorded",
-      attemptId: normalized.attemptId,
-      payload: {
-        kind: normalized.kind,
-        status: normalized.status,
-        verdict: normalized.verdict
+    return this.withSessionLock(normalized.sessionId, async () => {
+      const document = this.requireDocument(normalized.sessionId);
+      if (
+        document.attempts.some(
+          (entry) => entry.attemptId === normalized.attemptId
+        )
+      ) {
+        throw new Error(`attempt-exists:${normalized.attemptId}`);
       }
+      if (normalized.planId !== document.session.planId) {
+        throw new Error(`attempt-plan-mismatch:${normalized.planId}`);
+      }
+
+      const session = document.session;
+      if (isCompleteAttempt(normalized)) {
+        const existingFirst = firstCompleteAttempt(document.attempts);
+        const first = existingFirst ?? normalized;
+        const gate =
+          session.result?.gate ?? evaluateSessionGate(first, options);
+        session.status = normalized.status;
+        session.startedAt = session.startedAt ?? normalized.startedAt;
+        session.finishedAt = normalized.finishedAt;
+        session.result = {
+          attemptId: normalized.attemptId,
+          verdict: normalized.verdict,
+          assertionFailures: { ...normalized.assertionFailures },
+          gate: structuredClone(gate)
+        };
+      }
+      document.attempts.push(normalized);
+      document.updatedAt = this.nowIso();
+      this.writeDocument(document);
+      this.appendEventLocked(normalized.sessionId, {
+        type: "attempt.recorded",
+        attemptId: normalized.attemptId,
+        payload: {
+          kind: normalized.kind,
+          status: normalized.status,
+          verdict: normalized.verdict
+        }
+      });
+      return this.readSnapshotLocked(normalized.sessionId);
     });
-    return this.readSnapshot(normalized.sessionId);
   }
 
-  async readSnapshot(sessionId: string): Promise<SessionSnapshot> {
+  private readSnapshotLocked(sessionId: string): SessionSnapshot {
     const document = this.requireDocument(sessionId);
     const eventScan = this.scanEvents(sessionId);
     const planRead = this.readPlanSnapshot(document.session);
@@ -735,6 +865,12 @@ export class SessionStore {
     };
   }
 
+  async readSnapshot(sessionId: string): Promise<SessionSnapshot> {
+    return this.withSessionLock(sessionId, async () =>
+      this.readSnapshotLocked(sessionId)
+    );
+  }
+
   async recoverInterrupted(ownerId: string): Promise<TestSession[]> {
     if (ownerId.trim() === "") throw new Error("session-owner-required");
     const directory = sessionsDir(this.rootPath);
@@ -746,57 +882,63 @@ export class SessionStore {
       .sort();
     const recovered: TestSession[] = [];
     for (const sessionId of sessionIds) {
-      const document = this.readDocument(sessionId);
-      if (document === null) continue;
-      if (
-        document.session.status !== "running" &&
-        document.session.status !== "paused"
-      ) {
-        continue;
-      }
-      if (document.ownerId === ownerId) continue;
+      const session = await this.withSessionLock(sessionId, async () => {
+        const document = this.readDocument(sessionId);
+        if (document === null) return null;
+        if (
+          document.session.status !== "running" &&
+          document.session.status !== "paused"
+        ) {
+          return null;
+        }
+        if (document.ownerId === ownerId) return null;
 
-      const at = this.nowIso();
-      const existingFirst = firstCompleteAttempt(document.attempts);
-      const recoveryAttempt = sessionAttemptSchema.parse({
-        attemptId: uniqueAttemptId(`recovered-${sessionId}`, document.attempts),
-        sessionId,
-        planId: document.session.planId,
-        planRevision: document.session.planRevision,
-        kind: existingFirst === null ? "initial" : "retry-case",
-        status: "error",
-        verdict: "unverified",
-        assertionFailures: { hard: 0, soft: 0 },
-        startedAt: document.session.startedAt ?? at,
-        finishedAt: at,
-        steps: [],
-        reason: "process-restarted",
-        recovered: true
+        const at = this.nowIso();
+        const existingFirst = firstCompleteAttempt(document.attempts);
+        const recoveryAttempt = sessionAttemptSchema.parse({
+          attemptId: uniqueAttemptId(`recovered-${sessionId}`, document.attempts),
+          sessionId,
+          planId: document.session.planId,
+          planRevision: document.session.planRevision,
+          kind: existingFirst === null ? "initial" : "retry-case",
+          status: "error",
+          verdict: "unverified",
+          assertionFailures: { hard: 0, soft: 0 },
+          startedAt: document.session.startedAt ?? at,
+          finishedAt: at,
+          steps: [],
+          unverifiedCause: "process-restarted",
+          recovered: true
+        });
+        const storedGate = document.session.result?.gate;
+        const gate =
+          existingFirst === null
+            ? evaluateSessionGate(recoveryAttempt)
+            : storedGate?.attemptId === existingFirst.attemptId
+              ? storedGate
+              : evaluateSessionGate(existingFirst);
+        document.attempts.push(recoveryAttempt);
+        document.session.status = "error";
+        document.session.finishedAt = at;
+        document.session.result = {
+          attemptId: recoveryAttempt.attemptId,
+          verdict: "unverified",
+          assertionFailures: { hard: 0, soft: 0 },
+          gate: structuredClone(gate)
+        };
+        document.updatedAt = at;
+        this.writeDocument(document);
+        this.appendEventLocked(sessionId, {
+          type: "session.recovered",
+          attemptId: recoveryAttempt.attemptId,
+          payload: {
+            reason: "process-restarted",
+            unverifiedCause: recoveryAttempt.unverifiedCause
+          }
+        });
+        return structuredClone(document.session);
       });
-      const storedGate = document.session.result?.gate;
-      const gate =
-        existingFirst === null
-          ? evaluateSessionGate(recoveryAttempt)
-          : storedGate?.attemptId === existingFirst.attemptId
-            ? storedGate
-            : evaluateSessionGate(existingFirst);
-      document.attempts.push(recoveryAttempt);
-      document.session.status = "error";
-      document.session.finishedAt = at;
-      document.session.result = {
-        attemptId: recoveryAttempt.attemptId,
-        verdict: "unverified",
-        assertionFailures: { hard: 0, soft: 0 },
-        gate: structuredClone(gate)
-      };
-      document.updatedAt = at;
-      this.writeDocument(document);
-      await this.appendEvent(sessionId, {
-        type: "session.recovered",
-        attemptId: recoveryAttempt.attemptId,
-        payload: { reason: "process-restarted" }
-      });
-      recovered.push(structuredClone(document.session));
+      if (session !== null) recovered.push(session);
     }
     return recovered;
   }
