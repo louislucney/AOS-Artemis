@@ -1,0 +1,683 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+
+import { MemoryStore } from "../dist/db/memory.js";
+import { handlePanelRequest } from "../dist/panel/web.js";
+import { capabilitiesForEngine } from "../dist/figma/session-control.js";
+import { shouldHandleSessionShortcut } from "../dist/console/session-shortcuts.js";
+import { renderSessionWorkbench } from "../dist/console/session-page.js";
+import { baseConfig, makeTempDir } from "./helpers.js";
+
+const STARTED = "2026-12-06T10:00:00.000Z";
+const FINISHED = "2026-12-06T10:00:05.000Z";
+
+function planFixture(instruction = "点击登录") {
+  return {
+    id: "plan-1",
+    revision: 3,
+    source: { intent: "登录", taskDesc: "打开应用并登录" },
+    steps: [
+      { id: "s1", kind: "launch", app: "demo.app", reset: "none" },
+      {
+        id: "s2",
+        kind: "action",
+        action: { instruction },
+        confidence: 1
+      },
+      {
+        id: "s3",
+        kind: "assert",
+        expectation: { kind: "text", value: "首页" },
+        severity: "hard"
+      },
+      { id: "s4", kind: "wait", condition: { timeoutMs: 1000 } },
+      { id: "s5", kind: "manual", instruction: "人工检查登录态" }
+    ]
+  };
+}
+
+function triageFixture(overrides = {}) {
+  return {
+    schemaVersion: 1,
+    generatedBy: "deterministic",
+    verdict: "failed",
+    gate: { attemptId: "attempt-1", result: "fail", reasons: ["assert"] },
+    assertionFailures: { hard: 1, soft: 0 },
+    domain: "case-defect",
+    confidence: "high",
+    summary: "硬断言失败",
+    reason: "断言未命中",
+    evidence: [
+      { kind: "trace", label: "执行轨迹", path: "trace-1" },
+      {
+        kind: "screenshot",
+        label: "步骤截图：s3",
+        path: ".artemis/traces/t1/s3.png",
+        stepId: "s3",
+        index: 2
+      },
+      { kind: "ax", label: "AX：首页标题", stepId: "s3", index: 2 }
+    ],
+    nextSteps: [{ kind: "edit-plan", label: "调整计划", available: true }],
+    notes: ["确定性规则：硬断言失败"],
+    advisory: null,
+    sideEffects: { llm: false, jira: false, flaky: false },
+    ...overrides
+  };
+}
+
+function attemptFixture() {
+  return {
+    attemptId: "attempt-1",
+    sessionId: "s1",
+    planId: "plan-1",
+    planRevision: 3,
+    kind: "initial",
+    status: "completed",
+    verdict: "failed",
+    assertionFailures: { hard: 1, soft: 0 },
+    startedAt: STARTED,
+    finishedAt: FINISHED,
+    steps: [
+      { stepId: "s1", index: 0, status: "passed" },
+      { stepId: "s2", index: 1, status: "passed" },
+      { stepId: "s3", index: 2, status: "failed", severity: "hard" },
+      { stepId: "s4", index: 3, status: "skipped" }
+    ],
+    reason: "断言未命中",
+    traceId: "trace-1"
+  };
+}
+
+function detailFixture({
+  status = "completed",
+  capabilities = capabilitiesForEngine("native", "p0"),
+  plan = planFixture(),
+  warnings = [],
+  extraEvents = [],
+  triage = triageFixture(),
+  platform = "android",
+  deviceSerial = "emulator-1",
+  attempts
+} = {}) {
+  const terminal = status === "completed" || status === "cancelled" || status === "error";
+  const started = status === "ready" || status === "planning" || status === "needs-input" ? null : STARTED;
+  const finished = terminal ? FINISHED : null;
+  const attempt = attemptFixture();
+  const result = terminal
+    ? {
+        attemptId: "attempt-1",
+        verdict: "failed",
+        assertionFailures: { hard: 1, soft: 0 },
+        gate: { attemptId: "attempt-1", result: "fail", reasons: ["assert"] }
+      }
+    : null;
+  const events = [
+    {
+      seq: 1,
+      sessionId: "s1",
+      at: "2026-12-06T09:59:00.000Z",
+      type: "precondition.evaluated",
+      payload: { status: "ready", issues: null }
+    },
+    {
+      seq: 2,
+      sessionId: "s1",
+      at: STARTED,
+      type: "step.start",
+      attemptId: "attempt-1",
+      payload: { stepIndex: 0, stepId: "s1", action: "launch" }
+    },
+    {
+      seq: 3,
+      sessionId: "s1",
+      at: "2026-12-06T10:00:01.000Z",
+      type: "step.finish",
+      attemptId: "attempt-1",
+      payload: { stepIndex: 0, stepId: "s1", status: "passed", screenshotPath: null }
+    },
+    {
+      seq: 4,
+      sessionId: "s1",
+      at: "2026-12-06T10:00:02.000Z",
+      type: "step.start",
+      attemptId: "attempt-1",
+      payload: { stepIndex: 2, stepId: "s3", action: "assert" }
+    },
+    {
+      seq: 5,
+      sessionId: "s1",
+      at: "2026-12-06T10:00:04.000Z",
+      type: "step.finish",
+      attemptId: "attempt-1",
+      payload: { stepIndex: 2, stepId: "s3", status: "failed", screenshotPath: null }
+    },
+    ...extraEvents
+  ];
+  for (const warning of warnings) {
+    const code = warning.slice("loss:".length).split("@")[0];
+    events.push({
+      seq: events.length + 1,
+      sessionId: "s1",
+      at: FINISHED,
+      type: "session.warning",
+      payload: { code, planRevision: 3 }
+    });
+  }
+  return {
+    schemaVersion: 1,
+    session: {
+      id: "s1",
+      sessionGroupId: "g1",
+      projectId: "demo",
+      taskId: null,
+      status,
+      intent: { goal: "登录", platforms: ["android"] },
+      planId: "plan-1",
+      planRevision: 3,
+      platform,
+      deviceSerial,
+      sourceSnapshot: null,
+      startedAt: started,
+      finishedAt: finished,
+      result
+    },
+    plan,
+    result,
+    attempts: attempts ?? (status === "completed" ? [attempt] : []),
+    events,
+    warnings,
+    capabilities,
+    triage
+  };
+}
+
+async function makeHarness(detail) {
+  const store = new MemoryStore();
+  const workspace = makeTempDir("aos-session-workbench-");
+  const projectDir = path.join(workspace, "demo");
+  fs.mkdirSync(projectDir, { recursive: true });
+  fs.writeFileSync(path.join(projectDir, "aos.config.jsonc"), JSON.stringify(baseConfig()), "utf-8");
+  await store.upsertProject({ rootPath: projectDir, name: "demo" });
+  const deps = {
+    store,
+    env: {},
+    workspaceRoot: workspace,
+    runtimeFor: async () => ({ project: { rootDir: projectDir } }),
+    sessionServiceFor: () => ({
+      async export(sessionId) {
+        if (sessionId !== "s1") throw new Error(`session-not-found:${sessionId}`);
+        return detail;
+      }
+    })
+  };
+  const pageUrl = (suffix = "") =>
+    new URL(
+      `http://x/panel?project=${encodeURIComponent(projectDir)}&section=session&id=s1${suffix}`
+    );
+  return { deps, projectDir, pageUrl };
+}
+
+function assertNoIllegalStepControls(html) {
+  assert.ok(!html.includes(">暂停<"), "P0 不得出现暂停按钮");
+  assert.ok(!html.includes(">继续<"), "P0 不得出现继续按钮");
+  assert.ok(!html.includes(">重试当前步骤<"), "P0 不得重试当前步骤");
+}
+
+test("workbench: proxy 无 step 控制且标事后；native P0 只有完成后停止/case重跑", async () => {
+  const proxy = detailFixture({
+    capabilities: capabilitiesForEngine("proxy", "p0"),
+    warnings: ["loss:proxy-assertions-unresolved"],
+    triage: triageFixture({
+      verdict: "unverified",
+      domain: null,
+      confidence: null,
+      summary: "执行完成，但代理执行无法核对已声明断言",
+      reason: "代理断言不可解析"
+    })
+  });
+  const proxyHarness = await makeHarness(proxy);
+  const proxyPage = await handlePanelRequest(proxyHarness.pageUrl(), proxyHarness.deps);
+  assert.equal(proxyPage.status, 200);
+  assertNoIllegalStepControls(proxyPage.body);
+  assert.match(proxyPage.body, /停止当前用例/);
+  assert.match(proxyPage.body, /事后步骤/);
+  assert.match(proxyPage.body, /重跑该用例/);
+  assert.ok(!proxyPage.body.includes("实时画面 (实时)"), "不得伪造实时画面");
+  assert.match(proxyPage.body, /尚未采集/);
+
+  const native = detailFixture({ capabilities: capabilitiesForEngine("native", "p0") });
+  const nativeHarness = await makeHarness(native);
+  const nativePage = await handlePanelRequest(nativeHarness.pageUrl(), nativeHarness.deps);
+  assert.equal(nativePage.status, 200);
+  assert.match(nativePage.body, /完成后停止/);
+  assert.ok(!nativePage.body.includes("重试当前步骤"));
+  assert.match(nativePage.body, /重跑该用例/);
+  assertNoIllegalStepControls(nativePage.body);
+
+  const ios = detailFixture({
+    capabilities: capabilitiesForEngine("ios-llm", "p0"),
+    platform: "ios",
+    deviceSerial: "SIM-1"
+  });
+  const iosHarness = await makeHarness(ios);
+  const iosPage = await handlePanelRequest(iosHarness.pageUrl(), iosHarness.deps);
+  assert.equal(iosPage.status, 200);
+  assertNoIllegalStepControls(iosPage.body);
+  assert.match(iosPage.body, /停止当前用例/);
+
+  const unknown = detailFixture({ capabilities: capabilitiesForEngine("mystery", "p0") });
+  const unknownHarness = await makeHarness(unknown);
+  const unknownPage = await handlePanelRequest(unknownHarness.pageUrl(), unknownHarness.deps);
+  assert.equal(unknownPage.status, 200);
+  assertNoIllegalStepControls(unknownPage.body);
+  assert.match(unknownPage.body, /不支持停止/);
+  assert.ok(!unknownPage.body.includes(">重跑该用例<"));
+});
+
+test("workbench: 快捷键只处理已支持动作，输入/设备接管时不拦截", () => {
+  const nativeP0 = capabilitiesForEngine("native", "p0");
+  const proxyP0 = capabilitiesForEngine("proxy", "p0");
+  assert.equal(
+    shouldHandleSessionShortcut({
+      key: "r",
+      tagName: "INPUT",
+      isContentEditable: false,
+      timelineFocused: true,
+      deviceTakeover: false,
+      status: "completed",
+      capabilities: nativeP0
+    }),
+    false
+  );
+  assert.equal(
+    shouldHandleSessionShortcut({
+      key: " ",
+      tagName: "DIV",
+      isContentEditable: false,
+      timelineFocused: true,
+      deviceTakeover: false,
+      status: "running",
+      capabilities: proxyP0
+    }),
+    false
+  );
+  assert.equal(
+    shouldHandleSessionShortcut({
+      key: "r",
+      tagName: "DIV",
+      isContentEditable: false,
+      timelineFocused: true,
+      deviceTakeover: false,
+      status: "completed",
+      capabilities: nativeP0
+    }),
+    true
+  );
+
+  const pausable = { ...nativeP0, pause: true, resume: true };
+  assert.equal(
+    shouldHandleSessionShortcut({
+      key: " ",
+      tagName: "DIV",
+      isContentEditable: false,
+      timelineFocused: true,
+      deviceTakeover: false,
+      status: "running",
+      capabilities: pausable
+    }),
+    true
+  );
+  assert.equal(
+    shouldHandleSessionShortcut({
+      key: " ",
+      tagName: "DIV",
+      isContentEditable: false,
+      timelineFocused: true,
+      deviceTakeover: false,
+      status: "completed",
+      capabilities: pausable
+    }),
+    false
+  );
+  assert.equal(
+    shouldHandleSessionShortcut({
+      key: " ",
+      tagName: "BUTTON",
+      isContentEditable: false,
+      timelineFocused: true,
+      deviceTakeover: false,
+      status: "running",
+      capabilities: pausable
+    }),
+    false,
+    "按钮原生 Space 不拦截"
+  );
+  assert.equal(
+    shouldHandleSessionShortcut({
+      key: "r",
+      tagName: "DIV",
+      isContentEditable: true,
+      timelineFocused: true,
+      deviceTakeover: false,
+      status: "completed",
+      capabilities: nativeP0
+    }),
+    false
+  );
+  assert.equal(
+    shouldHandleSessionShortcut({
+      key: "r",
+      tagName: "DIV",
+      isContentEditable: false,
+      timelineFocused: true,
+      deviceTakeover: true,
+      status: "completed",
+      capabilities: nativeP0
+    }),
+    false
+  );
+  assert.equal(
+    shouldHandleSessionShortcut({
+      key: "r",
+      tagName: "DIV",
+      isContentEditable: false,
+      timelineFocused: false,
+      deviceTakeover: false,
+      status: "completed",
+      capabilities: nativeP0
+    }),
+    false
+  );
+  assert.equal(
+    shouldHandleSessionShortcut({
+      key: "s",
+      tagName: "DIV",
+      isContentEditable: false,
+      timelineFocused: true,
+      deviceTakeover: false,
+      status: "running",
+      capabilities: nativeP0
+    }),
+    false,
+    "P0 不伪造 skip"
+  );
+  assert.equal(
+    shouldHandleSessionShortcut({
+      key: "r",
+      tagName: "DIV",
+      isContentEditable: false,
+      timelineFocused: true,
+      deviceTakeover: false,
+      status: "running",
+      capabilities: { ...nativeP0, retryStep: true }
+    }),
+    true
+  );
+  assert.equal(
+    shouldHandleSessionShortcut({
+      key: "r",
+      tagName: "DIV",
+      isContentEditable: false,
+      timelineFocused: true,
+      deviceTakeover: false,
+      status: "running",
+      capabilities: { ...nativeP0, retryStep: false, retryCase: true }
+    }),
+    false,
+    "case 重跑只在结束后可用"
+  );
+});
+
+test("workbench: 计划编辑器带 revision、增删改排序与重生成", async () => {
+  const ready = detailFixture({ status: "ready", triage: triageFixture({ verdict: null, domain: null, confidence: null }) });
+  const harness = await makeHarness(ready);
+  const page = await handlePanelRequest(harness.pageUrl(), harness.deps);
+  assert.equal(page.status, 200);
+  assert.match(page.body, /data-session-plan-editor/);
+  assert.match(page.body, /expectedRevision/);
+  assert.match(page.body, /update-plan/);
+  assert.match(page.body, /regenerate-step/);
+  assert.match(page.body, /regenerate-plan/);
+  assert.match(page.body, /上移/);
+  assert.match(page.body, /下移/);
+  assert.match(page.body, /删除/);
+  assert.match(page.body, /textarea/);
+  assert.match(page.body, /开始执行/);
+
+  const running = detailFixture({ status: "running" });
+  const runningHarness = await makeHarness(running);
+  const runningPage = await handlePanelRequest(runningHarness.pageUrl(), runningHarness.deps);
+  assert.equal(runningPage.status, 200);
+  assert.ok(!runningPage.body.includes("data-session-plan-editor"), "running 禁止编辑");
+  assert.ok(!runningPage.body.includes("data-session-update-plan"), "running 不提交计划");
+  assert.match(runningPage.body, /执行中不可编辑计划/);
+});
+
+test("workbench: 有损启动必须内联勾选损失代码，轮询只在 running 启用", async () => {
+  const ready = detailFixture({
+    status: "ready",
+    capabilities: capabilitiesForEngine("proxy", "p0"),
+    warnings: ["loss:proxy-assertions-unresolved", "loss:manual-assertion@ s2"],
+    triage: triageFixture({ verdict: null, domain: null, confidence: null })
+  });
+  const harness = await makeHarness(ready);
+  const page = await handlePanelRequest(harness.pageUrl(), harness.deps);
+  assert.match(page.body, /acceptedLossCodes/);
+  assert.match(page.body, /name="acceptedLossCode"/);
+  assert.match(page.body, /proxy-assertions-unresolved/);
+  assert.match(page.body, /data-session-start[^>]*disabled/);
+  assert.ok(!page.body.includes("data-session-poll"), "未运行不启动轮询");
+
+  const running = detailFixture({ status: "running" });
+  const runningHarness = await makeHarness(running);
+  const runningPage = await handlePanelRequest(runningHarness.pageUrl(), runningHarness.deps);
+  const scripts = [...runningPage.body.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(
+    (match) => match[1]
+  );
+  for (const code of scripts) assert.doesNotThrow(() => new Function(code));
+  assert.match(runningPage.body, /data-session-poll/);
+  assert.match(runningPage.body, /\/panel\.json/);
+  assert.match(runningPage.body, /document\.hidden/);
+  assert.match(runningPage.body, /closest\("form"\)/);
+  assert.ok(!runningPage.body.includes('http-equiv="refresh"'));
+  const pollMatch = /<script id="session-poll-script"[^>]*>([\s\S]*?)<\/script>/.exec(
+    runningPage.body
+  );
+  assert.ok(pollMatch, "轮询脚本单独存在");
+  assert.ok(!pollMatch[1].includes("location.reload"), "轮询不得整页刷新");
+  assert.match(runningPage.body, /timeline\.addEventListener\("keydown"/, "时间线快捷键接线");
+  assert.match(runningPage.body, /config\.capabilities\.takeover/, "设备接管守卫");
+  assert.match(runningPage.body, /navPending/, "g 导航前缀不冲突");
+  assert.match(runningPage.body, /e\.key===" "/, "Space 仅按能力处理");
+
+  const completed = detailFixture({ status: "completed" });
+  const completedHarness = await makeHarness(completed);
+  const completedPage = await handlePanelRequest(completedHarness.pageUrl(), completedHarness.deps);
+  assert.ok(!completedPage.body.includes("/panel.json"), "结束后停止轮询");
+});
+
+test("workbench: 时间线/证据/Triage 不伪造采集且全量转义", async () => {
+  const secret = "super-secret-payload";
+  const detail = detailFixture({
+    status: "completed",
+    plan: planFixture(`点击 <img src=x onerror=alert(1)> 登录`),
+    triage: triageFixture({
+      summary: `<script>alert("triage")</script>`,
+      reason: `原因 & <b>bold</b>`,
+      notes: [`<em>note</em>`]
+    }),
+    extraEvents: [
+      {
+        seq: 98,
+        sessionId: "s1",
+        at: FINISHED,
+        type: "step.finish",
+        attemptId: "attempt-1",
+        payload: {
+          stepIndex: 3,
+          stepId: "s4",
+          status: "skipped",
+          screenshotPath: ".artemis/traces/t1/s4.png",
+          axSummary: "首页标题"
+        }
+      },
+      {
+        seq: 99,
+        sessionId: "s1",
+        at: FINISHED,
+        type: "precondition.confirmed",
+        payload: { instruction: secret, actor: "alice" }
+      }
+    ]
+  });
+  const harness = await makeHarness(detail);
+  const page = await handlePanelRequest(harness.pageUrl(), harness.deps);
+  assert.equal(page.status, 200);
+  assert.ok(!page.body.includes("<img src=x"), "计划文本必须转义");
+  assert.match(page.body, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.ok(!page.body.includes(`<script>alert("triage")</script>`));
+  assert.match(page.body, /&lt;script&gt;alert\(&quot;triage&quot;\)&lt;\/script&gt;/);
+  assert.ok(!page.body.includes(secret), "事件 payload 不回显");
+  assert.match(page.body, /尚未采集/);
+  assert.match(page.body, /s3\.png/);
+  assert.match(page.body, /s4\.png/, "原始 step 事件里的截图也作为证据");
+  assert.match(page.body, /首页标题/, "axSummary 作为 AX 证据");
+  assert.match(page.body, /确定性/);
+  assert.match(page.body, /案例缺陷|用例缺陷/);
+  assert.match(page.body, /高/);
+  assert.match(page.body, /调整计划/);
+  assert.ok(!page.body.includes("AI 摘要"), "P0 不展示 AI 摘要");
+});
+
+test("workbench: 无障碍、窄屏与快捷键帮助", async () => {
+  const detail = detailFixture({ status: "running" });
+  const harness = await makeHarness(detail);
+  const page = await handlePanelRequest(harness.pageUrl(), harness.deps);
+  assert.equal((page.body.match(/<h1[ >]/g) ?? []).length, 1);
+  assert.equal((page.body.match(/<main[ >]/g) ?? []).length, 1);
+  assert.match(page.body, /lang="zh-CN"/);
+  assert.match(page.body, /:focus-visible/);
+  assert.match(page.body, /@media \(max-width:960px\)/);
+  assert.match(page.body, /prefers-reduced-motion/);
+  assert.match(page.body, /id="session-timeline"[^>]*tabindex="0"/);
+  assert.match(page.body, /id="session-shortcuts-help"/);
+  assert.match(page.body, /重跑该用例（会话结束后）|重试当前步骤/);
+  assert.ok(!page.body.includes("S 跳过当前步骤"), "P0 不展示 skip 快捷键");
+  assert.equal((page.body.match(/<style>/g) ?? []).length, 1);
+});
+
+test("workbench: renderSessionWorkbench 可直接断言能力驱动按钮", () => {
+  const html = renderSessionWorkbench({
+    rootPath: "/tmp/demo",
+    rootLabel: "demo",
+    detail: detailFixture({ status: "running", capabilities: capabilitiesForEngine("native", "p0") })
+  });
+  assert.match(html, /完成后停止/);
+  assertNoIllegalStepControls(html);
+
+  const completed = renderSessionWorkbench({
+    rootLabel: "demo",
+    detail: detailFixture({ status: "completed", capabilities: capabilitiesForEngine("native", "p0") })
+  });
+  assert.match(completed, /重跑该用例/);
+  assert.ok(!completed.includes("data-session-stop"), "结束后不显示停止");
+});
+
+function writeSessionSnapshot(projectDir, id, status = "completed") {
+  const directory = path.join(projectDir, ".artemis", "design", "sessions");
+  fs.mkdirSync(directory, { recursive: true });
+  const document = {
+    schemaVersion: 1,
+    ownerId: "test-owner",
+    updatedAt: "2026-12-06T10:01:00.000Z",
+    session: {
+      id,
+      sessionGroupId: id,
+      projectId: "demo",
+      taskId: null,
+      status,
+      intent: { goal: "登录", platforms: ["android"] },
+      planId: `plan-${id}`,
+      planRevision: 2,
+      platform: "android",
+      deviceSerial: "emulator-1",
+      sourceSnapshot: null,
+      startedAt: "2026-12-06T10:00:00.000Z",
+      finishedAt: status === "completed" ? "2026-12-06T10:01:00.000Z" : null,
+      result:
+        status === "completed"
+          ? {
+              attemptId: "attempt-1",
+              verdict: "failed",
+              assertionFailures: { hard: 1, soft: 0 },
+              gate: { attemptId: "attempt-1", result: "fail", reasons: [] }
+            }
+          : null
+    },
+    attempts: []
+  };
+  fs.writeFileSync(
+    path.join(directory, `${id}.json`),
+    `${JSON.stringify(document, null, 2)}\n`,
+    "utf-8"
+  );
+}
+
+test("workbench: 只读角色不渲染写控件（viewer）", () => {
+  const html = renderSessionWorkbench({
+    rootPath: "/tmp/demo",
+    rootLabel: "demo",
+    capabilities: { actions: true, usage: true, mode: "http", role: "viewer", scopes: { sessions: false } },
+    detail: detailFixture({ status: "ready" })
+  });
+  assert.match(html, /写操作未启用/);
+  assert.ok(!html.includes("data-session-start"));
+  assert.ok(!html.includes("data-session-plan-editor"));
+  assert.ok(!html.includes("data-session-command"));
+  assert.ok(!html.includes("data-session-resolve-precondition"));
+});
+
+test("workbench: 四种能力 profile × 状态均无非法按钮且内联脚本可解析", () => {
+  for (const engine of ["native", "ios-llm", "proxy", "mystery"]) {
+    for (const status of ["ready", "running", "completed"]) {
+      const html = renderSessionWorkbench({
+        rootPath: "/tmp/demo",
+        rootLabel: "demo",
+        detail: detailFixture({
+          status,
+          capabilities: capabilitiesForEngine(engine, "p0"),
+          platform: engine === "ios-llm" ? "ios" : "android"
+        })
+      });
+      assertNoIllegalStepControls(html);
+      const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(
+        (match) => match[1]
+      );
+      for (const code of scripts) {
+        assert.doesNotThrow(
+          () => new Function(code),
+          `${engine}/${status}: 内联脚本语法错误`
+        );
+      }
+    }
+  }
+});
+
+test("workbench: 会话列表渲染状态与截断说明", async () => {
+  const detail = detailFixture({ status: "completed" });
+  const harness = await makeHarness(detail);
+  writeSessionSnapshot(harness.projectDir, "s-list", "completed");
+  const list = await handlePanelRequest(
+    new URL(`http://x/panel?project=${encodeURIComponent(harness.projectDir)}&section=sessions`),
+    harness.deps
+  );
+  assert.equal(list.status, 200);
+  assert.match(list.body, /引导会话/);
+  assert.match(list.body, /s-list/);
+  assert.match(list.body, /已完成/);
+  assert.match(list.body, /失败/);
+  assert.equal((list.body.match(/<h1[ >]/g) ?? []).length, 1);
+});

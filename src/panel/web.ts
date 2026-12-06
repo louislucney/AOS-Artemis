@@ -113,7 +113,10 @@ import {
   type SessionFailure
 } from "./sessions.js";
 import type { SessionExport, SessionService } from "../figma/session-service.js";
-import type { TestPlan } from "../figma/test-plan.js";
+import {
+  renderSessionListPage,
+  renderSessionWorkbench
+} from "../console/session-page.js";
 
 /** 总览面板 Web 处理（overview-panel T3/T4，DESIGN §13.97/§13.98）：
  * 服务端渲染 HTML（内联 CSS、零依赖）+ 同源 JSON；只读、默认 loopback；
@@ -4419,290 +4422,6 @@ function renderBatchPage(view: { rootPath: string; hostId: string | null; detail
   );
 }
 
-function sessionStatusLabel(status: string): string {
-  const labels: Record<string, string> = {
-    planning: "规划中",
-    ready: "就绪",
-    "needs-input": "待补充",
-    running: "执行中",
-    paused: "已暂停",
-    completed: "已完成",
-    cancelled: "已取消",
-    error: "错误"
-  };
-  return labels[status] ?? status;
-}
-
-function sessionStopLabel(stop: string): string {
-  const labels: Record<string, string> = {
-    "case-boundary": "完成后停止",
-    "current-case": "停止当前用例",
-    step: "停止当前步骤",
-    none: "不支持停止"
-  };
-  return labels[stop] ?? stop;
-}
-
-function observationLabel(observation: string): string {
-  const labels: Record<string, string> = { step: "逐步", case: "按用例", offline: "离线" };
-  return labels[observation] ?? observation;
-}
-
-function stepControlLabel(control: string): string {
-  const labels: Record<string, string> = {
-    full: "完整",
-    partial: "部分",
-    case: "按用例",
-    none: "不支持"
-  };
-  return labels[control] ?? control;
-}
-
-function yesNo(value: boolean): string {
-  return value ? "支持" : "不支持";
-}
-
-function planStepText(step: TestPlan["steps"][number]): string {
-  switch (step.kind) {
-    case "launch":
-      return `启动 ${step.app}（${step.reset}）`;
-    case "action":
-      return step.action.instruction;
-    case "assert":
-      return `断言 ${JSON.stringify(step.expectation)}（${step.severity}）`;
-    case "wait":
-      return `等待${step.condition.timeoutMs === undefined ? "" : ` ${String(step.condition.timeoutMs)}ms`}`;
-    case "manual":
-      return step.instruction;
-  }
-}
-
-function sessionLossText(warnings: readonly string[], lossCodes: readonly string[]): string {
-  if (lossCodes.length === 0 && warnings.length === 0) {
-    return '<p class="empty">无损失与警告</p>';
-  }
-  return [
-    lossCodes.length === 0
-      ? ""
-      : `<p>损失代码：${lossCodes.map((code) => `<code>${escapeHtml(code)}</code>`).join("、")}</p>`,
-    warnings.length === 0
-      ? ""
-      : `<ul>${warnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join("")}</ul>`
-  ]
-    .filter((part) => part !== "")
-    .join("\n");
-}
-
-function renderSessionsPage(view: Extract<PanelView, { kind: "sessions" }>): string {
-  const hostSuffix = view.hostId ? `&host=${encodeURIComponent(view.hostId)}` : "";
-  const base = `/panel?project=${encodeURIComponent(view.rootPath)}${hostSuffix}`;
-  const rows = view.sessions.map((session) => [
-    `<a href="${escapeHtml(`${base}&section=session&id=${encodeURIComponent(session.id)}`)}">${escapeHtml(session.id)}</a>`,
-    escapeHtml(sessionStatusLabel(session.status)),
-    escapeHtml(`${session.platform} / ${session.deviceSerial}`),
-    escapeHtml(`r${String(session.planRevision)}`),
-    escapeHtml(String(session.attemptCount)),
-    escapeHtml(session.result?.verdict ?? "—"),
-    escapeHtml(session.startedAt ?? "—"),
-    escapeHtml(session.finishedAt ?? "—")
-  ]);
-  const truncationNote = view.truncated
-    ? `<p class="muted">仅显示最近 ${String(
-        view.sessions.length
-      )} 个会话（共 ${String(view.total)} 个）；完整审计请用会话快照/服务接口。</p>`
-    : "";
-  return page(
-    "引导会话",
-    [
-      "<header>",
-      `<h1>引导会话</h1>`,
-      `<p class="muted">项目 <code>${escapeHtml(view.rootLabel)}</code> · 共 ${String(view.total)} 个会话。</p>`,
-      truncationNote,
-      "</header>",
-      cCard({
-        title: "会话列表",
-        subtitle: "按最近更新排序；会话计划、能力与 Triage 在详情页。",
-        body:
-          view.sessions.length === 0
-            ? cEmpty({
-                title: "暂无引导会话",
-                body: "用 POST /panel/api/sessions 创建 create 动作后，会话会出现在这里。"
-              })
-            : cTable({
-                columns: ["会话", "状态", "平台 / 设备", "计划", "尝试", "结论", "开始", "结束"],
-                rows,
-                caption: "引导会话列表",
-                empty: "暂无引导会话"
-              })
-      })
-    ].join("\n")
-  );
-}
-
-function renderSessionPage(view: Extract<PanelView, { kind: "session" }>): string {
-  const detail = view.detail;
-  const session = detail.session;
-  const hostSuffix = view.hostId ? `&host=${encodeURIComponent(view.hostId)}` : "";
-  const listHref = `/panel?project=${encodeURIComponent(view.rootPath)}&section=sessions${hostSuffix}`;
-  const warnings = Array.isArray(detail.warnings) ? detail.warnings : [];
-  const lossCodes = sessionLossCodes(warnings);
-  const precondition = sessionPreconditions(detail.events);
-  const capabilities = detail.capabilities;
-  const planRows =
-    detail.plan === null
-      ? []
-      : detail.plan.steps.map((step) => [
-          escapeHtml(step.id),
-          escapeHtml(step.kind),
-          escapeHtml(planStepText(step)),
-          escapeHtml((step.dependsOn ?? []).join(", ") || "—")
-        ]);
-  const attemptRows = detail.attempts.map((attempt) => [
-    escapeHtml(attempt.attemptId),
-    escapeHtml(attempt.kind),
-    escapeHtml(sessionStatusLabel(attempt.status)),
-    escapeHtml(attempt.verdict),
-    escapeHtml(`${String(attempt.assertionFailures.hard)}/${String(attempt.assertionFailures.soft)}`),
-    escapeHtml(attempt.startedAt),
-    escapeHtml(attempt.finishedAt),
-    escapeHtml(attempt.reason ?? "—")
-  ]);
-  const eventRows = detail.events
-    .slice(-50)
-    .reverse()
-    .map((event) => [
-      escapeHtml(event.at),
-      escapeHtml(event.type),
-      escapeHtml(event.attemptId ?? "—")
-    ]);
-  const triage = detail.triage ?? null;
-  const triageBody =
-    triage === null
-      ? '<p class="empty">暂无 Triage</p>'
-      : [
-          `<p><strong>${escapeHtml(triage.summary)}</strong></p>`,
-          `<p>${escapeHtml(triage.reason)}</p>`,
-          triage.notes.length === 0
-            ? ""
-            : `<ul>${triage.notes.map((note) => `<li>${escapeHtml(note)}</li>`).join("")}</ul>`,
-          triage.nextSteps.length === 0
-            ? ""
-            : `<p>下一步：${triage.nextSteps
-                .map(
-                  (step) =>
-                    `${escapeHtml(step.label)}${step.available ? "" : "（不可用）"}`
-                )
-                .join("、")}</p>`,
-          triage.evidence.length === 0
-            ? ""
-            : `<ul>${triage.evidence
-                .map(
-                  (link) =>
-                    `<li>${escapeHtml(link.kind)} · ${escapeHtml(link.label)}${
-                      link.path === undefined ? "" : `（<code>${escapeHtml(link.path)}</code>）`
-                    }</li>`
-                )
-                .join("")}</ul>`
-        ]
-          .filter((part) => part !== "")
-          .join("\n");
-  return page(
-    `引导会话 ${session.id}`,
-    [
-      "<header>",
-      `<h1>引导会话 <code>${escapeHtml(session.id)}</code></h1>`,
-      `<p><a href="${escapeHtml(listHref)}">← 返回会话列表</a></p>`,
-      `<p class="muted">${escapeHtml(sessionStatusLabel(session.status))} · ${escapeHtml(
-        session.platform
-      )} / ${escapeHtml(session.deviceSerial)} · 计划 <code>${escapeHtml(
-        session.planId
-      )}</code> r${String(session.planRevision)} · 项目 ${escapeHtml(view.rootLabel)}</p>`,
-      "</header>",
-      `<div class="c-stats">`,
-      cStat({ label: "状态", value: sessionStatusLabel(session.status) }),
-      cStat({ label: "停止能力", value: sessionStopLabel(capabilities.stop) }),
-      cStat({ label: "观察方式", value: observationLabel(capabilities.observation) }),
-      cStat({ label: "尝试", value: String(detail.attempts.length) }),
-      "</div>",
-      cCard({
-        title: "执行能力",
-        body: cTable({
-          columns: ["能力", "值"],
-          rowsText: [
-            ["观察", observationLabel(capabilities.observation)],
-            ["步骤控制", stepControlLabel(capabilities.stepControl)],
-            ["暂停", yesNo(capabilities.pause)],
-            ["继续", yesNo(capabilities.resume)],
-            ["停止", sessionStopLabel(capabilities.stop)],
-            ["重试步骤", yesNo(capabilities.retryStep)],
-            ["重试用例", yesNo(capabilities.retryCase)],
-            ["接管", yesNo(capabilities.takeover)],
-            ["续跑起点", capabilities.resumeFrom]
-          ],
-          caption: "执行能力"
-        })
-      }),
-      cCard({ title: "损失与警告", body: sessionLossText(warnings, lossCodes) }),
-      cCard({
-        title: "前置条件",
-        body:
-          precondition === null
-            ? '<p class="empty">尚未求值</p>'
-            : [
-                `<p>状态：<strong>${escapeHtml(precondition.status)}</strong> · 求值时间 ${escapeHtml(
-                  precondition.at
-                )}</p>`,
-                precondition.issues === null
-                  ? ""
-                  : `<pre class="c-pre">${escapeHtml(
-                      JSON.stringify(precondition.issues, null, 2)
-                    )}</pre>`
-              ]
-                .filter((part) => part !== "")
-                .join("\n")
-      }),
-      detail.plan === null
-        ? cCard({ title: "计划", body: '<p class="empty">暂无计划</p>' })
-        : cCard({
-            title: `计划 r${String(detail.plan.revision)}`,
-            subtitle: detail.plan.source.taskDesc ?? detail.plan.source.intent,
-            body:
-              planRows.length === 0
-                ? '<p class="empty">计划无步骤</p>'
-                : cTable({
-                    columns: ["步骤", "类型", "内容", "依赖"],
-                    rows: planRows,
-                    caption: "计划步骤"
-                  })
-          }),
-      cCard({
-        title: "尝试",
-        body:
-          attemptRows.length === 0
-            ? '<p class="empty">尚未执行</p>'
-            : cTable({
-                columns: ["Attempt", "类型", "状态", "结论", "硬/软", "开始", "结束", "原因"],
-                rows: attemptRows,
-                caption: "执行尝试"
-              })
-      }),
-      cCard({
-        title: "事件",
-        subtitle: "最近 50 条；payload 不在面板回显。",
-        body:
-          eventRows.length === 0
-            ? '<p class="empty">暂无事件</p>'
-            : cTable({
-                columns: ["时间", "类型", "Attempt"],
-                rows: eventRows,
-                caption: "会话事件"
-              })
-      }),
-      cCard({ title: "Triage", body: triageBody })
-    ].join("\n")
-  );
-}
-
 function page(title: string, bodyParts: string, refreshSeconds?: number): string {
   return renderConsoleShell({
     title,
@@ -5014,10 +4733,26 @@ function renderPanelHtml(
     });
   }
   if (view.kind === "sessions") {
-    return renderSessionsPage(view);
+    return renderSessionListPage({
+      rootPath: view.rootPath,
+      rootLabel: view.rootLabel,
+      hostId: view.hostId,
+      sessions: view.sessions,
+      total: view.total,
+      truncated: view.truncated,
+      capabilities: deps.capabilities,
+      storeHealth: currentShell.storeHealth
+    });
   }
   if (view.kind === "session") {
-    return renderSessionPage(view);
+    return renderSessionWorkbench({
+      rootPath: view.rootPath,
+      rootLabel: view.rootLabel,
+      hostId: view.hostId,
+      detail: view.detail,
+      capabilities: deps.capabilities,
+      storeHealth: currentShell.storeHealth
+    });
   }
   if (view.kind === "create") {
     return renderCreateTestPage({
