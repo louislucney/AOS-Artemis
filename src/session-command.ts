@@ -52,11 +52,17 @@ const ACTION_FLAGS: Record<SessionAction, readonly string[]> = {
   export: ["id", "out", "project", "json"]
 };
 
+const BOOLEAN_FLAGS = new Set(["json", "strict-soft-assertions"]);
+
 class SessionUsageError extends Error {}
 
 function parseFlags(argv: string[]): ParsedFlags {
   const positional: string[] = [];
   const flags = new Map<string, string | true>();
+  const setFlag = (key: string, value: string | true): void => {
+    if (flags.has(key)) usageError(`重复参数 --${key}`);
+    flags.set(key, value);
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]!;
     if (!arg.startsWith("--")) {
@@ -65,16 +71,30 @@ function parseFlags(argv: string[]): ParsedFlags {
     }
     const eq = arg.indexOf("=");
     if (eq >= 0) {
-      flags.set(arg.slice(2, eq), arg.slice(eq + 1));
+      const key = arg.slice(2, eq);
+      const raw = arg.slice(eq + 1);
+      if (BOOLEAN_FLAGS.has(key)) {
+        if (raw !== "true" && raw !== "false") {
+          usageError(`--${key} 只接受 true|false（或裸旗标）`);
+        }
+        setFlag(key, raw);
+        continue;
+      }
+      if (raw === "") usageError(`--${key} 需要非空值`);
+      setFlag(key, raw);
       continue;
     }
     const key = arg.slice(2);
+    if (BOOLEAN_FLAGS.has(key)) {
+      setFlag(key, true);
+      continue;
+    }
     const next = argv[index + 1];
     if (next !== undefined && !next.startsWith("--")) {
-      flags.set(key, next);
+      setFlag(key, next);
       index += 1;
     } else {
-      flags.set(key, true);
+      setFlag(key, true);
     }
   }
   return {
@@ -133,16 +153,18 @@ export function printSessionUsage(log: (line: string) => void = (line) => consol
                     [--engine auto|native|proxy] [--project <dir>] [--json]
   mobile-testing-mcp session run --id <id> [--strict-soft-assertions]
                     [--accept-risk insufficient-disk,unavailable]
-                    [--accept-loss <codes>] [--json]
+                    [--accept-loss <codes>] [--command-id <uuid>] [--json]
   mobile-testing-mcp session control --id <id> --kind stop|retry-case --command-id <uuid> [--json]
   mobile-testing-mcp session show --id <id> [--json]
-  mobile-testing-mcp session export --id <id> --out <file>
+  mobile-testing-mcp session export --id <id> --out <file> [--json]
   mobile-testing-mcp session help
 
 说明:
-  P0 仅在本机执行：设备需已授权并连接本机（Android adb / iOS 模拟器或真机）。
+  P0 仅在本机执行：设备需已授权并连接本机（Android adb / iOS 模拟器或真机）；
+  所有命令支持 --project <dir>。--json/--strict-soft-assertions 只接受裸旗标或 =true|false。
   create 用已生成用例（--tests + --case）或测试目标（--goal，需可用 LLM）建立计划；
-  run 启动后等待终态；control 只开放 stop 与 retry-case（retry-case 同样等待本次终态）。
+  run 启动后等待终态；control 只开放 stop 与 retry-case（retry-case 同样等待本次终态，
+  并沿用上次 run 的接受记录；新风险/损失请到面板/工作台或新建会话处理）。
   不提供交互式编辑、局部重生成、接管、暂停或单步控制；跨机执行走 suite runner。
   软断言默认只产生警告（exit 0）；--strict-soft-assertions 将软失败升级为 exit 1。
   设计能力损失与宿主风险必须显式接受：--accept-loss / --accept-risk。
@@ -308,16 +330,38 @@ function emitControl(
 
 const ACCEPTABLE_HOST_RISKS = new Set(["insufficient-disk", "unavailable"]);
 
-function failureHint(message: string): string | null {
+interface FailureHintContext {
+  action: SessionAction;
+  controlKind: string | null;
+}
+
+function retryCaseContext(context: FailureHintContext): boolean {
+  return context.action === "control" && context.controlKind === "retry-case";
+}
+
+function failureHint(message: string, context: FailureHintContext): string | null {
   const base = message.split(":")[0]?.trim() ?? "";
   const rest = message.slice(message.indexOf(":") + 1).trim();
+  const retryCase = retryCaseContext(context);
   switch (base) {
     case "accepted-loss-required":
+      if (retryCase) {
+        return `重跑沿用上次 run 的接受记录；本次出现未接受的设计能力损失（${rest}）。CLI control 不接受接受参数；请到面板/工作台处理，或新建会话并显式接受。`;
+      }
       return `需要显式接受设计能力损失：--accept-loss ${rest}`;
     case "host-preflight-blocked": {
       const codes = rest.split(",").map((code) => code.trim()).filter(Boolean);
       const acceptable = codes.filter((code) => ACCEPTABLE_HOST_RISKS.has(code));
       const hard = codes.filter((code) => !ACCEPTABLE_HOST_RISKS.has(code));
+      if (retryCase) {
+        const detail =
+          acceptable.length === 0
+            ? `宿主硬失败：${codes.join(",")}`
+            : `未接受的宿主风险：${acceptable.join(",")}${
+                hard.length === 0 ? "" : `；其余硬阻断：${hard.join(",")}`
+              }`;
+        return `重跑沿用上次 run 的接受记录；本次出现${detail}。CLI control 不接受接受参数；请到面板/工作台处理，或新建会话。`;
+      }
       if (acceptable.length === 0) {
         return `宿主门禁硬失败：${codes.join(",")}（不能通过 --accept-risk 绕过）`;
       }
@@ -491,9 +535,8 @@ export async function runSessionCommand(
     throw error;
   }
   if (invocation === null) {
-    const action = parseFlags(argv).positional[0];
     printSessionUsage(io.log);
-    return action ? 0 : 2;
+    return argv[0] === "help" ? 0 : 2;
   }
 
   let bundle: CliRuntimeBundle | null = null;
@@ -508,7 +551,10 @@ export async function runSessionCommand(
   } catch (error) {
     const message = errorMessage(error);
     io.errorLog(`会话命令失败：${message}`);
-    const hint = failureHint(message);
+    const hint = failureHint(message, {
+      action: invocation.action,
+      controlKind: invocation.action === "control" ? invocation.flags.get("kind") : null
+    });
     if (hint !== null) io.errorLog(hint);
     return 2;
   } finally {

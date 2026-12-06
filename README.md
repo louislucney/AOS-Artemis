@@ -283,19 +283,21 @@ node dist/cli.js session create --tests .artemis/design/tests.json --case <caseI
 node dist/cli.js session create --goal "登录后查看订单" --device emulator-5554 --json
 
 node dist/cli.js session run --id <id> [--strict-soft-assertions] \
-  [--accept-risk insufficient-disk,unavailable] [--accept-loss <codes>] [--json]
+  [--accept-risk insufficient-disk,unavailable] [--accept-loss <codes>] \
+  [--command-id <uuid>] [--json]
 node dist/cli.js session control --id <id> --kind stop|retry-case --command-id <uuid> [--json]
 node dist/cli.js session show --id <id> [--json]
-node dist/cli.js session export --id <id> --out <file>
+node dist/cli.js session export --id <id> --out <file> [--json]
 ```
 
-- 平台由 `--device` 自动判定（iOS 模拟器 UDID / 真机 UDID → iOS，其余 → Android）；设备须已授权并连接本机。
-- `--goal` 不能与 `--tests/--case` 同用；`needs-input`（人工前置未确认）时 CLI 不提供确认入口，请在面板/工作台处理后重新 `run`。
-- `run` 缺省等待本次执行终态；`--strict-soft-assertions` 把软断言失败升级为门禁失败。`--accept-risk` 只接受宿主风险 code（`insufficient-disk`/`unavailable`），`--accept-loss` 接受设计能力损失 code（执行错误会列出缺失 code）；未显式接受即 exit 2。
-- `control` 只开放 `stop` 与 `retry-case`，`retry-case` 同样等待本次终态；没有暂停、单步、接管、交互式编辑或局部重生成。
-- 退出码：`0` 通过或仅默认软警告；`1` 测试失败、`unverified` 或严格软门禁失败；`2` 用法错误、前置/宿主/能力损失未接受、执行错误（会话 `error`）。
-- 会话持久化在 `.artemis/design/sessions/`；`show`/`export` 读取同一快照，`export` 写 schemaVersion 1 JSON（session/plan/attempts/events/triage）。`--json` 与文本同源，密钥不输出。
-- 范围边界：P0 仅本机单进程/单设备；不支持跨机下发、设备接管、UI 操作或步骤级控制。跨机回归用 `suite runner`/`suite task`，计划编辑用面板工作台。
+- 所有命令都支持 `--project <dir>`；`--tests` 相对项目根解析。平台由 `--device` 自动判定（iOS 模拟器 UDID / 真机 UDID → iOS，其余 → Android）；设备须已授权并连接本机。
+- `--goal` 不能与 `--tests/--case` 同用；`needs-input`（人工前置未确认）创建成功但 `run` 会 exit 2，CLI 不提供确认入口，请在面板/工作台处理后重新 `run`。
+- 布尔旗标（`--json`、`--strict-soft-assertions`）只接受裸旗标或 `=true|false`，不会吞下一个 token；多余位置参数、重复参数与非法布尔值均 exit 2。
+- `run` 缺省等待本次执行终态；`--strict-soft-assertions` 把软断言失败升级为门禁失败；`--command-id` 可选（缺省生成 UUID，便于幂等重试）。`--accept-risk` 只接受宿主风险 code（`insufficient-disk`/`unavailable`），`--accept-loss` 接受设计能力损失 code（执行错误会列出缺失 code）；未显式接受即 exit 2。`device-missing` 等硬失败不能通过 `--accept-risk` 绕过。
+- `control` 只开放 `stop` 与 `retry-case`，`retry-case` 同样等待本次终态并沿用上次 `run` 的 `--accept-risk/--accept-loss` 接受记录；本次新出现未接受的风险/损失时，CLI control 不接受这些参数，请到面板/工作台处理或新建会话。没有暂停、单步、接管、交互式编辑或局部重生成。
+- 退出码（`run` 与 `control retry-case` 同口径）：`0` 通过或仅默认软警告；`1` 测试失败、`unverified`、`cancelled`（主动停止/未完成）或严格软门禁失败；`2` 用法错误、前置/宿主/能力损失未接受、执行错误（会话 `error`）。`create` 成功（含 `needs-input`）为 0。历史 gate 不洗绿：重跑后仍可能因首次 attempt 的 gate fail 返回 1。
+- 会话持久化在 `.artemis/design/sessions/`；`show`/`export` 读取同一快照，`export` 写 schemaVersion 1 JSON（session/plan/attempts/events/triage）；`export --json` 额外把导出元数据写 stdout。`--json` 与文本同源，密钥不输出。
+- proxy 引擎只在用例边界观察（case-only）：执行中不提供步骤级实时观测/控制，步骤与证据在结束后读取 trace；native/iOS LLM 才逐步回传。范围边界：P0 仅本机单进程/单设备；不支持跨机下发、设备接管、UI 操作或步骤级控制。跨机回归用 `suite runner`/`suite task`，计划编辑用面板工作台。
 
 ### 多项目总览面板（overview-panel）
 

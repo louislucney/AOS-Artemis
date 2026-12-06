@@ -151,6 +151,34 @@ async function createProxy(service, id, overrides = {}) {
   });
 }
 
+function snapshotStub(overrides = {}) {
+  return {
+    id: "s-testcase",
+    sessionGroupId: "group-testcase",
+    projectId: "project-testcase",
+    taskId: null,
+    status: "ready",
+    intent: { goal: "登录", platforms: ["ios"] },
+    planId: "plan-testcase",
+    planRevision: 1,
+    platform: "ios",
+    deviceSerial: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    startedAt: null,
+    finishedAt: null,
+    result: null,
+    plan: {
+      id: "plan-testcase",
+      revision: 1,
+      source: { intent: "登录" },
+      steps: []
+    },
+    attempts: [],
+    events: [],
+    warnings: [],
+    ...overrides
+  };
+}
+
 test("session CLI: create/run/show/export 复用 SessionService，软警告默认 0 严格 1", async (t) => {
   const { root, service, deps } = makeService(t, {
     ids: ["s-created"]
@@ -412,4 +440,273 @@ test("session CLI: buildRuntime 收到 --project 并在 finally dispose", async 
   assert.equal(code, 0, io.text());
   assert.equal(lastJson(io).session.id, "s-project");
   assert.deepEqual(calls, [root, "dispose"]);
+});
+
+test("session CLI: 布尔旗标不吞后续 token；重复/非法值在构建 runtime/service 前 exit 2", async () => {
+  const invalid = [
+    ["run", "--id", "s1", "--json", "stray"],
+    ["run", "--id", "s1", "--strict-soft-assertions", "typo"],
+    ["run", "--id", "s1", "--json=maybe"],
+    ["run", "--id", "s1", "--json="],
+    ["run", "--id", "s1", "--json", "--json"],
+    ["run", "--id", "s1", "--id", "s2"],
+    ["show", "--id", "s1", "--json", "extra"],
+    ["show", "--id", "s1", "--id", "s2"]
+  ];
+
+  let builds = 0;
+  for (const argv of invalid) {
+    const io = makeIo();
+    const code = await runSessionCommand(argv, io, {
+      buildRuntime: async () => {
+        builds += 1;
+        throw new Error("must not build runtime");
+      }
+    });
+    assert.equal(code, 2, `${argv.join(" ")}\n${io.text()}`);
+  }
+  assert.equal(builds, 0, "校验失败不得构建 runtime");
+
+  let starts = 0;
+  const service = {
+    start: async () => {
+      starts += 1;
+    }
+  };
+  for (const argv of invalid) {
+    const io = makeIo();
+    const code = await runSessionCommand(argv, io, { service });
+    assert.equal(code, 2, `${argv.join(" ")}\n${io.text()}`);
+  }
+  assert.equal(starts, 0, "校验失败不得调用 start");
+});
+
+test("session CLI: create --tests 相对项目根解析，iOS serial 推断平台", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aos-session-cli-create-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const captured = [];
+  const service = {
+    createSession: async (input) => {
+      captured.push(input);
+      return snapshotStub({ platform: input.platform, deviceSerial: input.deviceSerial });
+    }
+  };
+  const io = makeIo();
+  const code = await runSessionCommand(
+    [
+      "create",
+      "--tests",
+      ".artemis/design/tests.json",
+      "--case",
+      "case-1",
+      "--device",
+      "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+      "--engine",
+      "native",
+      "--project",
+      root,
+      "--json"
+    ],
+    io,
+    { service }
+  );
+  assert.equal(code, 0, io.text());
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].testsPath, path.join(root, ".artemis", "design", "tests.json"));
+  assert.equal(captured[0].caseId, "case-1");
+  assert.equal(captured[0].platform, "ios");
+  assert.equal(captured[0].deviceSerial, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+  assert.equal(captured[0].engine, "native");
+});
+
+test("session CLI: run 退出码分支 needs-input/unverified/cancelled/error", async (t) => {
+  const needs = makeService(t, { ids: ["s-needs"] });
+  await needs.service.createSession({
+    id: "s-needs",
+    plan: {
+      id: "plan-manual",
+      revision: 1,
+      source: { intent: "验证" },
+      steps: [{ id: "s1", kind: "manual", instruction: "先完成短信验证" }]
+    },
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy"
+  });
+  const needsIo = makeIo();
+  assert.equal(
+    await runSessionCommand(["run", "--id", "s-needs", "--json"], needsIo, needs.deps),
+    2,
+    needsIo.text()
+  );
+  assert.match(needsIo.text(), /precondition-unmet/);
+
+  const unverified = makeService(t, {
+    ids: ["s-unverified"],
+    options: {
+      runTests: async (request) =>
+        makeReport(request, {
+          executionVerdict: "unverified",
+          assertionFailures: { hard: 0, soft: 0 }
+        })
+    }
+  });
+  await createProxy(unverified.service, "s-unverified");
+  const unverifiedIo = makeIo();
+  assert.equal(
+    await runSessionCommand(
+      ["run", "--id", "s-unverified", "--json"],
+      unverifiedIo,
+      unverified.deps
+    ),
+    1,
+    unverifiedIo.text()
+  );
+  assert.equal(lastJson(unverifiedIo).session.result.verdict, "unverified");
+
+  let releaseCancel;
+  const cancelGate = new Promise((resolve) => {
+    releaseCancel = resolve;
+  });
+  let cancelStarted;
+  const cancelStartedGate = new Promise((resolve) => {
+    cancelStarted = resolve;
+  });
+  const cancelled = makeService(t, {
+    ids: ["s-cancelled"],
+    options: {
+      runTests: async (request) => {
+        cancelStarted();
+        await cancelGate;
+        request.shouldAbort();
+        return makeReport(request, {
+          status: "failed",
+          executionVerdict: "failed",
+          assertionFailures: { hard: 1, soft: 0 }
+        });
+      }
+    }
+  });
+  await createProxy(cancelled.service, "s-cancelled");
+  const cancelledIo = makeIo();
+  const runPromise = runSessionCommand(
+    ["run", "--id", "s-cancelled", "--json"],
+    cancelledIo,
+    cancelled.deps
+  );
+  await cancelStartedGate;
+  try {
+    await cancelled.service.control("s-cancelled", {
+      commandId: "stop-during-run",
+      command: { kind: "stop" }
+    });
+  } finally {
+    releaseCancel();
+  }
+  assert.equal(await runPromise, 1, cancelledIo.text());
+  assert.equal(lastJson(cancelledIo).session.status, "cancelled");
+
+  const errored = makeService(t, {
+    ids: ["s-error"],
+    options: {
+      runTests: async () => {
+        throw new Error("runner exploded");
+      }
+    }
+  });
+  await createProxy(errored.service, "s-error");
+  const erroredIo = makeIo();
+  assert.equal(
+    await runSessionCommand(["run", "--id", "s-error", "--json"], erroredIo, errored.deps),
+    2,
+    erroredIo.text()
+  );
+  assert.equal(lastJson(erroredIo).session.status, "error");
+});
+
+test("session CLI: control retry-case 的新风险提示不推荐 run 专用接受参数", async (t) => {
+  let hostState = "ok";
+  const first = makeService(t, {
+    ids: ["s-retry-risk"],
+    options: {
+      hostChecks: async () =>
+        hostState === "ok"
+          ? { checks: [], devicePresent: true }
+          : {
+              checks: [
+                { ok: false, reason: "insufficient-disk", message: "执行机磁盘不足" }
+              ],
+              devicePresent: true
+            }
+    }
+  });
+  await createProxy(first.service, "s-retry-risk");
+  const io = makeIo();
+  assert.equal(
+    await runSessionCommand(["run", "--id", "s-retry-risk"], io, first.deps),
+    0,
+    io.text()
+  );
+  hostState = "risk";
+  assert.equal(
+    await runSessionCommand(
+      [
+        "control",
+        "--id",
+        "s-retry-risk",
+        "--kind",
+        "retry-case",
+        "--command-id",
+        "retry-risk-1"
+      ],
+      io,
+      first.deps
+    ),
+    2,
+    io.text()
+  );
+  assert.match(io.text(), /沿用上次/);
+  assert.match(io.text(), /面板|新建会话/);
+  assert.equal(io.text().includes("--accept-risk"), false);
+  assert.equal(io.text().includes("--accept-loss"), false);
+
+  const lossIo = makeIo();
+  const lossService = {
+    control: async () => {
+      throw new Error("accepted-loss-required:new-loss");
+    }
+  };
+  assert.equal(
+    await runSessionCommand(
+      ["control", "--id", "s", "--kind", "retry-case", "--command-id", "retry-loss-1"],
+      lossIo,
+      { service: lossService }
+    ),
+    2
+  );
+  assert.match(lossIo.text(), /沿用上次/);
+  assert.match(lossIo.text(), /面板|新建会话/);
+  assert.equal(lossIo.text().includes("--accept-loss"), false);
+});
+
+test("session CLI: device-missing 不能通过 --accept-risk 绕过", async (t) => {
+  const { service, deps } = makeService(t, {
+    ids: ["s-missing"],
+    options: {
+      hostChecks: async () => ({ checks: [], devicePresent: false })
+    }
+  });
+  await createProxy(service, "s-missing");
+  const io = makeIo();
+  assert.equal(
+    await runSessionCommand(
+      ["run", "--id", "s-missing", "--accept-risk", "device-missing", "--json"],
+      io,
+      deps
+    ),
+    2,
+    io.text()
+  );
+  assert.match(io.text(), /host-preflight-blocked:device-missing/);
+  assert.match(io.text(), /不能通过 --accept-risk 绕过/);
 });
