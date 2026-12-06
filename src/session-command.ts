@@ -561,8 +561,8 @@ export async function runSessionCommand(
     if (bundle !== null) {
       try {
         await bundle.dispose();
-      } catch {
-        /* best effort */
+      } catch (error) {
+        io.errorLog(`会话运行时释放失败：${errorMessage(error)}`);
       }
     }
   }
