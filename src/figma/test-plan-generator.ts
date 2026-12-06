@@ -251,7 +251,7 @@ export function planFromGeneratedCase(
         dependsOn: [actionId],
         kind: "assert",
         expectation: action.expect,
-        severity: "hard"
+        severity: action.expect.severity ?? "hard"
       });
     }
   }

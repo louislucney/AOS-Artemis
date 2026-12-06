@@ -139,6 +139,23 @@ test("TestPlan: 重复 id、前向依赖、环、缺失引用、非法 recovery�
   );
 });
 
+test("TestPlan: assert expectation 接受可选 severity 且与步骤 severity 独立", () => {
+  const plan = createTestPlan({
+    id: "p1",
+    source: { intent: "登录" },
+    steps: [
+      {
+        id: "s1",
+        kind: "assert",
+        expectation: { screen: "首页", severity: "soft" },
+        severity: "soft"
+      }
+    ]
+  });
+  assert.equal(plan.steps[0].severity, "soft");
+  assert.equal(plan.steps[0].expectation.severity, "soft");
+});
+
 test("TestPlan: 五种步骤、groupId 与引用之前步骤可通过", () => {
   const plan = testPlanSchema.parse(
     planInput(

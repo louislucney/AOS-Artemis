@@ -111,6 +111,51 @@ test("structured actions: 非法 stepIndex/target/action/重复显式报错", ()
   assert.ok(validation.errors.some((error) => error.includes("type 缺少有效 input")));
 });
 
+test("structured actions: expect.severity 原样保留，缺省不伪造", () => {
+  const validation = validateStructuredActions(
+    [
+      {
+        stepIndex: 0,
+        action: "tap",
+        target: { kind: "resource-id", value: "a" },
+        expect: { hints: ["首页"], severity: "soft" }
+      },
+      {
+        stepIndex: 1,
+        action: "tap",
+        target: { kind: "resource-id", value: "b" },
+        expect: { hints: ["首页"], severity: "hard" }
+      },
+      {
+        stepIndex: 2,
+        action: "tap",
+        target: { kind: "resource-id", value: "c" },
+        expect: { hints: ["首页"] }
+      },
+      {
+        stepIndex: 3,
+        action: "tap",
+        target: { kind: "resource-id", value: "d" },
+        expect: { hints: ["首页"], severity: "unknown" }
+      }
+    ],
+    4
+  );
+  assert.deepEqual(validation.errors, []);
+  assert.equal(validation.actions[0].expect.severity, "soft");
+  assert.equal(validation.actions[1].expect.severity, "hard");
+  assert.equal(Object.hasOwn(validation.actions[2].expect, "severity"), false);
+  assert.equal(
+    Object.hasOwn(validation.actions[3].expect, "severity"),
+    false,
+    "未知 severity 不静默升权，由执行侧按 hard 处理"
+  );
+
+  const roundTrip = validateStructuredActions(validation.actions.slice(0, 2), 2);
+  assert.deepEqual(roundTrip.errors, []);
+  assert.deepEqual(roundTrip.actions, validation.actions.slice(0, 2));
+});
+
 test("structured actions: gate 对 native actions 错误给出硬门禁文案", () => {
   const issue = structuredActionGateIssue({
     structuredActions: {

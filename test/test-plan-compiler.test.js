@@ -11,6 +11,7 @@ import {
   compileProxyPlan,
   materializeCompiledCase
 } from "../dist/figma/test-plan-compiler.js";
+import { validateStructuredActions } from "../dist/figma/structured-actions.js";
 import { planFromGeneratedCase } from "../dist/figma/test-plan-generator.js";
 import { applyPlanEdit, createTestPlan } from "../dist/figma/test-plan.js";
 
@@ -226,6 +227,52 @@ test("Plan compiler: 未编辑既有 case 的 actions golden roundtrip 不变（
   assert.deepEqual(compiled.dependencies, []);
   assert.deepEqual(plan, planSnapshot);
   assert.deepEqual(sourceCase, sourceSnapshot);
+});
+
+test("Plan compiler: 源 case 的 soft expect 经 Plan/编译/校验 round-trip 不丢失", () => {
+  const sourceCase = nativeCase({
+    scriptProvenance: { asserts: 1, explores: 0 },
+    actions: [
+      {
+        stepIndex: 0,
+        action: "tap",
+        target: { kind: "text", value: "登录" },
+        expect: { screen: "首页", hints: ["欢迎回来"], severity: "soft" }
+      }
+    ]
+  });
+  const plan = planFromGeneratedCase(sourceCase, { planId: "plan-soft" });
+  const assertStep = plan.steps.find((step) => step.kind === "assert");
+  assert.equal(assertStep.severity, "soft");
+  assert.equal(assertStep.expectation.severity, "soft");
+
+  const compiled = compileNativePlan(plan, {});
+  assert.equal(compiled.ok, true);
+  const compiledAssert = compiled.generatedCase.actions.find(
+    (action) => action.expect !== undefined
+  );
+  assert.equal(compiledAssert.expect.severity, "soft");
+  const validated = validateStructuredActions(
+    compiled.generatedCase.actions,
+    compiled.generatedCase.actions.length
+  );
+  assert.deepEqual(validated.errors, []);
+  assert.equal(
+    validated.actions.find((action) => action.expect !== undefined).expect.severity,
+    "soft"
+  );
+
+  const projected = planFromGeneratedCase(compiled.generatedCase, {
+    planId: "plan-soft-roundtrip"
+  });
+  const projectedAssert = projected.steps.find((step) => step.kind === "assert");
+  assert.equal(projectedAssert.severity, "soft");
+  assert.equal(projectedAssert.expectation.severity, "soft");
+
+  const fast = compileNativePlan(plan, { sourceCase });
+  assert.equal(fast.ok, true);
+  assert.deepEqual(fast.generatedCase.actions, sourceCase.actions);
+  assert.equal(fast.generatedCase.actions[0].expect.severity, "soft");
 });
 
 test("Plan compiler: 非 native/不完整 source 不进入 fast path，显式 native-source-incomplete", () => {

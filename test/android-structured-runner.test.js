@@ -318,6 +318,144 @@ test("keyboard: secretRef 默认先清空并收键盘；text 默认不清空；�
   assert.equal(noHideCalls.some((entry) => entry.action === "hide-keyboard"), false);
 });
 
+test("android structured runner: 软失败按依赖闭包跳过，独立步骤继续", async () => {
+  const nodes = [
+    node("soft", "软失败", "", 10, 10),
+    node("one", "一层", "", 10, 100),
+    node("two", "二层", "", 10, 190),
+    node("independent", "独立步骤", "", 10, 280)
+  ];
+  const result = await runStructuredCase({
+    device: fakeDevice(nodes),
+    sleep: async () => {},
+    dependencies: [
+      { stepIndex: 1, dependsOn: [0] },
+      { stepIndex: 2, dependsOn: [1] }
+    ],
+    actions: [
+      {
+        stepIndex: 0,
+        action: "tap",
+        target: { kind: "resource-id", value: "soft" },
+        expect: { screen: "首页", severity: "soft" }
+      },
+      {
+        stepIndex: 1,
+        action: "tap",
+        target: { kind: "resource-id", value: "one" },
+        expect: { hints: ["一层"] }
+      },
+      {
+        stepIndex: 2,
+        action: "tap",
+        target: { kind: "resource-id", value: "two" },
+        expect: { hints: ["二层"] }
+      },
+      {
+        stepIndex: 3,
+        action: "tap",
+        target: { kind: "resource-id", value: "independent" },
+        expect: { hints: ["独立步骤"] }
+      }
+    ]
+  });
+  assert.equal(result.status, "passed", JSON.stringify(result));
+  assert.equal(result.softFailures, 1);
+  assert.equal(result.hardFailures, 0);
+  assert.deepEqual(result.steps.map((step) => step.status), [
+    "warning",
+    "skipped",
+    "skipped",
+    "passed"
+  ]);
+  assert.equal(result.steps[0].severity, "soft");
+  assert.equal(result.steps[1].dependencySkipped, true);
+  assert.equal(result.steps[1].error, "dependency-skipped:0");
+  assert.equal(result.steps[2].dependencySkipped, true);
+  assert.equal(result.steps[2].error, "dependency-skipped:0");
+});
+
+test("android structured runner: 步骤事件 start→finish、跳过可见且无 secret", async () => {
+  const secret = "eventSecret123";
+  const nodes = [
+    node("soft", "软失败", "", 10, 10),
+    node("dependent", "依赖步骤", "", 10, 100),
+    node("secret", "密钥", "", 10, 190)
+  ];
+  const events = [];
+  const result = await runStructuredCase({
+    device: fakeDevice(nodes, [], { updateId: "secret" }),
+    sleep: async () => {},
+    resolveSecret: () => secret,
+    dependencies: [{ stepIndex: 1, dependsOn: [0] }],
+    onStepEvent: (event) => {
+      events.push(event);
+    },
+    actions: [
+      {
+        stepIndex: 0,
+        action: "tap",
+        target: { kind: "resource-id", value: "soft" },
+        expect: { screen: "首页", severity: "soft" }
+      },
+      {
+        stepIndex: 1,
+        action: "tap",
+        target: { kind: "resource-id", value: "dependent" },
+        expect: { hints: ["依赖步骤"] }
+      },
+      {
+        stepIndex: 2,
+        action: "type",
+        target: { kind: "resource-id", value: "secret" },
+        input: { kind: "secretRef", ref: "pw" },
+        expect: { hints: ["密钥"] }
+      }
+    ]
+  });
+  assert.equal(result.status, "passed", JSON.stringify(result));
+  assert.deepEqual(
+    events.map((event) => `${event.phase}:${event.stepIndex}:${event.action}`),
+    [
+      "start:0:tap",
+      "finish:0:tap",
+      "start:1:tap",
+      "finish:1:tap",
+      "start:2:type",
+      "finish:2:type"
+    ]
+  );
+  assert.deepEqual(
+    events.filter((event) => event.phase === "finish").map((event) => event.status),
+    ["warning", "skipped", "passed"]
+  );
+  assert.equal(JSON.stringify(events).includes(secret), false);
+  assert.equal(events.some((event) => "input" in event || "target" in event), false);
+});
+
+test("android structured runner: 事件回调异常计入 observationErrors 且不改变结果", async () => {
+  const result = await runStructuredCase({
+    device: fakeDevice([node("ok", "通过", "", 10, 10)]),
+    sleep: async () => {},
+    actions: [
+      {
+        stepIndex: 0,
+        action: "tap",
+        target: { kind: "resource-id", value: "ok" },
+        expect: { hints: ["通过"] }
+      }
+    ],
+    onStepEvent: async () => {
+      throw new Error("event-sink-down");
+    }
+  });
+  assert.equal(result.status, "passed", JSON.stringify(result));
+  assert.equal(result.steps[0].status, "passed");
+  assert.equal(result.observationErrors.length, 2);
+  assert.match(result.observationErrors[0], /step 0 start: event-sink-down/);
+  assert.match(result.observationErrors[1], /step 0 finish: event-sink-down/);
+});
+
 test("android structured runner: uiautomator XML 解析 resource-id/class/bounds", async () => {
   const { parseAndroidUiNodes } = await import("../dist/device/android-actions.js");
   const nodes = parseAndroidUiNodes(

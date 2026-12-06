@@ -130,6 +130,33 @@ test("Plan generation: 既有 actions 确定性映射，不调用 LLM，不伪�
   assert.equal(typed.action.structured.action, "type");
 });
 
+test("Plan generation: 既有 soft expect 映射为 soft assert，缺省 hard", () => {
+  const plan = planFromGeneratedCase(
+    nativeCase({
+      actions: [
+        {
+          stepIndex: 0,
+          action: "tap",
+          target: { kind: "text", value: "登录" },
+          expect: { screen: "首页", severity: "soft" }
+        },
+        {
+          stepIndex: 1,
+          action: "tap",
+          target: { kind: "text", value: "首页" },
+          expect: { hints: ["首页"] }
+        }
+      ]
+    }),
+    { planId: "p-soft" }
+  );
+  const asserts = plan.steps.filter((step) => step.kind === "assert");
+  assert.equal(asserts[0].severity, "soft");
+  assert.equal(asserts[0].expectation.severity, "soft");
+  assert.equal(asserts[1].severity, "hard");
+  assert.equal(Object.hasOwn(asserts[1].expectation, "severity"), false);
+});
+
 test("Plan generation: input.text 前后空格与小数 timeout 原样保留", () => {
   const plan = planFromGeneratedCase(nativeCase(), { planId: "p1" });
   const actions = plan.steps.filter((step) => step.kind === "action");

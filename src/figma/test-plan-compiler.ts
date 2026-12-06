@@ -13,13 +13,10 @@ import type {
 import { hasMeaningfulExpect, validateStructuredActions } from "./structured-actions.js";
 import type {
   AssertPlanStep,
-  AssertionSeverity,
   PlanStep,
   TestPlan
 } from "./test-plan.js";
 import { planFromGeneratedCase } from "./test-plan-generator.js";
-
-type CompiledExpect = StructuredActionExpect & { severity?: AssertionSeverity };
 
 type ManualStepIds = ReadonlySet<string> | readonly string[];
 
@@ -137,11 +134,12 @@ function copyExpectation(expect: StructuredActionExpect): StructuredActionExpect
     ...(expect.screen === undefined ? {} : { screen: expect.screen }),
     ...(expect.hints === undefined ? {} : { hints: [...expect.hints] }),
     ...(expect.absent === undefined ? {} : { absent: [...expect.absent] }),
-    ...(expect.timeoutMs === undefined ? {} : { timeoutMs: expect.timeoutMs })
+    ...(expect.timeoutMs === undefined ? {} : { timeoutMs: expect.timeoutMs }),
+    ...(expect.severity === undefined ? {} : { severity: expect.severity })
   };
 }
 
-function assertExpectation(step: AssertPlanStep): CompiledExpect {
+function assertExpectation(step: AssertPlanStep): StructuredActionExpect {
   return {
     ...copyExpectation(step.expectation),
     severity: step.severity
@@ -685,11 +683,7 @@ function flowExpectation(
   if (action.expect === undefined) return { kind: "assert" };
   return {
     kind: "assert",
-    ...copyExpectation(action.expect),
-    ...("severity" in action.expect &&
-    (action.expect as CompiledExpect).severity !== undefined
-      ? { severity: (action.expect as CompiledExpect).severity }
-      : {})
+    ...copyExpectation(action.expect)
   };
 }
 

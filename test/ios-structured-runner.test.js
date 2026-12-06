@@ -234,6 +234,130 @@ test("ios structured runner: secretRef 证据脱敏覆盖逐字分隔回显", as
   assert.ok(evidence.includes("***"));
 });
 
+test("ios structured runner: 软断言失败继续独立步骤并按依赖跳过，硬失败仍停止", async () => {
+  const nodes = [
+    node("soft", "软失败", "", 10, 10),
+    node("dependent", "依赖步骤", "", 10, 100),
+    node("independent", "独立步骤", "", 10, 190)
+  ];
+  const result = await runStructuredIosCase({
+    device: fakeDevice(nodes),
+    sleep: async () => {},
+    dependencies: [{ stepIndex: 1, dependsOn: [0] }],
+    actions: [
+      {
+        stepIndex: 0,
+        action: "tap",
+        target: { kind: "resource-id", value: "soft" },
+        expect: { screen: "首页", severity: "soft" }
+      },
+      {
+        stepIndex: 1,
+        action: "tap",
+        target: { kind: "resource-id", value: "dependent" },
+        expect: { hints: ["依赖步骤"] }
+      },
+      {
+        stepIndex: 2,
+        action: "tap",
+        target: { kind: "resource-id", value: "independent" },
+        expect: { hints: ["独立步骤"] }
+      }
+    ]
+  });
+  assert.equal(result.status, "passed", JSON.stringify(result));
+  assert.equal(result.softFailures, 1);
+  assert.equal(result.hardFailures, 0);
+  assert.deepEqual(result.observationErrors, []);
+  assert.equal(result.error, undefined);
+  assert.deepEqual(result.steps.map((step) => step.status), [
+    "warning",
+    "skipped",
+    "passed"
+  ]);
+  assert.equal(result.steps[0].error, "screen-mismatch:首页");
+  assert.equal(result.steps[0].severity, "soft");
+  assert.equal(result.steps[1].dependencySkipped, true);
+  assert.equal(result.steps[1].error, "dependency-skipped:0");
+
+  const hard = await runStructuredIosCase({
+    device: fakeDevice(nodes),
+    sleep: async () => {},
+    actions: [
+      {
+        stepIndex: 0,
+        action: "tap",
+        target: { kind: "resource-id", value: "soft" },
+        expect: { screen: "首页" }
+      },
+      {
+        stepIndex: 1,
+        action: "tap",
+        target: { kind: "resource-id", value: "independent" },
+        expect: { hints: ["独立步骤"] }
+      }
+    ]
+  });
+  assert.equal(hard.status, "failed");
+  assert.equal(hard.steps.length, 1);
+  assert.equal(hard.hardFailures, 1);
+  assert.equal(hard.softFailures, 0);
+  assert.equal(hard.error, "step 0: screen-mismatch:首页");
+});
+
+test("ios structured runner: 旧 optional 仍按原失败行为；target/secret 错误不软化", async () => {
+  const nodes = [node("field", "字段", "", 10, 10)];
+  const legacy = await runStructuredIosCase({
+    device: fakeDevice(nodes),
+    sleep: async () => {},
+    actions: [
+      {
+        stepIndex: 0,
+        action: "tap",
+        target: { kind: "resource-id", value: "missing" },
+        optional: true
+      }
+    ]
+  });
+  assert.equal(legacy.status, "failed");
+  assert.equal(legacy.softFailures, 0);
+  assert.equal(legacy.hardFailures, 0);
+
+  const softTarget = await runStructuredIosCase({
+    device: fakeDevice(nodes),
+    sleep: async () => {},
+    actions: [
+      {
+        stepIndex: 0,
+        action: "tap",
+        target: { kind: "resource-id", value: "missing" },
+        expect: { hints: ["字段"], severity: "soft" }
+      }
+    ]
+  });
+  assert.equal(softTarget.status, "failed");
+  assert.equal(softTarget.softFailures, 0);
+  assert.match(softTarget.error, /target-not-found/);
+
+  const secret = await runStructuredIosCase({
+    device: fakeDevice(nodes),
+    sleep: async () => {},
+    resolveSecret: () => null,
+    actions: [
+      {
+        stepIndex: 0,
+        action: "type",
+        target: { kind: "resource-id", value: "field" },
+        input: { kind: "secretRef", ref: "pw" },
+        expect: { hints: ["字段"], severity: "soft" }
+      }
+    ]
+  });
+  assert.equal(secret.status, "error");
+  assert.equal(secret.softFailures, 0);
+  assert.match(secret.error, /secret-unresolved:pw/);
+});
+
 test("ios structured runner: 目标多候选/缺失/断言失败/不支持动作", async () => {
   const nodes = [
     node("a", "重复", "", 10, 10),

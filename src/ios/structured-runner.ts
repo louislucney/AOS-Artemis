@@ -4,11 +4,19 @@ import type { IosUiNode } from "../device/ios.js";
 import type {
   StructuredAction,
   StructuredActionExpect,
+  StructuredStepDependency,
   StructuredTarget
 } from "../figma/structured-actions.js";
 import { normalizeMatchText } from "./script-plan.js";
 
-export type StructuredIosStepStatus = "passed" | "failed" | "error";
+export type StructuredIosStepStatus = "passed" | "failed" | "error" | "warning" | "skipped";
+
+export interface StructuredStepEvent {
+  phase: "start" | "finish";
+  stepIndex: number;
+  action: StructuredAction["action"];
+  status?: StructuredIosStepStatus;
+}
 
 export interface StructuredIosStepResult {
   index: number;
@@ -28,8 +36,12 @@ export interface StructuredIosStepResult {
       rect: { x: number; y: number; width: number; height: number };
     }>;
   };
+  /** 断言严重度；有 expect 时缺省 hard。 */
+  severity?: "hard" | "soft";
   /** secretRef 填写后的回读校验结果（无字段映射/密码/point 目标为 skipped）。 */
   verified?: "ok" | "skipped" | "mismatch";
+  /** 依赖的步骤未通过，本步骤未执行。 */
+  dependencySkipped?: boolean;
   error?: string;
 }
 
@@ -37,6 +49,12 @@ export interface StructuredIosRunResult {
   status: "passed" | "failed" | "error";
   steps: StructuredIosStepResult[];
   error?: string;
+  /** 软断言失败数；仅 expect mismatch 计入。 */
+  softFailures?: number;
+  /** 硬断言失败数；target/secret/设备错误不在此列。 */
+  hardFailures?: number;
+  /** 观察/事件回调降级，不改变 verdict。 */
+  observationErrors?: string[];
 }
 
 export interface StructuredSecretField {
@@ -62,6 +80,10 @@ export interface StructuredIosRunInput {
   resolveSecretField?: (ref: string) => StructuredSecretField | null | undefined;
   /** 失败证据需要完整最后观察屏 AX：默认关闭，由 case-runner 按环境开关传入。 */
   captureAx?: boolean;
+  /** 步骤依赖；仅软失败/跳过会沿依赖闭包阻断后续步骤。 */
+  dependencies?: StructuredStepDependency[];
+  /** 只读步骤事件；回调异常记入 observationErrors，不改变 verdict。 */
+  onStepEvent?: (event: StructuredStepEvent) => void | Promise<void>;
 }
 
 function pointOfTarget(target: StructuredTarget): IosPoint | null {
@@ -268,6 +290,9 @@ export async function runStructuredIosCase(
   const pollMs = input.pollMs ?? 150;
   const results: StructuredIosStepResult[] = [];
   const secretValues = new Set<string>();
+  const observationErrors: string[] = [];
+  let softFailures = 0;
+  let hardFailures = 0;
   let screen: { width: number; height: number } | null = null;
   try {
     screen = await input.device.size();
@@ -275,17 +300,80 @@ export async function runStructuredIosCase(
     screen = null;
   }
 
+  const dependents = new Map<number, number[]>();
+  for (const dependency of input.dependencies ?? []) {
+    for (const parent of dependency.dependsOn) {
+      const children = dependents.get(parent);
+      if (children === undefined) dependents.set(parent, [dependency.stepIndex]);
+      else children.push(dependency.stepIndex);
+    }
+  }
+  const blockedBy = new Map<number, number>();
+  const blockDependents = (root: number): void => {
+    const queue = [root];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      for (const dependent of dependents.get(current) ?? []) {
+        if (blockedBy.has(dependent)) continue;
+        blockedBy.set(dependent, root);
+        queue.push(dependent);
+      }
+    }
+  };
+  const emit = async (event: StructuredStepEvent): Promise<void> => {
+    if (input.onStepEvent === undefined) return;
+    try {
+      await input.onStepEvent(event);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      observationErrors.push(`step ${event.stepIndex} ${event.phase}: ${message}`);
+    }
+  };
+  const finishStep = async (step: StructuredIosStepResult): Promise<void> => {
+    results.push(step);
+    await emit({
+      phase: "finish",
+      stepIndex: step.index,
+      action: step.action,
+      status: step.status
+    });
+  };
+  const resultOf = (
+    status: StructuredIosRunResult["status"],
+    error?: string
+  ): StructuredIosRunResult => ({
+    status,
+    steps: results,
+    ...(error === undefined ? {} : { error }),
+    softFailures,
+    hardFailures,
+    observationErrors: [...observationErrors]
+  });
+
   for (const action of [...input.actions].sort((left, right) => left.stepIndex - right.stepIndex)) {
     const base: StructuredIosStepResult = {
       index: action.stepIndex,
       action: action.action,
       status: "error",
       ...(action.target === undefined ? {} : { target: action.target }),
-      ...(action.expect === undefined ? {} : { expected: action.expect })
+      ...(action.expect === undefined
+        ? {}
+        : { expected: action.expect, severity: action.expect.severity ?? "hard" })
     };
+    await emit({ phase: "start", stepIndex: action.stepIndex, action: action.action });
+    const blockedReason = blockedBy.get(action.stepIndex);
+    if (blockedReason !== undefined) {
+      await finishStep({
+        ...base,
+        status: "skipped",
+        dependencySkipped: true,
+        error: `dependency-skipped:${blockedReason}`
+      });
+      continue;
+    }
     if (action.action === "back" || action.action === "swipe") {
-      results.push({ ...base, error: "unsupported-action" });
-      return { status: "error", steps: results, error: `step ${action.stepIndex}: unsupported-action` };
+      await finishStep({ ...base, error: "unsupported-action" });
+      return resultOf("error", `step ${action.stepIndex}: unsupported-action`);
     }
 
     try {
@@ -317,12 +405,9 @@ export async function runStructuredIosCase(
           const wanted = normalizeMatchText(secretField.screen);
           const all = textsOf(screenNodes).map(normalizeMatchText).join(" | ");
           if (!all.includes(wanted)) {
-            results.push({ ...base, error: `field-screen-mismatch:${secretField.screen}` });
-            return {
-              status: "failed",
-              steps: results,
-              error: `step ${action.stepIndex}: field-screen-mismatch:${secretField.screen}`
-            };
+            const error = `field-screen-mismatch:${secretField.screen}`;
+            await finishStep({ ...base, error });
+            return resultOf("failed", `step ${action.stepIndex}: ${error}`);
           }
         }
         const resolved = resolveTarget(
@@ -331,15 +416,15 @@ export async function runStructuredIosCase(
           { preferEditable: action.action === "type" }
         );
         if ("error" in resolved) {
-          results.push({ ...base, error: resolved.error });
-          return { status: "failed", steps: results, error: `step ${action.stepIndex}: ${resolved.error}` };
+          await finishStep({ ...base, error: resolved.error });
+          return resultOf("failed", `step ${action.stepIndex}: ${resolved.error}`);
         }
         base.resolvedBy = resolved.resolvedBy;
         await input.device.tap(resolved.point.x, resolved.point.y);
         if (action.action === "type") {
           if (action.input === undefined) {
-            results.push({ ...base, error: "type-input-missing" });
-            return { status: "error", steps: results, error: `step ${action.stepIndex}: type-input-missing` };
+            await finishStep({ ...base, error: "type-input-missing" });
+            return resultOf("error", `step ${action.stepIndex}: type-input-missing`);
           }
           let typeText: string;
           if (action.input.kind === "text" && typeof action.input.text === "string") {
@@ -347,8 +432,8 @@ export async function runStructuredIosCase(
           } else if (action.input.kind === "secretRef") {
             const ref = action.input.ref;
             if (typeof ref !== "string" || ref === "") {
-              results.push({ ...base, error: "type-input-missing" });
-              return { status: "error", steps: results, error: `step ${action.stepIndex}: type-input-missing` };
+              await finishStep({ ...base, error: "type-input-missing" });
+              return resultOf("error", `step ${action.stepIndex}: type-input-missing`);
             }
             const resolvedSecret =
               secretField !== null ? secretField.value : input.resolveSecret?.(ref);
@@ -357,18 +442,15 @@ export async function runStructuredIosCase(
               resolvedSecret === null ||
               resolvedSecret === ""
             ) {
-              results.push({ ...base, error: `secret-unresolved:${ref}` });
-              return {
-                status: "error",
-                steps: results,
-                error: `step ${action.stepIndex}: secret-unresolved:${ref}`
-              };
+              const error = `secret-unresolved:${ref}`;
+              await finishStep({ ...base, error });
+              return resultOf("error", `step ${action.stepIndex}: ${error}`);
             }
             typeText = resolvedSecret;
             secretValues.add(resolvedSecret);
           } else {
-            results.push({ ...base, error: "type-input-missing" });
-            return { status: "error", steps: results, error: `step ${action.stepIndex}: type-input-missing` };
+            await finishStep({ ...base, error: "type-input-missing" });
+            return resultOf("error", `step ${action.stepIndex}: type-input-missing`);
           }
           await sleep(120);
           const shouldClear =
@@ -407,8 +489,8 @@ export async function runStructuredIosCase(
               base.verified = verified;
               if (verified === "mismatch") {
                 const error = `field-mismatch:${secretRef}`;
-                results.push({ ...base, status: "failed", error });
-                return { status: "failed", steps: results, error: `step ${action.stepIndex}: ${error}` };
+                await finishStep({ ...base, status: "failed", error });
+                return resultOf("failed", `step ${action.stepIndex}: ${error}`);
               }
             }
           }
@@ -442,17 +524,25 @@ export async function runStructuredIosCase(
       };
       const mismatch = expectError(action.expect, observed);
       if (mismatch !== null) {
-        results.push({ ...base, status: "failed", error: mismatch });
-        return { status: "failed", steps: results, error: `step ${action.stepIndex}: ${mismatch}` };
+        const severity = action.expect?.severity ?? "hard";
+        if (severity === "soft") {
+          softFailures += 1;
+          await finishStep({ ...base, status: "warning", error: mismatch, severity });
+          blockDependents(action.stepIndex);
+          continue;
+        }
+        hardFailures += 1;
+        await finishStep({ ...base, status: "failed", error: mismatch, severity });
+        return resultOf("failed", `step ${action.stepIndex}: ${mismatch}`);
       }
-      results.push({ ...base, status: "passed" });
+      await finishStep({ ...base, status: "passed" });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      results.push({ ...base, error: message });
-      return { status: "error", steps: results, error: `step ${action.stepIndex}: ${message}` };
+      await finishStep({ ...base, error: message });
+      return resultOf("error", `step ${action.stepIndex}: ${message}`);
     }
   }
-  return { status: "passed", steps: results };
+  return resultOf("passed");
 }
 
 /** Platform-neutral alias: the runner only depends on `StructuredDevice`. */

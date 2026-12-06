@@ -28,6 +28,8 @@ export interface StructuredActionExpect {
   hints?: string[];
   absent?: string[];
   timeoutMs?: number;
+  /** 断言失败是否立即终止；缺省 hard，旧用例行为不变。 */
+  severity?: "hard" | "soft";
 }
 
 export interface StructuredStepDependency {
@@ -99,6 +101,9 @@ function expectOf(value: unknown): StructuredActionExpect | null {
     Number.isFinite(record.timeoutMs) &&
     record.timeoutMs > 0
       ? { timeoutMs: record.timeoutMs }
+      : {}),
+    ...(record.severity === "hard" || record.severity === "soft"
+      ? { severity: record.severity }
       : {})
   };
   return Object.keys(out).length > 0 ? out : null;

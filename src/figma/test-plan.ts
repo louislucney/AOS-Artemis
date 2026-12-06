@@ -180,7 +180,8 @@ const structuredExpectSchema: z.ZodType<StructuredActionExpect> = z.strictObject
   screen: text.optional(),
   hints: z.array(preservedText).optional(),
   absent: z.array(preservedText).optional(),
-  timeoutMs: timeoutMsSchema.optional()
+  timeoutMs: timeoutMsSchema.optional(),
+  severity: severitySchema.optional()
 });
 
 const waitConditionSchema: z.ZodType<WaitCondition> = z.strictObject({
