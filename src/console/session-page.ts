@@ -192,11 +192,7 @@ function attemptStepFor(
   if (attempt === null) return null;
   const byId = attempt.steps.find((entry) => entry.stepId === step.id);
   if (byId !== undefined) return byId;
-  return (
-    attempt.steps.find((entry) => entry.index === position) ??
-    attempt.steps.find((entry) => entry.index === position + 1) ??
-    null
-  );
+  return attempt.steps.find((entry) => entry.index === position + 1) ?? null;
 }
 
 function formatDuration(ms: number): string {
@@ -318,16 +314,13 @@ function evidenceKey(link: SessionTriageLink): string | null {
   return null;
 }
 
+/** 证据/轨迹索引按现有生产者的 1 基约定；只按显式 stepId 或精确 index 匹配，绝不探测相邻索引。 */
 function indexedEntry<T>(
   map: ReadonlyMap<string, T>,
   step: PlanStep,
   position: number
 ): T | undefined {
-  return (
-    map.get(step.id) ??
-    map.get(`#${String(position)}`) ??
-    map.get(`#${String(position + 1)}`)
-  );
+  return map.get(step.id) ?? map.get(`#${String(position + 1)}`);
 }
 
 function buildEvidenceIndex(triage: SessionTriage | null): EvidenceIndex {
@@ -556,7 +549,7 @@ export function renderSessionListPage(data: SessionListPageData): string {
         title: "说明",
         body:
           '<p>Guided Run 的计划可以结构化编辑、重生成，并在执行中查看步骤时间线与确定性 Triage。' +
-          "面板不会伪造实时设备画面：未采集的证据显示「尚未采集」，代理执行明确标注「事后步骤」。</p>"
+          "面板不会伪造实时设备画面；代理执行明确标注「事后步骤」。</p>"
       })
     ].join("\n")
   );
@@ -712,7 +705,7 @@ export function renderSessionWorkbench(input: SessionWorkbenchData | SessionExpo
       `<details class="c-details" id="session-shortcuts-help">`,
       "<summary>会话快捷键帮助</summary>",
       shortcutHelp,
-      '<p class="muted">时间线聚焦时才生效；输入框、textarea、contenteditable、按钮原生 Space、设备接管和辅助技术场景不拦截。按 <span class="c-kbd">?</span> 打开全局快捷键面板。</p>',
+      '<p class="muted">时间线聚焦时才生效；输入框、textarea、contenteditable、按钮原生 Space 与设备接管场景不拦截。按 <span class="c-kbd">?</span> 打开全局快捷键面板。</p>',
       "</details>",
       renderActionScript(data, detail, attempt, currentPosition, rootPath, hostId)
     ].join("\n")
@@ -834,10 +827,11 @@ function renderCaseTimeline(
 function currentStepPosition(detail: SessionExport, attempt: SessionAttempt | null): number {
   if (detail.session.status !== "running" || detail.plan === null) return -1;
   if (attempt === null) return 0;
-  const executed = new Set(attempt.steps.map((step) => step.stepId));
+  const executedIds = new Set(attempt.steps.map((step) => step.stepId));
+  const executedIndexes = new Set(attempt.steps.map((step) => step.index));
   for (let position = 0; position < detail.plan.steps.length; position += 1) {
     const step = detail.plan.steps[position]!;
-    if (!executed.has(step.id)) return position;
+    if (!executedIds.has(step.id) && !executedIndexes.has(position + 1)) return position;
   }
   return detail.plan.steps.length - 1;
 }
@@ -1238,7 +1232,7 @@ function renderActionScript(
   };
   const startPrelude = canStart
     ? `var lossInputs=function(){return Array.prototype.slice.call(document.querySelectorAll('input[name="acceptedLossCode"]'));};
-function showLosses(codes){var area=document.getElementById("session-loss-area");if(!area)return;area.textContent="";var legend=document.createElement("legend");legend.textContent="执行损失（必须逐项勾选后才能开始）";area.appendChild(legend);var seen={};for(var c=0;c<codes.length;c+=1){var code=String(codes[c]||"").trim();if(code===""||seen[code])continue;seen[code]=true;var label=document.createElement("label");label.className="c-form-check";var input=document.createElement("input");input.type="checkbox";input.name="acceptedLossCode";input.value=code;label.appendChild(input);label.appendChild(document.createTextNode(" 接受损失 "));var codeEl=document.createElement("code");codeEl.textContent=code;label.appendChild(codeEl);area.appendChild(label);}var note=document.createElement("p");note.className="muted";note.id="session-loss-note";note.setAttribute("role","status");area.appendChild(note);syncLosses();}
+function showLosses(codes){var area=document.getElementById("session-loss-area");if(!area)return;var previous=lossInputs();var merged=[];var seen={};var checked={};for(var p=0;p<previous.length;p+=1){var previousCode=String(previous[p].value||"").trim();if(previousCode==="")continue;if(!seen[previousCode]){seen[previousCode]=true;merged.push(previousCode);}if(previous[p].checked)checked[previousCode]=true;}for(var c=0;c<codes.length;c+=1){var code=String(codes[c]||"").trim();if(code===""||seen[code])continue;seen[code]=true;merged.push(code);}area.textContent="";var legend=document.createElement("legend");legend.textContent="执行损失（必须逐项勾选后才能开始）";area.appendChild(legend);for(var m=0;m<merged.length;m+=1){var value=merged[m];var label=document.createElement("label");label.className="c-form-check";var input=document.createElement("input");input.type="checkbox";input.name="acceptedLossCode";input.value=value;input.checked=checked[value]===true;label.appendChild(input);label.appendChild(document.createTextNode(" 接受损失 "));var codeEl=document.createElement("code");codeEl.textContent=value;label.appendChild(codeEl);area.appendChild(label);}var note=document.createElement("p");note.className="muted";note.id="session-loss-note";note.setAttribute("role","status");area.appendChild(note);syncLosses();}
 function syncLosses(){var start=document.querySelector("[data-session-start]");if(!start)return;var boxes=lossInputs();var missing=0;for(var i=0;i<boxes.length;i+=1){if(!boxes[i].checked)missing+=1;}start.disabled=missing>0;var note=document.getElementById("session-loss-note");if(note)note.textContent=boxes.length===0?"未预见执行损失":missing>0?"需勾选全部损失后才能开始":"已接受全部损失，可以开始";}
 function startSession(button){var boxes=lossInputs();var accepted=[];for(var i=0;i<boxes.length;i+=1){if(boxes[i].checked)accepted.push(boxes[i].value);}if(boxes.length>0&&accepted.length!==boxes.length){say(actionStatus,"请先勾选全部损失",false);return;}button.disabled=true;var startBody={action:"start",commandId:commandId("start"),expectedPlanRevision:config.revision};if(accepted.length>0)startBody.acceptedLossCodes=accepted;post(startBody).then(function(res){if(!res.ok||res.j.ok===false){var j=res.j||{};if(j.code==="accepted_loss_required"){var codes=Array.isArray(j.lossCodes)?j.lossCodes:[];if(codes.length===0&&typeof j.error==="string"&&j.error.indexOf(":")>=0){codes=j.error.slice(j.error.indexOf(":")+1).split(",");}codes=codes.map(function(code){return String(code).trim();}).filter(function(code){return code!=="";});if(codes.length>0){showLosses(codes);button.disabled=true;say(actionStatus,"开始前需接受执行损失；已列出，请逐项勾选后重试",false);return;}}button.disabled=false;say(actionStatus,failureMessage(res),false);return;}if(window.aosFlash)window.aosFlash("已开始执行 · 已写入审计");location.reload();}).catch(function(err){button.disabled=false;say(actionStatus,"请求失败："+(err&&err.message?err.message:err),false);});}
 document.addEventListener("change",function(e){if(e.target&&e.target.name==="acceptedLossCode")syncLosses();});
@@ -1294,7 +1288,7 @@ if(navPending)return;
 if(!config.actionsEnabled)return;
 var active=document.activeElement;
 var state=document.documentElement.getAttribute("data-session-status")||config.status;
-var action=sessionShortcutAction({key:e.key,tagName:active&&active.tagName?String(active.tagName):"",isContentEditable:active?active.isContentEditable===true:false,timelineFocused:active===timeline||timeline.contains(active),takeoverActive:config.takeoverActive===true,status:state,currentStepId:config.currentStepId,isComposing:e.isComposing===true||e.keyCode===229,capabilities:config.capabilities});
+var action=sessionShortcutAction({key:e.key,tagName:active&&active.tagName?String(active.tagName):"",isContentEditable:active?active.isContentEditable===true:false,timelineFocused:active===timeline||timeline.contains(active),takeoverActive:config.takeoverActive===true,status:state,currentStepId:config.currentStepId,isComposing:e.isComposing===true||e.keyCode===229,metaKey:e.metaKey===true,ctrlKey:e.ctrlKey===true,altKey:e.altKey===true,capabilities:config.capabilities});
 if(!action)return;
 if(action.kind==="retry-step"&&!action.stepId){e.preventDefault();say(actionStatus,"缺少当前步骤，无法重试",false);return;}
 e.preventDefault();
@@ -1324,7 +1318,7 @@ function stepLabels(status){var map={passed:"通过",failed:"失败",skipped:"�
 function editableFocus(){var active=document.activeElement;if(!active)return false;if(active.closest&&active.closest("form"))return true;var tag=active.tagName;return tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT"||active.isContentEditable===true;}
 function stopPolling(terminal){stopped=true;if(timer!==null){clearInterval(timer);timer=null;}if(end)end.hidden=!terminal;if(!terminal&&note)note.textContent="已暂停：轮询停止；恢复后刷新查看最新状态。";}
 function toneClass(status){if(status==="passed")return " c-badge-success";if(status==="failed")return " c-badge-error";if(status==="warning")return " c-badge-warning";return "";}
-function render(data){if(!data||data.view!=="session")return;var session=data.session||{};var status=session.status||"";document.documentElement.setAttribute("data-session-status",status);for(var i=0;i<statusEls.length;i+=1)statusEls[i].textContent=labels(status);for(var a=0;a<attemptEls.length;a+=1)attemptEls[a].textContent=String((data.attempts||[]).length);var latest=(data.attempts||[])[(data.attempts||[]).length-1]||null;var steps=latest&&latest.steps?latest.steps:[];var nodes=timeline?timeline.querySelectorAll("[data-timeline-step]"):[];var executed={};for(var e=0;e<steps.length;e+=1){if(steps[e].stepId)executed[steps[e].stepId]=true;if(typeof steps[e].index==="number")executed["#"+steps[e].index]=true;}var currentIndex=-1;if(status==="running"){for(var c=0;c<nodes.length;c+=1){var cid=nodes[c].getAttribute("data-step-id");var cindex=Number(nodes[c].getAttribute("data-step-index"));if(!executed[cid]&&!executed["#"+cindex]){currentIndex=c;break;}}}for(var n=0;n<nodes.length;n+=1){var node=nodes[n];var stepId=node.getAttribute("data-step-id");var index=Number(node.getAttribute("data-step-index"));var found=null;for(var s=0;s<steps.length;s+=1){if(steps[s].stepId===stepId||steps[s].index===index||steps[s].index===index+1){found=steps[s];break;}}if(found){var state=found.status||"pending";node.setAttribute("data-step-status",state);var badge=node.querySelector("[data-step-badge]");if(badge){badge.textContent=stepLabels(state);badge.className="c-badge"+toneClass(state);badge.setAttribute("data-step-status",state);}}var marker=node.querySelector("[data-step-current]");if(marker)marker.hidden=n!==currentIndex;var duration=node.querySelector("[data-step-duration]");if(duration&&n===currentIndex&&status==="running")duration.textContent="进行中";}
+function render(data){if(!data||data.view!=="session")return;var session=data.session||{};if(configId&&session.id!==configId)return;var status=session.status||"";document.documentElement.setAttribute("data-session-status",status);for(var i=0;i<statusEls.length;i+=1)statusEls[i].textContent=labels(status);for(var a=0;a<attemptEls.length;a+=1)attemptEls[a].textContent=String((data.attempts||[]).length);var latest=(data.attempts||[])[(data.attempts||[]).length-1]||null;var steps=latest&&latest.steps?latest.steps:[];var nodes=timeline?timeline.querySelectorAll("[data-timeline-step]"):[];var executed={};for(var e=0;e<steps.length;e+=1){if(steps[e].stepId)executed[steps[e].stepId]=true;if(typeof steps[e].index==="number")executed["#"+(steps[e].index)]=true;}var currentIndex=-1;if(status==="running"){for(var c=0;c<nodes.length;c+=1){var cid=nodes[c].getAttribute("data-step-id");var cindex=Number(nodes[c].getAttribute("data-step-index"));if(!executed[cid]&&!executed["#"+(cindex+1)]){currentIndex=c;break;}}if(currentIndex<0&&nodes.length>0)currentIndex=nodes.length-1;}for(var n=0;n<nodes.length;n+=1){var node=nodes[n];var stepId=node.getAttribute("data-step-id");var index=Number(node.getAttribute("data-step-index"));var found=null;for(var s=0;s<steps.length;s+=1){if(steps[s].stepId===stepId||steps[s].index===index+1){found=steps[s];break;}}if(found){var state=found.status||"pending";node.setAttribute("data-step-status",state);var badge=node.querySelector("[data-step-badge]");if(badge){badge.textContent=stepLabels(state);badge.className="c-badge"+toneClass(state);badge.setAttribute("data-step-status",state);}}var marker=node.querySelector("[data-step-current]");if(marker)marker.hidden=n!==currentIndex;var duration=node.querySelector("[data-step-duration]");if(duration){if(status==="running"&&n===currentIndex)duration.textContent="进行中";else if(duration.textContent.indexOf("进行中")===0)duration.textContent="已完成";}}
 var stamp=document.getElementById("session-live-updated");if(stamp){try{stamp.textContent=new Date().toLocaleTimeString("zh-CN",{hour12:false});}catch(e){stamp.textContent="刚刚";}}
 if(status!=="running"&&status!==runningStatus){stopPolling(status==="completed"||status==="cancelled"||status==="error");}}
 function tick(){if(stopped||document.hidden||editableFocus())return;if(document.querySelector("dialog[open]"))return;var url="/panel.json"+location.search;fetch(url,{cache:"no-store",headers:{"X-AOS-No-Cache":"1"}}).then(function(r){return r.ok?r.json():null;}).then(function(data){if(data)render(data);}).catch(function(){});}

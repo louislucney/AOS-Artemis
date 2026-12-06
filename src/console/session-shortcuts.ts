@@ -13,6 +13,9 @@ export interface SessionShortcutInput {
   status: string;
   capabilities: SessionShortcutCapabilities;
   isComposing?: boolean;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
   currentStepId?: string;
 }
 
@@ -45,6 +48,9 @@ export function sessionShortcutAction(input: SessionShortcutInput): SessionShort
     tag === "SUMMARY";
   if (
     input.isComposing === true ||
+    input.metaKey === true ||
+    input.ctrlKey === true ||
+    input.altKey === true ||
     input.isContentEditable === true ||
     input.timelineFocused !== true ||
     input.takeoverActive === true ||

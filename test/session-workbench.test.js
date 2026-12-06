@@ -140,6 +140,7 @@ function createFakeDom() {
         listeners.set(type, entries);
       },
       dispatchEvent(event) {
+        const originalPrevent = typeof event.preventDefault === "function" ? event.preventDefault : null;
         const payload = {
           ...event,
           currentTarget: this,
@@ -147,6 +148,7 @@ function createFakeDom() {
           defaultPrevented: false,
           preventDefault() {
             this.defaultPrevented = true;
+            if (originalPrevent !== null) originalPrevent();
           }
         };
         for (const handler of listeners.get(payload.type) ?? []) handler(payload);
@@ -209,6 +211,7 @@ function createFakeDom() {
       documentListeners.set(type, entries);
     },
     dispatchEvent(event) {
+      const originalPrevent = typeof event.preventDefault === "function" ? event.preventDefault : null;
       const payload = {
         ...event,
         currentTarget: document,
@@ -216,6 +219,7 @@ function createFakeDom() {
         defaultPrevented: false,
         preventDefault() {
           this.defaultPrevented = true;
+          if (originalPrevent !== null) originalPrevent();
         }
       };
       for (const handler of documentListeners.get(payload.type) ?? []) handler(payload);
@@ -690,6 +694,36 @@ test("workbench: 快捷键只处理已支持动作，输入/设备接管时不�
     false,
     "case 重跑只在结束后可用"
   );
+  for (const modifier of ["metaKey", "ctrlKey", "altKey"]) {
+    assert.equal(
+      shouldHandleSessionShortcut({
+        key: "r",
+        tagName: "DIV",
+        isContentEditable: false,
+        timelineFocused: true,
+        takeoverActive: false,
+        status: "completed",
+        capabilities: nativeP0,
+        [modifier]: true
+      }),
+      false,
+      `${modifier}+R 不重跑`
+    );
+    assert.equal(
+      shouldHandleSessionShortcut({
+        key: " ",
+        tagName: "DIV",
+        isContentEditable: false,
+        timelineFocused: true,
+        takeoverActive: false,
+        status: "running",
+        capabilities: pausable,
+        [modifier]: true
+      }),
+      false,
+      `${modifier}+Space 不暂停`
+    );
+  }
 });
 
 test("workbench: 计划编辑器带 revision、增删改排序与重生成", async () => {
@@ -786,11 +820,12 @@ test("workbench: running 轮询更新徽章/当前步骤/耗时（VM）", async 
   assert.match(poll, /badge\.className/);
   assert.match(poll, /\[data-step-current\]/);
   assert.match(poll, /\[data-step-duration\]/);
+  assert.match(poll, /configId&&session\.id!==configId/, "拒绝其他会话的陈旧 payload");
 
   const dom = createFakeDom();
   const timeline = dom.makeElement("ol", { id: "session-timeline" });
   dom.body.appendChild(timeline);
-  const step = (id, index) => {
+  const step = (id, index, durationText) => {
     const item = dom.makeElement("li", {
       "data-timeline-step": "",
       "data-step-id": id,
@@ -806,27 +841,57 @@ test("workbench: running 轮询更新徽章/当前步骤/耗时（VM）", async 
     const current = dom.makeElement("strong", { "data-step-current": "" });
     current.hidden = true;
     const duration = dom.makeElement("span", { "data-step-duration": "" });
-    duration.textContent = "耗时未采集";
+    duration.textContent = durationText;
     item.appendChild(badge);
     item.appendChild(current);
     item.appendChild(duration);
     timeline.appendChild(item);
     return item;
   };
-  const first = step("s1", "0");
-  const second = step("s2", "1");
+  const first = step("s1", "0", "进行中 3.0s");
+  const second = step("s2", "1", "进行中 2.0s");
   const statusStat = dom.makeElement("div", { "data-session-stat": "status" });
   dom.body.appendChild(statusStat);
   const attemptsStat = dom.makeElement("div", { "data-session-stat": "attempts" });
   dom.body.appendChild(attemptsStat);
+  const end = dom.makeElement("p", { id: "session-live-end" });
+  end.hidden = true;
+  dom.body.appendChild(end);
   let tick = null;
+  const payloads = [
+    {
+      view: "session",
+      session: { id: "other-session", status: "running" },
+      attempts: [{ steps: [{ stepId: "s1", index: 0, status: "passed" }] }]
+    },
+    {
+      view: "session",
+      session: { id: "s1", status: "running" },
+      attempts: [
+        {
+          steps: [
+            { stepId: "s1", index: 0, status: "passed" },
+            { stepId: "s2", index: 1, status: "passed" }
+          ]
+        }
+      ]
+    },
+    {
+      view: "session",
+      session: { id: "s1", status: "completed" },
+      attempts: [
+        {
+          steps: [
+            { stepId: "s1", index: 0, status: "passed" },
+            { stepId: "s2", index: 1, status: "passed" }
+          ]
+        }
+      ]
+    }
+  ];
   const fetch = async () => ({
     ok: true,
-    json: async () => ({
-      view: "session",
-      session: { status: "running" },
-      attempts: [{ steps: [{ stepId: "s1", index: 0, status: "passed" }] }]
-    })
+    json: async () => payloads.shift() ?? { view: "session", session: { id: "s1", status: "completed" } }
   });
   runScript(poll, dom, {
     fetch,
@@ -836,17 +901,33 @@ test("workbench: running 轮询更新徽章/当前步骤/耗时（VM）", async 
     }
   });
   assert.equal(typeof tick, "function");
+
   tick();
   await flushAsync();
   const firstBadge = first.querySelector("[data-step-badge]");
+  assert.equal(firstBadge.textContent, "未执行", "陈旧 payload 不更新");
+  assert.equal(statusStat.textContent, "");
+
+  tick();
+  await flushAsync();
   assert.equal(firstBadge.textContent, "通过");
   assert.match(firstBadge.className, /c-badge-success/);
   assert.equal(firstBadge.getAttribute("data-step-status"), "passed");
   assert.equal(first.querySelector("[data-step-current]").hidden, true);
-  assert.equal(second.querySelector("[data-step-current]").hidden, false);
+  assert.equal(first.querySelector("[data-step-duration]").textContent, "已完成");
+  assert.equal(second.querySelector("[data-step-current]").hidden, false, "全部步骤完成后仍保留当前标记");
   assert.equal(second.querySelector("[data-step-duration]").textContent, "进行中");
   assert.equal(statusStat.textContent, "执行中");
   assert.equal(dom.documentElement.getAttribute("data-session-status"), "running");
+
+  tick();
+  await flushAsync();
+  assert.equal(second.querySelector("[data-step-current]").hidden, true);
+  assert.equal(second.querySelector("[data-step-duration]").textContent, "已完成", "结束后不残留进行中");
+  assert.equal(first.querySelector("[data-step-duration]").textContent, "已完成");
+  assert.equal(end.hidden, false, "终态显示结束提示");
+  assert.equal(statusStat.textContent, "已完成");
+  assert.equal(dom.documentElement.getAttribute("data-session-status"), "completed");
 });
 
 test("workbench: 首次有损 start 409 内联生成勾选并允许重试（VM）", async () => {
@@ -914,6 +995,87 @@ test("workbench: 首次有损 start 409 内联生成勾选并允许重试（VM�
   assert.equal(reloads, 1);
 });
 
+test("workbench: 二次 409 合并旧勾选与新损失后提交并集（VM）", async () => {
+  const detail = detailFixture({
+    status: "ready",
+    capabilities: capabilitiesForEngine("proxy", "p0"),
+    warnings: []
+  });
+  const html = renderSessionWorkbench({ rootPath: "/tmp/demo", rootLabel: "demo", detail });
+  const script = actionScript(html);
+  assert.ok(script);
+
+  const dom = createFakeDom();
+  const status = dom.makeElement("p", { id: "session-action-status" });
+  dom.body.appendChild(status);
+  const area = dom.makeElement("fieldset", { id: "session-loss-area" });
+  dom.body.appendChild(area);
+  const start = dom.makeElement("button", { "data-session-start": "" });
+  dom.body.appendChild(start);
+  const calls = [];
+  const fetch = async (_url, options) => {
+    calls.push(JSON.parse(options.body));
+    if (calls.length === 1) {
+      return {
+        ok: false,
+        status: 409,
+        json: async () => ({
+          ok: false,
+          code: "accepted_loss_required",
+          lossCodes: ["loss-a", "loss-b"]
+        })
+      };
+    }
+    if (calls.length === 2) {
+      return {
+        ok: false,
+        status: 409,
+        json: async () => ({
+          ok: false,
+          code: "accepted_loss_required",
+          lossCodes: ["loss-b", "loss-c"]
+        })
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  runScript(script, dom, {
+    fetch,
+    location: { search: "", reload: () => undefined }
+  });
+
+  const click = async () => {
+    dom.document.dispatchEvent({ type: "click", target: start });
+    await flushAsync();
+  };
+  await click();
+  let boxes = dom.document.querySelectorAll('input[name="acceptedLossCode"]');
+  assert.deepEqual(boxes.map((box) => box.value), ["loss-a", "loss-b"]);
+  for (const box of boxes) {
+    box.checked = true;
+    dom.document.dispatchEvent({ type: "change", target: box });
+  }
+  await click();
+  boxes = dom.document.querySelectorAll('input[name="acceptedLossCode"]');
+  assert.deepEqual(
+    boxes.map((box) => box.value),
+    ["loss-a", "loss-b", "loss-c"],
+    "旧损失不被替换"
+  );
+  assert.equal(boxes.find((box) => box.value === "loss-a").checked, true);
+  assert.equal(boxes.find((box) => box.value === "loss-b").checked, true);
+  assert.equal(boxes.find((box) => box.value === "loss-c").checked, false);
+  assert.equal(start.disabled, true, "新增损失未勾选前禁止重试");
+  boxes.find((box) => box.value === "loss-c").checked = true;
+  dom.document.dispatchEvent({
+    type: "change",
+    target: boxes.find((box) => box.value === "loss-c")
+  });
+  await click();
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[2].acceptedLossCodes, ["loss-a", "loss-b", "loss-c"]);
+});
+
 test("workbench: 内联快捷键处理器与纯决策共享守卫（VM）", async () => {
   const detail = detailFixture({ status: "completed" });
   const html = renderSessionWorkbench({ rootPath: "/tmp/demo", rootLabel: "demo", detail });
@@ -976,7 +1138,7 @@ test("workbench: 内联快捷键处理器与纯决策共享守卫（VM）", asyn
   assert.equal(reloads, 1);
 });
 
-test("workbench: 证据索引兼容 0/1 基（index=1 指向第二步骤）", () => {
+test("workbench: 证据索引按 1 基精确定位，不落到相邻步骤", () => {
   const detail = detailFixture({
     status: "completed",
     triage: triageFixture({
@@ -984,14 +1146,118 @@ test("workbench: 证据索引兼容 0/1 基（index=1 指向第二步骤）", ()
         {
           kind: "screenshot",
           label: "步骤截图",
-          path: ".artemis/traces/one-based.png",
+          path: ".artemis/traces/index-one.png",
           index: 1
         }
       ]
     })
   });
   const html = renderSessionWorkbench({ rootPath: "/tmp/demo", rootLabel: "demo", detail });
-  assert.match(html, /one-based\.png/);
+  const timeline = /<ol id="session-timeline"[\s\S]*?<\/ol>/.exec(html)?.[0] ?? "";
+  const first = /<li data-timeline-step[^>]*data-step-id="s1"[\s\S]*?<\/li>/.exec(timeline)?.[0] ?? "";
+  const second = /<li data-timeline-step[^>]*data-step-id="s2"[\s\S]*?<\/li>/.exec(timeline)?.[0] ?? "";
+  const stepsWithEvidence = timeline
+    .split("<li data-timeline-step")
+    .slice(1)
+    .filter((chunk) => chunk.includes("index-one.png"));
+  assert.equal(stepsWithEvidence.length, 1, "证据只落到一个步骤");
+  assert.match(first, /index-one\.png/, "index=1 对应第一步");
+  assert.doesNotMatch(first, /data-evidence-missing="screenshot"/);
+  assert.match(second, /data-evidence-missing="screenshot"/, "相邻步骤仍显式标记缺失");
+  assert.doesNotMatch(second, /index-one\.png/);
+});
+
+test("workbench: Cmd/Ctrl/Alt 不触发重跑或暂停（VM）", async () => {
+  const completedDetail = detailFixture({ status: "completed" });
+  const completedHtml = renderSessionWorkbench({
+    rootPath: "/tmp/demo",
+    rootLabel: "demo",
+    detail: completedDetail
+  });
+  const completedScript = actionScript(completedHtml);
+  assert.ok(completedScript);
+  const retryDom = createFakeDom();
+  const retryTimeline = retryDom.makeElement("ol", { id: "session-timeline" });
+  retryDom.body.appendChild(retryTimeline);
+  retryDom.body.appendChild(retryDom.makeElement("p", { id: "session-action-status" }));
+  retryDom.documentElement.setAttribute("data-session-status", "completed");
+  const retryCalls = [];
+  runScript(completedScript, retryDom, {
+    fetch: async (_url, options) => {
+      retryCalls.push(JSON.parse(options.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    location: { search: "", reload: () => undefined }
+  });
+  retryDom.document.activeElement = retryTimeline;
+  for (const modifier of ["metaKey", "ctrlKey", "altKey"]) {
+    let prevented = false;
+    retryTimeline.dispatchEvent({
+      type: "keydown",
+      key: "r",
+      [modifier]: true,
+      preventDefault() {
+        prevented = true;
+      }
+    });
+    await flushAsync();
+    assert.equal(retryCalls.length, 0, `${modifier}+R 不得重跑`);
+    assert.equal(prevented, false, `${modifier}+R 不得 preventDefault`);
+  }
+  retryTimeline.dispatchEvent({
+    type: "keydown",
+    key: "r",
+    preventDefault() {
+      return undefined;
+    }
+  });
+  await flushAsync();
+  assert.equal(retryCalls.length, 1);
+  assert.equal(retryCalls[0].command.kind, "retry-case");
+
+  const runningDetail = detailFixture({
+    status: "running",
+    capabilities: { ...capabilitiesForEngine("native", "p0"), pause: true, resume: true }
+  });
+  const runningHtml = renderSessionWorkbench({
+    rootPath: "/tmp/demo",
+    rootLabel: "demo",
+    detail: runningDetail
+  });
+  const runningScript = actionScript(runningHtml);
+  assert.ok(runningScript);
+  const pauseDom = createFakeDom();
+  const pauseTimeline = pauseDom.makeElement("ol", { id: "session-timeline" });
+  pauseDom.body.appendChild(pauseTimeline);
+  pauseDom.body.appendChild(pauseDom.makeElement("p", { id: "session-action-status" }));
+  pauseDom.documentElement.setAttribute("data-session-status", "running");
+  const pauseCalls = [];
+  runScript(runningScript, pauseDom, {
+    fetch: async (_url, options) => {
+      pauseCalls.push(JSON.parse(options.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    location: { search: "", reload: () => undefined }
+  });
+  pauseDom.document.activeElement = pauseTimeline;
+  for (const modifier of ["metaKey", "ctrlKey", "altKey"]) {
+    let prevented = false;
+    pauseTimeline.dispatchEvent({
+      type: "keydown",
+      key: " ",
+      [modifier]: true,
+      preventDefault() {
+        prevented = true;
+      }
+    });
+    await flushAsync();
+    assert.equal(pauseCalls.length, 0, `${modifier}+Space 不得暂停`);
+    assert.equal(prevented, false, `${modifier}+Space 不得 preventDefault`);
+  }
+  pauseTimeline.dispatchEvent({ type: "keydown", key: " " });
+  await flushAsync();
+  assert.equal(pauseCalls.length, 1);
+  assert.equal(pauseCalls[0].command.kind, "pause");
 });
 
 test("workbench: 时间线/证据/Triage 不伪造采集且全量转义", async () => {
