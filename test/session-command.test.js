@@ -442,6 +442,42 @@ test("session CLI: buildRuntime 收到 --project 并在 finally dispose", async 
   assert.deepEqual(calls, [root, "dispose"]);
 });
 
+test("session CLI: dispose 失败记录诊断但不改变命令结果", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aos-session-cli-dispose-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const store = new SessionStore(root, { ownerId: "owner-cli" });
+  await store.create({
+    id: "s-dispose",
+    status: "ready",
+    intent: { goal: "登录", platforms: ["android"] },
+    planId: "plan-dispose",
+    platform: "android",
+    deviceSerial: "emulator-1"
+  });
+  await store.savePlan({
+    sessionId: "s-dispose",
+    expectedRevision: 1,
+    plan: { ...proxyPlan(), id: "plan-dispose" }
+  });
+
+  const io = makeIo();
+  const code = await runSessionCommand(
+    ["show", "--id", "s-dispose", "--project", root, "--json"],
+    io,
+    {
+      buildRuntime: async () => ({
+        runtime: { project: { rootDir: root } },
+        dispose: async () => {
+          throw new Error("close-failed");
+        }
+      })
+    }
+  );
+  assert.equal(code, 0, io.text());
+  assert.equal(lastJson(io).session.id, "s-dispose");
+  assert.match(io.errors.join("\n"), /会话运行时释放失败：close-failed/);
+});
+
 test("session CLI: 布尔旗标不吞后续 token；重复/非法值在构建 runtime/service 前 exit 2", async () => {
   const invalid = [
     ["run", "--id", "s1", "--json", "stray"],

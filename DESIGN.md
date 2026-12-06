@@ -232,8 +232,8 @@ MOBILE_TESTING_DATABASE_URL（PG）
 ### 5.4 Guided Session（P0，本机单用例）
 
 - **定位与落点**：单用例的「计划可编辑 → 本机执行 → 证据/Triage」会话，面板/工作台与 `session` CLI 共用 `SessionService`。状态/事件/计划/attempt/源快照都写 `<项目>/.artemis/design/`（`sessions/`、`session-plans/`、`session-attempts/`、`session-sources/`），**不写 PG、不跨机**；跨机回归仍用 `suite runner`/`suite task`。P0 仅单进程可见的 `running` 等待（`SessionService.wait` 只等本进程启动的 run），另一进程用 `session show`/面板轮询。
-- **计划契约**：`TestPlan`（`launch|action|assert|wait|manual`，`dependsOn` 只能指向之前步骤）由 zod 严格校验；revision 单调、快照不可变，所有编辑/启动带 `expectedRevision`（陈旧即拒绝）。面板可整表编辑 `steps` 或提交完整 `plan`；LLM 重生成只支持局部 `action`/`manual`（保留 stepId）与整体重生成（新 revision）；断言/launch/wait 的局部重生成显式拒绝。
-- **编译与物化**：`beginRun` 在 session 锁内为每次 attempt 物化独立 `tests.json`（`source:"session"`，含 `plan{id,revision,engine}`）。native 只接受结构化 `actions[]`（断言以 wait-backed `expect` 表达）；缺 target、非法动作、explore、依赖越界等以 `native-compile-failed` 显式失败，**不自动降级 proxy**。proxy 将 Plan 渲染为 taskDesc，并把结构化动作/断言严重度/wait 超时/依赖/manual 未确认/AOS-EXPECT 剥离等损失逐条写 `loss:<code>[@step]`，启动前必须 `acceptedLossCodes` 显式接受；历史 native taskDesc 可能保留旧 `【AOS-EXPECT】` 文本，native runner 不消费该文本。
+- **计划契约**：`TestPlan`（`launch|action|assert|wait|manual`，`dependsOn` 只能指向之前步骤）由 zod 严格校验；revision 单调、快照不可变，面板编辑与 `update-plan`/重生成必须带 `expectedRevision`（陈旧即拒绝）。启动参数 `expectedPlanRevision` 在 API 可选（面板总是发送）；`beginRun` 在 session 锁内重新读取快照 revision，传入时校验一致，未传时以锁内快照为准，不能绕过陈旧检查。
+- **编译与物化**：`beginRun` 在 session 锁内为每次 attempt 物化独立 `tests.json`（`source:"session"`，含 `plan{id,revision,engine}`）。native 只接受结构化 `actions[]`（断言以 wait-backed `expect` 表达）；带 explore 的源用例在编译前即以 `native-source-not-ready:source` 拒绝；缺 target、非法动作、依赖越界等以 `native-compile-failed` 显式失败，**不自动降级 proxy**。proxy 将 Plan 渲染为 taskDesc，并把结构化动作/断言严重度/wait 超时/依赖/manual 未确认/AOS-EXPECT 剥离等损失逐条写 `loss:<code>[@step]`，启动前必须 `acceptedLossCodes` 显式接受；历史 native taskDesc 可能保留旧 `【AOS-EXPECT】` 文本，native runner 不消费该文本。
 - **执行/控制**：`start` 以 `commandId` 幂等，host 预检缺设备硬失败、磁盘类风险需显式接受，人工前置未满足进入 `needs-input`。停止经持久 `stopRequested` 由执行 owner 观测（跨进程 stop 可用）：native 保留真实结果，proxy 未完成映射 `cancelled/unverified/no-executed`。`retry-case` 只在终态可用并沿用上次 run 的风险/损失接受记录。**P0 无 pause/resume/retry-step/takeover/步骤注入**。
 - **P0 能力**：
 
@@ -245,7 +245,7 @@ MOBILE_TESTING_DATABASE_URL（PG）
 | 未知/离线 | offline | none | 否 | 否 | 否 | 否 |
 
 - **门禁与结果**：首次完整 attempt 的 gate 是发布授权，重试只更新最新 verdict，**不重算/不洗绿首次 gate**。硬断言失败总是 fail；软断言默认 `passed-with-warnings` + gate pass，`strictSoftAssertions`（CLI `--strict-soft-assertions`）升级为 gate fail。计数缺失/未知 fail closed。`unverified` 原因：`proxy-assertions-unresolved`/`manual-optional-skipped` gate pass；`manual-required-skipped`/`no-executed`/`process-restarted` gate fail；原因缺失也 fail。
-- **证据与 Triage**：`export` 为 schemaVersion 1 的确定性 Triage（不调 LLM、不建 Jira、不自愈），证据链接来自 step 截图/AX/trace/日志；缺失证据保持缺失并显式标注。会话导入源用例时写 `session-sources/` 快照（sha256 + `nativeReady`），损坏/不符 fail closed。
+- **证据与 Triage**：`export` 为 schemaVersion 1 的确定性 Triage（不调 LLM、不建 Jira、不自愈）。证据来源分两层：`SessionService` 采集的 step 事件（native/iOS 实时步骤可带截图/AX）与日志进入 Triage 链接；trace 安全步骤摘要只保留 `index/action/status/resolvedBy`，不读取截图/AX/参数。proxy 只有 case 级，Triage 步骤仅来自安全 trace，截图/AX 未被读入时保持缺失并由工作台显式标注，不伪造。会话导入源用例时写 `session-sources/` 快照（sha256 + `nativeReady`），损坏/不符 fail closed。
 - **已知边界**：终态封口由调用方保证——`SessionService` 拒绝终态的编辑/非 retry 命令，但直接使用 `SessionStore` 的集成方仍可追加 retry attempt，自行负责状态机；运行中会话的跨进程恢复需显式调用 `recoverInterrupted()`（P0 未在 Runtime 启动时自动执行，避免误伤仍活跃的 panel/CLI 进程）；无真实浏览器/真机手工验收基线，自动垂直测试只用假设备/LLM/run。
 
 ---
@@ -284,7 +284,7 @@ MOBILE_TESTING_DATABASE_URL（PG）
 
 - `npm run build`、`npm test`（构建后 `node --test test/*.test.js`）、`npm run lint`、`npm run test:types`、`npm run bundle:mcp-runner`、`npm run check:runner-bundle`。
 - 单测不依赖真实 PG/设备/外网：SQL 用 `pg-mem`，artemis 用假子进程，Figma REST 不打网；合同测试覆盖 runner 包/HTTP auth/迁移顺序等。
-- Guided Session 垂直验收（`test/session-service.test.js`、`test/session-workbench.test.js`、`test/suite-run-manifest.test.js`）用假设备/LLM/run 覆盖：native 编辑→软警告→证据→重试保首次 gate；iOS LLM 增量步骤与 proxy case-only；面板损失接受→执行→工作台能力；session 清单保留 attempt 登记与严格软门禁原因。
+- Guided Session 垂直验收（`test/session-service.test.js`、`test/session-workbench.test.js`、`test/suite-run-manifest.test.js`）用假设备/LLM/run 覆盖：native 编辑→软警告→证据→重试保首次 gate；iOS LLM 增量步骤与 proxy case-only；SessionService→批次执行器转发（source/registration/session 上下文/回调/软门禁/retry）；面板损失接受→执行→工作台能力；session 清单保留 attempt 登记与严格软门禁原因（清单由 batch 层测试，不把转发测试当作清单测试）。
 - `test:file`/`test:name` 可单文件/名称过滤；覆盖率用 `test:coverage`。
 
 ### 8.2 真机验收（manual）
@@ -316,7 +316,7 @@ MOBILE_TESTING_DATABASE_URL（PG）
 - 新决策写入本文；不要再把逐条实施日志追加到本文。需要追溯时按标题/编号搜索归档。
 - 变更用户可见用法时同步 `README.md`；变更 agent 操作约定时同步 `AGENTS.md`；专题设计/复盘放 `docs/superpowers/specs/`。
 
-### 9.1 最近关键变更（2026-11）
+### 9.1 最近关键变更（2026-11–12）
 
 | 日期 | 变更 | 去向 |
 |---|---|---|

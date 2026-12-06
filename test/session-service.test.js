@@ -6,7 +6,10 @@ import test from "node:test";
 
 import { SessionService, getSessionService } from "../dist/figma/session-service.js";
 import { manualInstructionHash } from "../dist/figma/session-preconditions.js";
+import { executeSuiteBatch } from "../dist/figma/suite-batch.js";
+import { loadLatestRunManifest } from "../dist/figma/run-manifest.js";
 import { SessionStore } from "../dist/figma/test-session.js";
+import { baseConfig, loadTestRuntime, makeTempProject } from "./helpers.js";
 
 function nativePlan(overrides = {}) {
   return {
@@ -1897,6 +1900,8 @@ test("P0 E2E: native Plan 编辑→软警告→证据→重试仍保留首次 ga
     ]
   );
 
+  assert.equal(materialized[0].source, "session");
+  assert.equal(materialized[0].schemaVersion, 2);
   assert.equal(materialized[0].plan.revision, 2);
   const flow = materialized[0].flows[0];
   assert.equal(flow.engine, "native");
@@ -2068,4 +2073,90 @@ test("P0 E2E: iOS LLM 增量步骤与 proxy case-only 不混淆", async (t) => {
   assert.equal(observed.length, 1);
   assert.equal(observed[0].payload.realtime, false);
   assert.equal(observed[0].payload.source, "trace-poll");
+});
+
+test("P0 集成: SessionService 转发批次执行选项与 session 登记", async (t) => {
+  const dir = makeTempProject({ config: baseConfig() });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { runtime } = await loadTestRuntime(dir);
+  const captured = [];
+  const service = new SessionService(runtime.project.rootDir, {
+    runtime,
+    ownerId: "owner-forward",
+    newId: () => "sess-forward",
+    now: () => new Date("2026-12-07T00:00:00.000Z"),
+    hostChecks: async () => ({ checks: [], devicePresent: true }),
+    runBatch: async (batchRuntime, request, io) => {
+      captured.push({ runtime: batchRuntime, request, io });
+      const report = makeReport(
+        { testsPath: request.options.testsPath },
+        {
+          caseId: "plan-forward",
+          engine: "native-ios",
+          traceId: "trace-forward"
+        }
+      );
+      return executeSuiteBatch(
+        batchRuntime,
+        { ...request, execute: async () => report },
+        io
+      );
+    },
+    secrets: [],
+    chat: null
+  });
+  await service.createSession({
+    plan: nativePlan({ id: "plan-forward" }),
+    platform: "ios",
+    deviceSerial: "SIM-1",
+    engine: "native",
+    strictSoftAssertions: true
+  });
+  await service.start("sess-forward", { commandId: "forward-start" });
+  const snapshot = await service.wait("sess-forward");
+  assert.equal(snapshot.status, "completed");
+  assert.equal(captured.length, 1);
+
+  const { request, io } = captured[0];
+  assert.equal(request.source, "session");
+  assert.equal(request.retry, 0);
+  assert.equal(request.quarantine, "skip");
+  assert.equal(request.trigger, "session");
+  assert.equal(request.logRegistration, false);
+  assert.deepEqual(request.registration, {
+    sessionId: "sess-forward",
+    attemptId: "attempt-1",
+    testsPath: request.options.testsPath
+  });
+  const options = request.options;
+  assert.equal(options.failOnSoftAssertions, true);
+  assert.equal(options.session.sessionId, "sess-forward");
+  assert.equal(options.session.attemptId, "attempt-1");
+  assert.equal(options.session.planId, "plan-forward");
+  assert.equal(options.session.planRevision, 1);
+  assert.deepEqual(options.session.planStepIdByIndex, { 0: "s2", 1: "s3" });
+  for (const callback of [
+    options.onCaseEvent,
+    options.onStepEvent,
+    options.onTracePoll,
+    options.shouldAbort
+  ]) {
+    assert.equal(typeof callback, "function");
+  }
+  assert.equal(typeof io.log, "function");
+
+  const materialized = JSON.parse(fs.readFileSync(options.testsPath, "utf8"));
+  assert.equal(materialized.source, "session");
+  assert.equal(materialized.schemaVersion, 2);
+  assert.equal(materialized.plan.id, "plan-forward");
+  assert.equal(materialized.plan.revision, 1);
+  assert.equal(materialized.plan.engine, "native");
+
+  const loaded = loadLatestRunManifest(runtime.configDirAbs);
+  assert.equal(loaded.kind, "ok");
+  assert.equal(loaded.manifest.source, "session");
+  assert.equal(loaded.manifest.registration.sessionId, "sess-forward");
+  assert.equal(loaded.manifest.registration.attemptId, "attempt-1");
+  assert.equal(loaded.manifest.registration.testsPath, options.testsPath);
+  assert.ok(loaded.manifest.registration.runner);
 });

@@ -51,7 +51,12 @@ import {
   type SessionTriageEvidence,
   type SessionTriageStepEvidence
 } from "./session-result.js";
-import { executeSuiteBatch } from "./suite-batch.js";
+import {
+  executeSuiteBatch,
+  type SuiteBatchIo,
+  type SuiteBatchRequest,
+  type SuiteBatchResult
+} from "./suite-batch.js";
 import type {
   SuiteCaseResult,
   SuiteRunOptions,
@@ -206,6 +211,12 @@ export interface SessionHostPreflight {
 
 export type SessionHostChecks = (session: TestSession) => Promise<SessionHostPreflight>;
 
+export type SessionBatchRunner = (
+  runtime: Runtime,
+  request: SuiteBatchRequest,
+  io: SuiteBatchIo
+) => Promise<SuiteBatchResult>;
+
 export interface SessionServiceOptions {
   runtime?: Runtime;
   store?: SessionStore;
@@ -213,6 +224,7 @@ export interface SessionServiceOptions {
   now?: () => Date;
   newId?: () => string;
   runTests?: SessionRunTests;
+  runBatch?: SessionBatchRunner;
   hostChecks?: SessionHostChecks;
   readTraceSteps?: (traceId: string) => ExecutionEvidenceStepSummary[] | null;
   secrets?: SecretEntry[] | (() => Promise<SecretEntry[]>);
@@ -987,6 +999,7 @@ export class SessionService {
   private readonly now: () => Date;
   private readonly newId: () => string;
   private readonly runTestsOption: SessionRunTests | null;
+  private readonly runBatchOption: SessionBatchRunner | null;
   private readonly hostChecksOption: SessionHostChecks | null;
   private readonly readTraceStepsOption:
     | ((traceId: string) => ExecutionEvidenceStepSummary[] | null)
@@ -1011,6 +1024,7 @@ export class SessionService {
         ...(options.newId === undefined ? {} : { newId: options.newId })
       });
     this.runTestsOption = options.runTests ?? null;
+    this.runBatchOption = options.runBatch ?? null;
     this.hostChecksOption = options.hostChecks ?? null;
     this.readTraceStepsOption = options.readTraceSteps ?? null;
     this.secretsOption = options.secrets ?? null;
@@ -1910,7 +1924,8 @@ export class SessionService {
   private async runTests(request: SessionRunRequest): Promise<SuiteRunReport | SessionRunOutcome> {
     if (this.runTestsOption !== null) return this.runTestsOption(request);
     if (this.runtime === null) throw new Error("session-runtime-required");
-    const result = await executeSuiteBatch(
+    const runBatch = this.runBatchOption ?? executeSuiteBatch;
+    const result = await runBatch(
       this.runtime,
       {
         options: {
@@ -1938,7 +1953,8 @@ export class SessionService {
         source: "session",
         registration: {
           sessionId: request.sessionId,
-          attemptId: request.attemptId
+          attemptId: request.attemptId,
+          testsPath: request.testsPath
         },
         retry: 0,
         quarantine: "skip",
