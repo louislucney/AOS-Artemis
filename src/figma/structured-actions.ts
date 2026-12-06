@@ -30,6 +30,11 @@ export interface StructuredActionExpect {
   timeoutMs?: number;
 }
 
+export interface StructuredStepDependency {
+  stepIndex: number;
+  dependsOn: number[];
+}
+
 export interface StructuredAction {
   stepIndex: number;
   action: StructuredActionKind;
