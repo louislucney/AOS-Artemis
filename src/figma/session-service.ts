@@ -33,6 +33,7 @@ import {
 } from "./structured-actions.js";
 import {
   evaluateSessionPreconditions,
+  manualInstructionHash,
   type ManualConfirmation,
   type Precondition,
   type SessionPreconditionResult
@@ -571,13 +572,20 @@ function readConfirmations(snapshot: SessionSnapshot): ManualConfirmation[] {
     if (event.type !== "precondition.confirmed") continue;
     const payload = asRecord(event.payload);
     const instruction = asText(payload?.instruction);
+    const instructionHash = asText(payload?.instructionHash);
     const planRevision = asPositiveInt(payload?.planRevision);
     const actor = asText(payload?.actor);
     const at = asText(payload?.at);
-    if (instruction === null || planRevision === null || actor === null || at === null) {
+    if (
+      instruction === null ||
+      instructionHash === null ||
+      planRevision === null ||
+      actor === null ||
+      at === null
+    ) {
       continue;
     }
-    out.push({ instruction, planRevision, actor, at });
+    out.push({ instruction, instructionHash, planRevision, actor, at });
   }
   return out;
 }
@@ -644,9 +652,10 @@ function completedManualStepIds(
   const out = new Set<string>();
   for (const step of plan.steps) {
     if (step.kind !== "manual") continue;
+    const instructionHash = manualInstructionHash(step.instruction);
     const confirmed = confirmations.some(
       (entry) =>
-        entry.instruction === step.instruction &&
+        entry.instructionHash === instructionHash &&
         entry.planRevision === revision &&
         entry.actor.trim() !== "" &&
         Number.isFinite(Date.parse(entry.at))
@@ -1164,6 +1173,7 @@ export class SessionService {
       type: "precondition.confirmed",
       payload: {
         instruction: redactSecretValues(confirmation.instruction, secrets),
+        instructionHash: manualInstructionHash(confirmation.instruction),
         planRevision: confirmation.planRevision,
         actor: confirmation.actor,
         at: confirmation.at
@@ -1396,6 +1406,7 @@ export class SessionService {
       sessionId,
       {
         instruction: parsed.instruction,
+        instructionHash: manualInstructionHash(parsed.instruction),
         planRevision: snapshot.planRevision,
         actor: parsed.actor,
         at: parsed.at ?? this.nowIso()

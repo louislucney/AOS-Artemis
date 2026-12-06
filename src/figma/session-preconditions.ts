@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { parseResetPolicy, resolveResetPolicy, type ResetPolicy } from "../device/reset-policy.js";
 import { redactSecretValues } from "../redaction.js";
 import type { SecretEntry } from "../web/llm/secrets.js";
@@ -30,10 +32,19 @@ export interface PreconditionIssue {
   kind?: Precondition["kind"];
   alias?: string;
   instruction?: string;
+  instructionHash?: string;
+}
+
+/** 稳定匹配键：raw（未脱敏）trim 后 SHA-256；展示文本仍单独脱敏。 */
+export function manualInstructionHash(instruction: string): string {
+  return createHash("sha256").update(instruction.trim(), "utf8").digest("hex");
 }
 
 export interface ManualConfirmation {
+  /** 已脱敏的展示文本；匹配不得使用本字段。 */
   instruction: string;
+  /** raw instruction 的 SHA-256；唯一匹配键。 */
+  instructionHash: string;
   planRevision: number;
   actor: string;
   at: string;
@@ -72,19 +83,21 @@ function hasSecret(secrets: readonly SecretEntry[], alias: string): boolean {
 function manualConfirmationIssue(
   confirmations: readonly ManualConfirmation[],
   instruction: string,
-  currentPlanRevision: number,
-  secretValues: readonly string[]
+  instructionHash: string,
+  currentPlanRevision: number
 ): PreconditionIssue | null {
   const matching = confirmations.filter(
     (entry) =>
       entry !== null &&
       typeof entry === "object" &&
-      redactSecretValues(trimmedText(entry.instruction), secretValues) === instruction
+      typeof entry.instructionHash === "string" &&
+      entry.instructionHash === instructionHash
   );
   const unconfirmed = (message: string): PreconditionIssue => ({
     code: "manual-unconfirmed",
     kind: "manual",
     instruction,
+    instructionHash,
     message
   });
   if (matching.length === 0) {
@@ -105,6 +118,7 @@ function manualConfirmationIssue(
       code: "manual-stale",
       kind: "manual",
       instruction,
+      instructionHash,
       message: `人工前置「${instruction}」的确认记录属于旧计划版本，需在当前版本重新确认`
     };
   }
@@ -181,23 +195,22 @@ export function evaluateSessionPreconditions(
         break;
       }
       case "manual": {
-        const instruction = redactSecretValues(
-          trimmedText((raw as { instruction?: unknown }).instruction),
-          secretValues
-        );
-        if (instruction === "") {
+        const rawInstruction = trimmedText((raw as { instruction?: unknown }).instruction);
+        const instructionHash = manualInstructionHash(rawInstruction);
+        const instruction = redactSecretValues(rawInstruction, secretValues);
+        if (rawInstruction === "") {
           issues.push(invalidPrecondition("manual 前置条件缺少 instruction", "manual"));
           break;
         }
-        if (!reportedManual.has(instruction)) {
+        if (!reportedManual.has(instructionHash)) {
           const issue = manualConfirmationIssue(
             confirmations,
             instruction,
-            input.currentPlanRevision,
-            secretValues
+            instructionHash,
+            input.currentPlanRevision
           );
           if (issue !== null) {
-            reportedManual.add(instruction);
+            reportedManual.add(instructionHash);
             issues.push(issue);
           }
         }

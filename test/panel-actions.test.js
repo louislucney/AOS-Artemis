@@ -1701,6 +1701,13 @@ test("session API: 角色/跨站/陈旧 revision/能力失败与幂等", async (
 
   const invalid = await post({ action: "start", sessionId: "s1" });
   assert.equal(invalid.status, 400);
+  const invalidPayload = JSON.parse(invalid.body);
+  assert.equal(invalidPayload.code, "invalid_payload");
+  assert.ok(
+    Array.isArray(invalidPayload.issues) &&
+      invalidPayload.issues.some((issue) => issue.path === "commandId"),
+    "invalid_payload 恢复字段级 issues"
+  );
 
   const audit = await store.listAudit(rootPath, { domain: "panel" });
   const startAudit = audit.find((event) => event.action === "session.start" && event.result === "ok");

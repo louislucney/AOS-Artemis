@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { SessionService, getSessionService } from "../dist/figma/session-service.js";
+import { manualInstructionHash } from "../dist/figma/session-preconditions.js";
 import { SessionStore } from "../dist/figma/test-session.js";
 
 function nativePlan(overrides = {}) {
@@ -718,6 +719,106 @@ test("SessionService: manual 前置确认前不执行，确认后可启动", asy
   const snapshot = await service.wait("sess-1");
   assert.equal(runCalls, 1);
   assert.equal(snapshot.status, "completed");
+});
+
+test("SessionService: secret manual 指令以 raw hash 匹配，确认后可启动且不落 secret", async (t) => {
+  let runCalls = 0;
+  const secret = "s3cr3t-manual-value";
+  const instruction = `输入 ${secret} 后确认`;
+  const { service } = makeService(t, {
+    secrets: [{ alias: "buyer", value: secret, kind: "account" }],
+    runTests: async () => {
+      runCalls += 1;
+      return makeReport({}, { caseId: "plan-secret", engine: "proxy" });
+    }
+  });
+  const created = await service.createSession({
+    plan: {
+      id: "plan-secret",
+      revision: 1,
+      source: { intent: "短信验证" },
+      steps: [{ id: "s1", kind: "manual", instruction }]
+    },
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy"
+  });
+  assert.equal(created.status, "needs-input");
+  assert.ok(!JSON.stringify(created.events).includes(secret), "事件不落 secret");
+
+  const confirmed = await service.resolvePrecondition("sess-1", {
+    instruction,
+    actor: "alice"
+  });
+  assert.equal(confirmed.status, "ready");
+  const confirmedEvent = confirmed.events.find(
+    (event) => event.type === "precondition.confirmed"
+  );
+  assert.equal(confirmedEvent.payload.instruction, "输入 *** 后确认");
+  assert.match(confirmedEvent.payload.instructionHash, /^[a-f0-9]{64}$/);
+  assert.ok(!JSON.stringify(confirmed.events).includes(secret), "事件不落 secret");
+
+  await service.start("sess-1", { commandId: "start-secret" });
+  const snapshot = await service.wait("sess-1");
+  assert.equal(runCalls, 1);
+  assert.equal(snapshot.status, "completed");
+});
+
+test("SessionService: 不同 secret 的 manual 指令不能互相代偿", async (t) => {
+  let runCalls = 0;
+  const first = "输入 alpha-secret 后确认";
+  const second = "输入 beta-secret 后确认";
+  const { service } = makeService(t, {
+    secrets: [
+      { alias: "a", value: "alpha-secret", kind: "account" },
+      { alias: "b", value: "beta-secret", kind: "account" }
+    ],
+    runTests: async () => {
+      runCalls += 1;
+      return makeReport({}, { caseId: "plan-two-manual", engine: "proxy" });
+    }
+  });
+  const created = await service.createSession({
+    plan: {
+      id: "plan-two-manual",
+      revision: 1,
+      source: { intent: "两次人工" },
+      steps: [
+        { id: "s1", kind: "manual", instruction: first },
+        { id: "s2", kind: "manual", instruction: second }
+      ]
+    },
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy"
+  });
+  assert.equal(created.status, "needs-input");
+
+  const one = await service.resolvePrecondition("sess-1", {
+    instruction: first,
+    actor: "alice"
+  });
+  assert.equal(one.status, "needs-input");
+  const pending = one.events
+    .filter((event) => event.type === "precondition.evaluated")
+    .at(-1);
+  assert.equal(pending.payload.issues.length, 1);
+  assert.equal(pending.payload.issues[0].instructionHash, manualInstructionHash(second));
+  await assert.rejects(
+    () => service.start("sess-1", { commandId: "start-one" }),
+    /precondition-unmet/
+  );
+  assert.equal(runCalls, 0);
+
+  const both = await service.resolvePrecondition("sess-1", {
+    instruction: second,
+    actor: "alice"
+  });
+  assert.equal(both.status, "ready");
+  await service.start("sess-1", { commandId: "start-two" });
+  const snapshot = await service.wait("sess-1");
+  assert.equal(snapshot.status, "completed");
+  assert.equal(runCalls, 1);
 });
 
 test("SessionService: stale plan、运行中重试与未知命令显式拒绝", async (t) => {

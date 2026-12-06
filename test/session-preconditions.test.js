@@ -3,10 +3,22 @@ import test from "node:test";
 
 import {
   evaluateSessionPreconditions,
-  guidedHostGate
+  guidedHostGate,
+  manualInstructionHash
 } from "../dist/figma/session-preconditions.js";
 
 const secrets = [{ alias: "buyer", value: "s3cr3t-value", kind: "account" }];
+
+function confirmation(instruction, overrides = {}) {
+  return {
+    instruction,
+    instructionHash: manualInstructionHash(instruction),
+    planRevision: 2,
+    actor: "alice",
+    at: "2026-12-07T00:00:00Z",
+    ...overrides
+  };
+}
 
 test("preconditions: 缺账号 secret 时 needs-input 且不回显值", () => {
   const result = evaluateSessionPreconditions({
@@ -40,14 +52,7 @@ test("preconditions: manual 需要带 actor/at 且绑定当前 Plan revision", (
 
   const stale = evaluateSessionPreconditions({
     ...base,
-    manualConfirmations: [
-      {
-        instruction: "先完成短信验证",
-        planRevision: 1,
-        actor: "alice",
-        at: "2026-12-07T00:00:00Z"
-      }
-    ]
+    manualConfirmations: [confirmation("先完成短信验证", { planRevision: 1 })]
   });
   assert.equal(stale.status, "needs-input");
   assert.equal(stale.issues[0].code, "manual-stale");
@@ -55,7 +60,12 @@ test("preconditions: manual 需要带 actor/at 且绑定当前 Plan revision", (
   const unscoped = evaluateSessionPreconditions({
     ...base,
     manualConfirmations: [
-      { instruction: "先完成短信验证", actor: "alice", at: "2026-12-07T00:00:00Z" }
+      {
+        instruction: "先完成短信验证",
+        instructionHash: manualInstructionHash("先完成短信验证"),
+        actor: "alice",
+        at: "2026-12-07T00:00:00Z"
+      }
     ]
   });
   assert.equal(unscoped.status, "needs-input");
@@ -63,42 +73,21 @@ test("preconditions: manual 需要带 actor/at 且绑定当前 Plan revision", (
 
   const unowned = evaluateSessionPreconditions({
     ...base,
-    manualConfirmations: [
-      {
-        instruction: "先完成短信验证",
-        planRevision: 2,
-        actor: "",
-        at: "2026-12-07T00:00:00Z"
-      }
-    ]
+    manualConfirmations: [confirmation("先完成短信验证", { actor: "" })]
   });
   assert.equal(unowned.status, "needs-input");
   assert.equal(unowned.issues[0].code, "manual-unconfirmed");
 
   const invalidAt = evaluateSessionPreconditions({
     ...base,
-    manualConfirmations: [
-      {
-        instruction: "先完成短信验证",
-        planRevision: 2,
-        actor: "alice",
-        at: "not-a-date"
-      }
-    ]
+    manualConfirmations: [confirmation("先完成短信验证", { at: "not-a-date" })]
   });
   assert.equal(invalidAt.status, "needs-input");
   assert.equal(invalidAt.issues[0].code, "manual-unconfirmed");
 
   const confirmed = evaluateSessionPreconditions({
     ...base,
-    manualConfirmations: [
-      {
-        instruction: "先完成短信验证",
-        planRevision: 2,
-        actor: "alice",
-        at: "2026-12-07T00:00:00Z"
-      }
-    ]
+    manualConfirmations: [confirmation("先完成短信验证")]
   });
   assert.equal(confirmed.status, "ready");
 });
@@ -211,16 +200,45 @@ test("preconditions: manual 指令中的 secret 脱敏后仍可匹配且不回�
     currentPlanRevision: 1,
     preconditions: [{ kind: "manual", instruction }],
     secrets,
-    manualConfirmations: [
-      {
-        instruction,
-        planRevision: 1,
-        actor: "alice",
-        at: "2026-12-07T00:00:00Z"
-      }
-    ]
+    manualConfirmations: [confirmation(instruction, { planRevision: 1 })]
   });
   assert.deepEqual(ready, { status: "ready", resetPolicy: null });
+});
+
+test("preconditions: 不同 secret 的 manual 指令 hash 不同，确认一条不能代偿另一条", () => {
+  const first = "输入 alpha-secret 后确认";
+  const second = "输入 beta-secret 后确认";
+  const secretsBoth = [
+    { alias: "a", value: "alpha-secret", kind: "account" },
+    { alias: "b", value: "beta-secret", kind: "account" }
+  ];
+  assert.notEqual(manualInstructionHash(first), manualInstructionHash(second));
+
+  const base = {
+    currentPlanRevision: 1,
+    preconditions: [
+      { kind: "manual", instruction: first },
+      { kind: "manual", instruction: second }
+    ],
+    secrets: secretsBoth
+  };
+  const onlyFirst = evaluateSessionPreconditions({
+    ...base,
+    manualConfirmations: [confirmation(first, { planRevision: 1 })]
+  });
+  assert.equal(onlyFirst.status, "needs-input");
+  assert.equal(onlyFirst.issues.length, 1, "两条展示都为 *** 但 hash 不同，第二条仍缺");
+  assert.equal(onlyFirst.issues[0].instructionHash, manualInstructionHash(second));
+  assert.ok(!JSON.stringify(onlyFirst).includes("beta-secret"));
+
+  const both = evaluateSessionPreconditions({
+    ...base,
+    manualConfirmations: [
+      confirmation(first, { planRevision: 1 }),
+      confirmation(second, { planRevision: 1 })
+    ]
+  });
+  assert.deepEqual(both, { status: "ready", resetPolicy: null });
 });
 
 test("preconditions: 未声明 appReset 时沿用项目复位策略", () => {

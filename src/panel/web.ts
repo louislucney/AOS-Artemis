@@ -439,7 +439,8 @@ function sessionFailureResponse(failure: SessionFailure, asJson: boolean): Panel
           ok: false,
           error: failure.message,
           code: failure.code,
-          ...(failure.lossCodes === undefined ? {} : { lossCodes: failure.lossCodes })
+          ...(failure.lossCodes === undefined ? {} : { lossCodes: failure.lossCodes }),
+          ...(failure.issues === undefined ? {} : { issues: failure.issues })
         },
         null,
         2

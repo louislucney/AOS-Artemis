@@ -75,6 +75,7 @@ export interface SessionFailure {
   code: string;
   message: string;
   lossCodes?: string[];
+  issues?: Array<{ path: string; message: string }>;
 }
 
 export interface SessionPreconditionView {
@@ -634,7 +635,11 @@ export function classifySessionFailure(error: unknown): SessionFailure {
     return {
       status: 400,
       code: "invalid_payload",
-      message: "请求参数不合法"
+      message: "请求参数不合法",
+      issues: error.issues.map((issue) => ({
+        path: issue.path.join("."),
+        message: issue.message
+      }))
     };
   }
   if (error instanceof PanelSessionPayloadError) {
@@ -713,7 +718,8 @@ function failureOutcome(
       ok: false,
       error: failure.message,
       code: failure.code,
-      ...(failure.lossCodes === undefined ? {} : { lossCodes: failure.lossCodes })
+      ...(failure.lossCodes === undefined ? {} : { lossCodes: failure.lossCodes }),
+      ...(failure.issues === undefined ? {} : { issues: failure.issues })
     },
     auditAction,
     refs: {}
