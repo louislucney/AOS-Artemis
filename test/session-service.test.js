@@ -110,6 +110,8 @@ function makeReport(overrides = {}, caseOverrides = {}) {
     skipped: 0,
     passed,
     failed: 1 - passed,
+    warned: 0,
+    unknownAssertionCounters: 0,
     ui: { passed: 0, failed: 0, unverified: 1, notApplicable: 0 },
     preflight: null,
     apiErrorCatalog: null,
@@ -137,6 +139,45 @@ function makeService(t, overrides = {}) {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   return { root, service: makeServiceAt(t, root, overrides) };
 }
+
+test("SessionStore.beginRun: 同一 commandId 并发只物化一次并复用 receipt", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aos-session-begin-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const store = new SessionStore(root, { ownerId: "owner-a" });
+  await store.create({
+    id: "sess-begin",
+    status: "ready",
+    intent: { goal: "登录", platforms: ["android"] },
+    planId: "plan-begin",
+    platform: "android",
+    deviceSerial: "emulator-1"
+  });
+  await store.savePlan({
+    sessionId: "sess-begin",
+    expectedRevision: 1,
+    plan: {
+      id: "plan-begin",
+      revision: 1,
+      source: { intent: "登录" },
+      steps: [{ id: "s1", kind: "wait", condition: { timeoutMs: 1000 } }]
+    }
+  });
+  let materializeCalls = 0;
+  const begin = () =>
+    store.beginRun({
+      sessionId: "sess-begin",
+      commandId: "same-command",
+      kind: "initial",
+      materialize: () => {
+        materializeCalls += 1;
+      }
+    });
+  const [first, second] = await Promise.all([begin(), begin()]);
+  assert.equal(materializeCalls, 1);
+  assert.equal(first.receipt.receiptId, second.receipt.receiptId);
+  assert.equal(first.duplicate || second.duplicate, true);
+  assert.equal((await store.get("sess-begin")).status, "running");
+});
 
 test("SessionService: needs-input 不执行；native 编译失败不自动 proxy", async (t) => {
   let runCalls = 0;
@@ -807,6 +848,27 @@ test("SessionService: 缺失断言计数 fail closed，store 不再补 0", async
   );
 });
 
+test("SessionService: unknownAssertionCounters 缺失也显式 fail closed", async (t) => {
+  const { service } = makeService(t, {
+    runTests: async () =>
+      makeReport(
+        { unknownAssertionCounters: undefined },
+        { caseId: "plan-proxy", engine: "proxy" }
+      )
+  });
+  await service.createSession({
+    plan: proxyPlan(),
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy"
+  });
+  await service.start("sess-1", { commandId: "start-unknown" });
+  const snapshot = await service.wait("sess-1");
+  assert.equal(snapshot.status, "error");
+  assert.equal(snapshot.result.verdict, "unverified");
+  assert.equal(snapshot.attempts[0].reason, "assertion-counters-unknown");
+});
+
 test("SessionService: 进程恢复把运行中会话置为 error/unverified", async (t) => {
   let startedResolve;
   const started = new Promise((resolve) => {
@@ -986,6 +1048,393 @@ test("SessionService: 局部重生成只支持 action/manual，整体重生成�
     }
   });
   assert.equal(replaced.plan.revision, 4);
+});
+
+test("SessionService: proxy 在真实结果完成后到达的 stop 不追改通过结果", async (t) => {
+  const { root, service } = makeService(t);
+  let other = null;
+  const owner = new SessionService(root, {
+    ownerId: "owner-a",
+    newId: () => "sess-1",
+    hostChecks: async () => ({ checks: [], devicePresent: true }),
+    runTests: async () => {
+      await other.control("sess-1", {
+        commandId: "stop-after-pass",
+        command: { kind: "stop" }
+      });
+      return makeReport({}, { caseId: "plan-proxy", engine: "proxy" });
+    }
+  });
+  other = new SessionService(root, { ownerId: "owner-b" });
+  await owner.createSession({
+    plan: proxyPlan(),
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy"
+  });
+  await owner.start("sess-1", { commandId: "start-after-pass" });
+  const snapshot = await owner.wait("sess-1");
+  assert.equal(snapshot.stopRequested, true);
+  assert.equal(snapshot.status, "completed");
+  assert.equal(snapshot.result.verdict, "passed");
+  const resultEvent = snapshot.events.find(
+    (event) => event.type === "attempt.result"
+  );
+  assert.equal(resultEvent.payload.stopObserved, false);
+});
+
+test("SessionService: 两个 service 慢 host check 并发 start 只有一个执行", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aos-session-race-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let hostCalls = 0;
+  let releaseHost;
+  const hostGate = new Promise((resolve) => {
+    releaseHost = resolve;
+  });
+  let releaseRun;
+  const runGate = new Promise((resolve) => {
+    releaseRun = resolve;
+  });
+  let runCalls = 0;
+  let startedResolve;
+  const started = new Promise((resolve) => {
+    startedResolve = resolve;
+  });
+  const base = {
+    hostChecks: async () => {
+      hostCalls += 1;
+      if (hostCalls >= 2) releaseHost();
+      await hostGate;
+      return { checks: [], devicePresent: true };
+    },
+    runTests: async () => {
+      runCalls += 1;
+      startedResolve();
+      await runGate;
+      return makeReport({}, { caseId: "plan-proxy", engine: "proxy" });
+    }
+  };
+  const a = new SessionService(root, {
+    ...base,
+    ownerId: "owner-a",
+    now: () => new Date(),
+    newId: () => "sess-1"
+  });
+  const b = new SessionService(root, {
+    ...base,
+    ownerId: "owner-b",
+    now: () => new Date(),
+    newId: () => "sess-1"
+  });
+  await a.createSession({
+    plan: proxyPlan(),
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy"
+  });
+
+  const first = a.start("sess-1", { commandId: "start-a" });
+  const second = b.start("sess-1", { commandId: "start-b" });
+  const settled = await Promise.allSettled([first, second]);
+  assert.equal(hostCalls, 2);
+  assert.equal(settled.filter((entry) => entry.status === "fulfilled").length, 1);
+  const winner = settled[0].status === "fulfilled" ? a : b;
+  const rejected = settled.find((entry) => entry.status === "rejected");
+  assert.ok(rejected);
+  assert.match(
+    String(rejected.reason),
+    /session-running|session-not-ready/
+  );
+  await Promise.race([
+    started,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error("并发 start 未进入执行")), 2_000)
+    )
+  ]);
+  assert.equal(runCalls, 1);
+
+  releaseRun();
+  const snapshot = await winner.wait("sess-1");
+  assert.equal(snapshot.attempts.length, 1);
+  assert.equal(snapshot.status, "completed");
+});
+
+test("SessionService: source 快照保留 taskDesc，proxy losses 显式接受后才启动", async (t) => {
+  const sourceCase = {
+    id: "TC_PROXY",
+    name: "代理用例",
+    semanticId: null,
+    displayId: "TC_PROXY",
+    preconditions: ["已登录"],
+    taskDesc: "原始代理任务描述",
+    screens: ["首页"],
+    feature: null,
+    exploreSteps: [],
+    hintScreens: [],
+    scriptProvenance: { asserts: 1, explores: 0 },
+    actions: [
+      {
+        stepIndex: 0,
+        action: "tap",
+        target: { kind: "text", value: "登录" },
+        expect: { hints: ["首页"] }
+      }
+    ],
+    dependencies: [],
+    engine: "artemis",
+    engineReason: null
+  };
+  let capturedTestsPath = null;
+  const { root, service } = makeService(t, {
+    runTests: async (request) => {
+      capturedTestsPath = request.testsPath;
+      return makeReport({}, { caseId: "plan-proxy", engine: "proxy" });
+    }
+  });
+  const created = await service.createSession({
+    sourceCase,
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "auto"
+  });
+  assert.equal(created.status, "ready");
+  assert.equal((await service.capabilities("sess-1")).observation, "case");
+  const recoveryStore = new SessionStore(root, { ownerId: "owner-b" });
+  assert.deepEqual(await recoveryStore.recoverInterrupted("owner-b"), []);
+
+  await assert.rejects(
+    () => service.start("sess-1", { commandId: "start-no-loss" }),
+    /accepted-loss-required/
+  );
+  const warned = await service.readSnapshot("sess-1");
+  const lossCodes = [
+    ...new Set(
+      warned.warnings
+        .filter((warning) => warning.startsWith("loss:"))
+        .map((warning) => warning.slice("loss:".length).split("@")[0])
+    )
+  ];
+  assert.ok(lossCodes.includes("structured-action-flattened"));
+  assert.equal(warned.status, "ready");
+
+  await service.start("sess-1", {
+    commandId: "start-accepted",
+    acceptedLossCodes: lossCodes
+  });
+  await service.wait("sess-1");
+  assert.ok(capturedTestsPath);
+  const materialized = JSON.parse(fs.readFileSync(capturedTestsPath, "utf8"));
+  assert.equal(materialized.flows[0].taskDesc, "原始代理任务描述");
+});
+
+test("SessionService: testsPath/caseId 也计算 sourceNativeReady，显式 native 拒绝非 native 源", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aos-session-source-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(
+    path.join(root, "tests.json"),
+    JSON.stringify({
+      flows: [
+        {
+          id: "TC_FILE",
+          name: "文件代理用例",
+          taskDesc: "文件任务",
+          screens: ["首页"],
+          engine: "artemis",
+          actions: [
+            {
+              stepIndex: 0,
+              action: "tap",
+              target: { kind: "text", value: "登录" },
+              expect: { hints: ["首页"] }
+            }
+          ],
+          expectations: [{ kind: "assert" }],
+          dependencies: []
+        }
+      ]
+    })
+  );
+  const service = makeServiceAt(t, root, {
+    runtime: { configDirAbs: root }
+  });
+  const created = await service.createSession({
+    testsPath: path.join(root, "tests.json"),
+    caseId: "TC_FILE",
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "auto"
+  });
+  assert.equal(created.status, "ready");
+  assert.equal((await service.capabilities("sess-1")).observation, "case");
+
+  const explicit = makeServiceAt(t, root, {
+    newId: () => "sess-native",
+    runtime: { configDirAbs: root }
+  });
+  await explicit.createSession({
+    testsPath: path.join(root, "tests.json"),
+    caseId: "TC_FILE",
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "native"
+  });
+  await assert.rejects(
+    () => explicit.start("sess-native", { commandId: "start-native" }),
+    /native-source-not-ready/
+  );
+});
+
+test("SessionService: 跨进程 stop 持久化并由 owner 观测后才映射取消", async (t) => {
+  const { root, service } = makeService(t, {
+    runTests: async (request) => {
+      await request.onTracePoll({ traceId: "trace-1", status: "running" });
+      const aborted = request.shouldAbort();
+      return makeReport(
+        {},
+        {
+          caseId: "plan-proxy",
+          engine: "proxy",
+          traceId: "trace-1",
+          status: aborted ? "failed" : "passed",
+          executionVerdict: aborted ? "failed" : "passed",
+          error: aborted ? "任务已取消" : null
+        }
+      );
+    }
+  });
+  await service.createSession({
+    plan: proxyPlan(),
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy"
+  });
+  let startedResolve;
+  const started = new Promise((resolve) => {
+    startedResolve = resolve;
+  });
+  // Recreate with a runTests that blocks until the external stop is issued.
+  const owner = new SessionService(root, {
+    ownerId: "owner-a",
+    newId: () => "sess-1",
+    hostChecks: async () => ({ checks: [], devicePresent: true }),
+    runTests: async (request) => {
+      startedResolve();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await request.onTracePoll({ traceId: "trace-1", status: "running" });
+      const aborted = request.shouldAbort();
+      return makeReport(
+        {},
+        {
+          caseId: "plan-proxy",
+          engine: "proxy",
+          traceId: "trace-1",
+          status: aborted ? "failed" : "passed",
+          executionVerdict: aborted ? "failed" : "passed",
+          error: aborted ? "任务已取消" : null
+        }
+      );
+    }
+  });
+  const other = new SessionService(root, {
+    ownerId: "owner-b",
+    hostChecks: async () => ({ checks: [], devicePresent: true })
+  });
+  await owner.start("sess-1", { commandId: "start-a" });
+  await started;
+  await other.control("sess-1", {
+    commandId: "stop-b",
+    command: { kind: "stop" }
+  });
+  const snapshot = await owner.wait("sess-1");
+  assert.equal(snapshot.stopRequested, true);
+  assert.equal(snapshot.status, "cancelled");
+  assert.equal(snapshot.result.verdict, "unverified");
+  const resultEvent = snapshot.events.find(
+    (event) => event.type === "attempt.result"
+  );
+  assert.equal(resultEvent.payload.stopObserved, true);
+});
+
+test("SessionService: stop 在 running 后、activeRuns 前到达仍由 owner 观测", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aos-session-stop-window-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let other = null;
+  class StopAfterBeginStore extends SessionStore {
+    async beginRun(input) {
+      const result = await super.beginRun(input);
+      if (!result.duplicate && other !== null) {
+        await other.control(result.receipt.sessionId, {
+          commandId: "stop-window",
+          command: { kind: "stop" }
+        });
+      }
+      return result;
+    }
+  }
+  const storeA = new StopAfterBeginStore(root, { ownerId: "owner-a" });
+  const service = new SessionService(root, {
+    store: storeA,
+    ownerId: "owner-a",
+    newId: () => "sess-1",
+    hostChecks: async () => ({ checks: [], devicePresent: true }),
+    runTests: async (request) => {
+      const aborted = request.shouldAbort();
+      return makeReport(
+        {},
+        {
+          caseId: "plan-proxy",
+          engine: "proxy",
+          status: aborted ? "failed" : "passed",
+          executionVerdict: aborted ? "failed" : "passed",
+          error: aborted ? "任务已取消" : null
+        }
+      );
+    }
+  });
+  other = new SessionService(root, { ownerId: "owner-b" });
+  await service.createSession({
+    plan: proxyPlan(),
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy"
+  });
+  await service.start("sess-1", { commandId: "start-window" });
+  const snapshot = await service.wait("sess-1");
+  assert.equal(snapshot.stopRequested, true);
+  assert.equal(snapshot.status, "cancelled");
+  assert.equal(snapshot.result.verdict, "unverified");
+});
+
+test("SessionService: recordAttempt 失败收尾为 error，不留下 running", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aos-session-record-fail-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  class FailingAttemptStore extends SessionStore {
+    async recordAttempt() {
+      throw new Error("disk-full");
+    }
+  }
+  const store = new FailingAttemptStore(root, { ownerId: "owner-a" });
+  const service = new SessionService(root, {
+    store,
+    ownerId: "owner-a",
+    newId: () => "sess-1",
+    hostChecks: async () => ({ checks: [], devicePresent: true }),
+    runTests: async () =>
+      makeReport({}, { caseId: "plan-proxy", engine: "proxy" })
+  });
+  await service.createSession({
+    plan: proxyPlan(),
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy"
+  });
+  await service.start("sess-1", { commandId: "start-record-fail" });
+  const snapshot = await service.wait("sess-1");
+  assert.equal(snapshot.status, "error");
+  assert.equal(snapshot.result.verdict, "unverified");
+  assert.equal(snapshot.result.gate.result, "fail");
+  assert.equal(snapshot.attempts.length, 1);
+  assert.match(snapshot.attempts[0].reason, /disk-full/);
 });
 
 test("SessionService: sourceCase 确定性投影与 getSessionService 缓存", async (t) => {

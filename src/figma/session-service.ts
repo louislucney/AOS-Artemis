@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 
 import { z } from "zod";
@@ -21,10 +22,14 @@ import type { ChatFn } from "../llm/chat.js";
 import { redactSecretValues } from "../redaction.js";
 import { loadWebSecrets, type SecretEntry } from "../web/llm/secrets.js";
 import type { Runtime } from "../runtime.js";
-import { errorMessage } from "../util.js";
+import { errorMessage, writeFileAtomic } from "../util.js";
 import { defaultListDevices } from "../workflow/devices.js";
 import type { GeneratedCase } from "./design-store.js";
 import { loadGeneratedCases } from "./design-store.js";
+import {
+  validateStepDependencies,
+  validateStructuredActions
+} from "./structured-actions.js";
 import {
   evaluateSessionPreconditions,
   type ManualConfirmation,
@@ -73,10 +78,12 @@ import {
 } from "./test-plan.js";
 import {
   SessionStore,
+  type BeginRunContext,
   type CreateSessionInput as StoreCreateSessionInput,
   type SessionAttempt,
   type SessionAttemptKind,
   type SessionAssertionFailures,
+  type SessionCommandReceipt,
   type SessionEvent,
   type SessionResult,
   type SessionSnapshot,
@@ -124,6 +131,7 @@ export interface CreateSessionInput {
 export interface SessionStartOptions {
   commandId: string;
   acceptedWarnings?: string[];
+  acceptedLossCodes?: string[];
   expectedPlanRevision?: number;
   strictSoftAssertions?: boolean;
 }
@@ -151,14 +159,7 @@ export interface ResolvePreconditionInput {
   expectedPlanRevision?: number;
 }
 
-export interface SessionCommandReceipt {
-  receiptId: string;
-  commandId: string;
-  sessionId: string;
-  kind: "start" | "stop" | "retry-case";
-  acceptedAt: string;
-  attemptId?: string;
-}
+export type { SessionCommandReceipt } from "./test-session.js";
 
 export interface SessionRunRequest {
   sessionId: string;
@@ -232,6 +233,8 @@ interface SessionConfig {
   lockedAppPackage: string | null;
   model: string | null;
   resetPolicy?: ResetPolicy | null;
+  /** 创建时是否持久化了安全的 source-case 快照。 */
+  sourceSnapshot?: boolean;
   /** auto 的 native 可用性来自创建时的 source case；显式 plan/goal 不写。 */
   sourceNativeReady?: boolean;
 }
@@ -240,6 +243,7 @@ interface ActiveRun {
   attemptId: string;
   engine: SessionRunEngine;
   abort: boolean;
+  stopObserved: boolean;
   promise: Promise<void>;
 }
 
@@ -260,6 +264,7 @@ const positiveRevisionSchema = z.number().int().positive();
 const startOptionsSchema = z.strictObject({
   commandId: commandIdSchema,
   acceptedWarnings: z.array(z.string()).optional(),
+  acceptedLossCodes: z.array(z.string()).optional(),
   expectedPlanRevision: positiveRevisionSchema.optional(),
   strictSoftAssertions: z.boolean().optional()
 });
@@ -355,29 +360,123 @@ export function sessionAttemptDir(
   );
 }
 
-function nextAttemptId(attempts: readonly SessionAttempt[]): string {
+export function sessionSourceFile(rootPath: string, sessionId: string): string {
+  return path.join(
+    path.resolve(rootPath),
+    ".artemis",
+    "design",
+    "session-sources",
+    `${safeSegment(sessionId, "session-id")}.json`
+  );
+}
+
+const provenanceSchema = z.enum([
+  "explicit",
+  "inferred",
+  "vision-inferred",
+  "runtime-observed",
+  "human-confirmed",
+  "legacy-unknown"
+]);
+
+const sourceCaseSnapshotSchema = z.strictObject({
+  id: z.string().trim().min(1),
+  name: z.string(),
+  semanticId: z.string().nullable(),
+  displayId: z.string().nullable(),
+  preconditions: z.array(z.string()),
+  taskDesc: z.string(),
+  screens: z.array(z.string()),
+  feature: z.string().nullable(),
+  exploreSteps: z.array(
+    z.strictObject({
+      index: z.number().int().nonnegative(),
+      screen: z.string(),
+      provenance: provenanceSchema
+    })
+  ),
+  hintScreens: z.array(
+    z.strictObject({
+      screen: z.string(),
+      hints: z.array(z.string())
+    })
+  ),
+  scriptProvenance: z
+    .strictObject({
+      asserts: z.number().int().nonnegative(),
+      explores: z.number().int().nonnegative()
+    })
+    .nullable(),
+  actions: z.array(z.unknown()),
+  dependencies: z.array(z.unknown()),
+  engine: z.enum(["native", "artemis", "auto"]).nullable(),
+  engineReason: z.string().nullable()
+});
+
+function sourceCaseFromSnapshot(raw: unknown): GeneratedCase | null {
+  const parsed = sourceCaseSnapshotSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  const maxIndex = parsed.data.actions.reduce<number>((max, entry) => {
+    const record = asRecord(entry);
+    return record !== null &&
+      typeof record.stepIndex === "number" &&
+      Number.isInteger(record.stepIndex)
+      ? Math.max(max, record.stepIndex)
+      : max;
+  }, -1);
+  const actions = validateStructuredActions(
+    parsed.data.actions,
+    Math.max(maxIndex + 1, 1)
+  );
+  if (actions.errors.length > 0) return null;
+  return {
+    ...parsed.data,
+    actions: actions.actions,
+    dependencies: validateStepDependencies(parsed.data.dependencies)
+  };
+}
+
+function writeSourceSnapshot(
+  rootPath: string,
+  sessionId: string,
+  sourceCase: GeneratedCase
+): void {
+  const snapshot = sourceCaseSnapshotSchema.parse(sourceCase);
+  writeFileAtomic(
+    sessionSourceFile(rootPath, sessionId),
+    `${JSON.stringify({ schemaVersion: 1, sourceCase: snapshot }, null, 2)}\n`
+  );
+}
+
+function readSourceSnapshot(
+  rootPath: string,
+  sessionId: string
+): GeneratedCase | null {
+  try {
+    const parsed = JSON.parse(
+      fs.readFileSync(sessionSourceFile(rootPath, sessionId), "utf8")
+    ) as unknown;
+    const record = asRecord(parsed);
+    if (record === null || record.schemaVersion !== 1) return null;
+    return sourceCaseFromSnapshot(record.sourceCase);
+  } catch {
+    return null;
+  }
+}
+
+function nextAttemptIdForSession(
+  rootPath: string,
+  sessionId: string,
+  attempts: readonly SessionAttempt[]
+): string {
   let number = attempts.length + 1;
-  while (attempts.some((attempt) => attempt.attemptId === `attempt-${String(number)}`)) {
+  while (
+    attempts.some((attempt) => attempt.attemptId === `attempt-${String(number)}`) ||
+    fs.existsSync(sessionAttemptDir(rootPath, sessionId, `attempt-${String(number)}`))
+  ) {
     number += 1;
   }
   return `attempt-${String(number)}`;
-}
-
-function receiptFor(
-  sessionId: string,
-  commandId: string,
-  kind: SessionCommandReceipt["kind"],
-  acceptedAt: string,
-  attemptId?: string
-): SessionCommandReceipt {
-  return {
-    receiptId: `receipt-${commandId}`,
-    commandId,
-    sessionId,
-    kind,
-    acceptedAt,
-    ...(attemptId === undefined ? {} : { attemptId })
-  };
 }
 
 function findReceipt(
@@ -426,6 +525,9 @@ function readConfig(snapshot: SessionSnapshot): SessionConfig {
     lockedAppPackage: asText(payload?.lockedAppPackage),
     model: asText(payload?.model),
     resetPolicy,
+    ...(typeof payload?.sourceSnapshot === "boolean"
+      ? { sourceSnapshot: payload.sourceSnapshot }
+      : {}),
     ...(typeof payload?.sourceNativeReady === "boolean"
       ? { sourceNativeReady: payload.sourceNativeReady }
       : {})
@@ -434,6 +536,7 @@ function readConfig(snapshot: SessionSnapshot): SessionConfig {
 
 function readLastRunOptions(snapshot: SessionSnapshot): {
   acceptedWarnings?: string[];
+  acceptedLossCodes?: string[];
   strictSoftAssertions?: boolean;
 } {
   const event = [...snapshot.events]
@@ -441,7 +544,12 @@ function readLastRunOptions(snapshot: SessionSnapshot): {
     .find((entry) => entry.type === "session.run-started");
   const payload = asRecord(event?.payload);
   return {
-    ...(payload === null ? {} : { acceptedWarnings: asStringArray(payload.acceptedWarnings) }),
+    ...(payload === null
+      ? {}
+      : {
+          acceptedWarnings: asStringArray(payload.acceptedWarnings),
+          acceptedLossCodes: asStringArray(payload.acceptedLossCodes)
+        }),
     ...(payload !== null && typeof payload.strictSoftAssertions === "boolean"
       ? { strictSoftAssertions: payload.strictSoftAssertions }
       : {})
@@ -545,6 +653,24 @@ function formatCompileFailure(issues: readonly { code: string; stepId?: string }
     .join(",")}`;
 }
 
+function lossWarningText(code: string, stepId?: string): string {
+  return stepId === undefined ? `loss:${code}` : `loss:${code}@${stepId}`;
+}
+
+function snapshotWarnings(snapshot: SessionSnapshot): string[] {
+  const warnings = new Set(snapshot.warnings);
+  for (const event of snapshot.events) {
+    if (event.type !== "session.warning") continue;
+    const payload = asRecord(event.payload);
+    const code = asText(payload?.code);
+    if (code === null) continue;
+    const revision = asPositiveInt(payload?.planRevision);
+    if (revision !== null && revision !== snapshot.planRevision) continue;
+    warnings.add(lossWarningText(code, asText(payload?.stepId) ?? undefined));
+  }
+  return [...warnings];
+}
+
 function invertStepIndex(stepIndexById: Readonly<Record<string, number>>): Record<number, string> {
   const out: Record<number, string> = {};
   for (const [stepId, index] of Object.entries(stepIndexById)) out[index] = stepId;
@@ -594,10 +720,11 @@ function mapRunOutcome(
   report: SuiteRunReport,
   caseResult: SuiteCaseResult | undefined,
   engine: SessionRunEngine,
-  stopRequested: boolean
+  stopRequested: boolean,
+  stopObserved: boolean
 ): RunMapping {
   if (caseResult === undefined) {
-    if (stopRequested) {
+    if (stopRequested && stopObserved) {
       return {
         status: "cancelled",
         verdict: "unverified",
@@ -617,7 +744,8 @@ function mapRunOutcome(
   }
 
   const counters = readAssertionFailures(caseResult.assertionFailures);
-  if (counters === null || (report.unknownAssertionCounters ?? 0) > 0) {
+  const unknownCounters = report.unknownAssertionCounters;
+  if (counters === null || !isCounter(unknownCounters)) {
     return {
       status: "error",
       verdict: "unverified",
@@ -625,8 +753,16 @@ function mapRunOutcome(
       reason: "assertion-counters-unknown"
     };
   }
+  if (unknownCounters > 0) {
+    return {
+      status: "error",
+      verdict: "unverified",
+      assertionFailures: counters,
+      reason: "assertion-counters-unknown"
+    };
+  }
 
-  if (stopRequested && engine === "proxy" && caseResult.status !== "passed") {
+  if (stopRequested && stopObserved && engine === "proxy" && caseResult.status !== "passed") {
     return {
       status: "cancelled",
       verdict: "unverified",
@@ -635,7 +771,12 @@ function mapRunOutcome(
       unverifiedCause: "no-executed"
     };
   }
-  if (stopRequested && engine === "native" && report.executed === 0) {
+  if (
+    stopRequested &&
+    stopObserved &&
+    engine === "native" &&
+    report.executed === 0
+  ) {
     return {
       status: "cancelled",
       verdict: "unverified",
@@ -903,7 +1044,25 @@ export class SessionService {
     }).catch(() => []);
   }
 
-  private async buildPlan(input: CreateSessionInput, sessionId: string): Promise<TestPlan> {
+  private resolveSourceCase(input: CreateSessionInput): GeneratedCase | null {
+    if (input.sourceCase !== undefined) return input.sourceCase;
+    if (input.testsPath === undefined && input.caseId === undefined) return null;
+    if (this.runtime === null) throw new Error("session-runtime-required");
+    const cases = loadGeneratedCases(this.runtime.configDirAbs, {
+      ...(input.testsPath === undefined ? {} : { testsPath: input.testsPath })
+    });
+    const found = cases?.find((entry) => entry.id === input.caseId);
+    if (found === undefined) {
+      throw new Error(`session-case-not-found:${input.caseId ?? ""}`);
+    }
+    return found;
+  }
+
+  private async buildPlan(
+    input: CreateSessionInput,
+    sessionId: string,
+    sourceCase: GeneratedCase | null
+  ): Promise<TestPlan> {
     if (input.plan !== undefined) {
       const plan = testPlanSchema.parse(input.plan);
       if (plan.revision !== 1) {
@@ -911,21 +1070,8 @@ export class SessionService {
       }
       return plan;
     }
-    if (input.sourceCase !== undefined) {
-      return planFromGeneratedCase(input.sourceCase, {
-        planId: input.planId ?? `plan-${sessionId}`
-      });
-    }
-    if (input.testsPath !== undefined || input.caseId !== undefined) {
-      if (this.runtime === null) throw new Error("session-runtime-required");
-      const cases = loadGeneratedCases(this.runtime.configDirAbs, {
-        ...(input.testsPath === undefined ? {} : { testsPath: input.testsPath })
-      });
-      const found = cases?.find((entry) => entry.id === input.caseId);
-      if (found === undefined) {
-        throw new Error(`session-case-not-found:${input.caseId ?? ""}`);
-      }
-      return planFromGeneratedCase(found, {
+    if (sourceCase !== null) {
+      return planFromGeneratedCase(sourceCase, {
         planId: input.planId ?? `plan-${sessionId}`
       });
     }
@@ -1020,7 +1166,9 @@ export class SessionService {
       throw new Error(`invalid-engine:${String(engine)}`);
     }
     const sessionId = input.id ?? this.newId();
-    const plan = await this.buildPlan(input, sessionId);
+    const sourceCase = this.resolveSourceCase(input);
+    if (sourceCase !== null) sourceCaseSnapshotSchema.parse(sourceCase);
+    const plan = await this.buildPlan(input, sessionId, sourceCase);
     const intent: TestIntent = input.intent ?? {
       goal: plan.source.intent,
       platforms: [input.platform]
@@ -1038,6 +1186,9 @@ export class SessionService {
       deviceSerial: input.deviceSerial
     };
     await this.store.create(createInput);
+    if (sourceCase !== null) {
+      writeSourceSnapshot(this.rootPath, sessionId, sourceCase);
+    }
     await this.store.savePlan({ sessionId, plan, expectedRevision: 1 });
     for (const confirmation of input.manualConfirmations ?? []) {
       await this.appendConfirmation(sessionId, confirmation);
@@ -1048,12 +1199,13 @@ export class SessionService {
       lockedAppPackage: input.lockedAppPackage ?? null,
       model: input.model ?? null,
       ...(input.resetPolicy === undefined ? {} : { resetPolicy: input.resetPolicy }),
-      ...(input.sourceCase === undefined
+      ...(sourceCase === null
         ? {}
         : {
+            sourceSnapshot: true,
             sourceNativeReady:
-              isNativeReadySource(input.sourceCase) &&
-              input.sourceCase.exploreSteps.length === 0
+              isNativeReadySource(sourceCase) &&
+              sourceCase.exploreSteps.length === 0
           })
     };
     await this.store.appendEvent(sessionId, {
@@ -1075,7 +1227,7 @@ export class SessionService {
     await this.store.updateSession(sessionId, {
       status: evaluation.status === "ready" ? "ready" : "needs-input"
     });
-    return this.store.readSnapshot(sessionId);
+    return this.readSnapshot(sessionId);
   }
 
   async updatePlan(sessionId: string, input: UpdatePlanInput): Promise<SessionSnapshot> {
@@ -1114,7 +1266,7 @@ export class SessionService {
       type: "plan.updated",
       payload: { planId: next.id, revision: next.revision }
     });
-    return this.store.readSnapshot(sessionId);
+    return this.readSnapshot(sessionId);
   }
 
   async regenerateStep(
@@ -1162,7 +1314,7 @@ export class SessionService {
       type: "plan.updated",
       payload: { planId: next.id, revision: next.revision, stepId: parsed.stepId }
     });
-    return this.store.readSnapshot(sessionId);
+    return this.readSnapshot(sessionId);
   }
 
   async regeneratePlan(
@@ -1206,7 +1358,7 @@ export class SessionService {
       type: "plan.regenerated",
       payload: { planId: next.id, revision: next.revision }
     });
-    return this.store.readSnapshot(sessionId);
+    return this.readSnapshot(sessionId);
   }
 
   async resolvePrecondition(
@@ -1240,7 +1392,7 @@ export class SessionService {
       await this.loadSecrets(),
       readConfirmations(refreshed)
     );
-    return this.store.readSnapshot(sessionId);
+    return this.readSnapshot(sessionId);
   }
 
   async start(
@@ -1297,11 +1449,26 @@ export class SessionService {
       throw new Error(`plan-missing:${snapshot.planId}@${String(snapshot.planRevision)}`);
     }
     const config = readConfig(snapshot);
+    const sourceCase =
+      config.sourceSnapshot === true
+        ? readSourceSnapshot(this.rootPath, sessionId)
+        : null;
+    if (config.sourceSnapshot === true && sourceCase === null) {
+      throw new Error(`source-snapshot-invalid:${sessionId}`);
+    }
     const engine = resolveEngine(config.engine, plan, config.sourceNativeReady);
+    if (
+      engine === "native" &&
+      sourceCase !== null &&
+      (!isNativeReadySource(sourceCase) || sourceCase.exploreSteps.length > 0)
+    ) {
+      throw new Error("native-source-not-ready:source");
+    }
     const secrets = await this.loadSecrets();
     const confirmations = readConfirmations(snapshot);
     const completedManual = completedManualStepIds(plan, confirmations, plan.revision);
     const compileOptions = {
+      ...(sourceCase === null ? {} : { sourceCase }),
       completedManualStepIds: completedManual,
       lockedAppPackage: config.lockedAppPackage,
       resetPolicy: config.resetPolicy ?? launchReset(plan)
@@ -1353,6 +1520,45 @@ export class SessionService {
         `precondition-unmet:${evaluation.issues.map((issue) => issue.code).join(",")}`
       );
     }
+    const losses = compiled.engine === "proxy" ? compiled.losses : [];
+    const lossCodes = [...new Set(losses.map((loss) => loss.code))];
+    if (lossCodes.length > 0) {
+      const existing = new Set(
+        snapshot.events
+          .filter((event) => event.type === "session.warning")
+          .map((event) => {
+            const payload = asRecord(event.payload);
+            const code = asText(payload?.code);
+            const stepId = asText(payload?.stepId);
+            const revision = asPositiveInt(payload?.planRevision);
+            return code === null
+              ? null
+              : `${code}\u0000${stepId ?? ""}\u0000${String(revision ?? "")}`;
+          })
+          .filter((key): key is string => key !== null)
+      );
+      for (const loss of losses) {
+        const key = `${loss.code}\u0000${loss.stepId ?? ""}\u0000${String(plan.revision)}`;
+        if (existing.has(key)) continue;
+        await this.store.appendEvent(sessionId, {
+          type: "session.warning",
+          payload: {
+            code: loss.code,
+            ...(loss.stepId === undefined ? {} : { stepId: loss.stepId }),
+            planRevision: plan.revision
+          }
+        });
+      }
+      const acceptedLosses = new Set(options.acceptedLossCodes ?? []);
+      const missing = lossCodes.filter((code) => !acceptedLosses.has(code));
+      if (missing.length > 0) {
+        throw new Error(`accepted-loss-required:${missing.join(",")}`);
+      }
+      await this.store.appendEvent(sessionId, {
+        type: "session.warning-accepted",
+        payload: { codes: lossCodes, planRevision: plan.revision }
+      });
+    }
     for (const risk of gate.riskEvents) {
       await this.store.appendEvent(sessionId, {
         type: "host.risk-accepted",
@@ -1362,63 +1568,61 @@ export class SessionService {
 
     const strictSoftAssertions =
       options.strictSoftAssertions ?? config.strictSoftAssertions;
-    const attemptId = nextAttemptId(snapshot.attempts);
-    const directory = sessionAttemptDir(this.rootPath, sessionId, attemptId);
-    const materialized = materializeCompiledCase(compiled, directory);
     const acceptedWarnings = options.acceptedWarnings ?? [];
-    const receipt = receiptFor(
-      sessionId,
-      options.commandId,
-      kind === "initial" ? "start" : "retry-case",
-      this.nowIso(),
-      attemptId
+    const acceptedLossCodes = lossCodes.filter((code) =>
+      (options.acceptedLossCodes ?? []).includes(code)
     );
-    await this.store.appendEvent(sessionId, {
-      type: "command.received",
-      payload: receipt
-    });
-    await this.store.updateSession(sessionId, {
-      status: "running",
-      stopRequested: false,
-      finishedAt: null
-    });
-    await this.store.appendEvent(sessionId, {
-      type: "session.run-started",
-      attemptId,
-      payload: {
+    let testsPath: string | null = null;
+    const begun = await this.store.beginRun({
+      sessionId,
+      commandId: options.commandId,
+      kind,
+      expectedPlanRevision: snapshot.planRevision,
+      reserveAttemptId: (attempts) =>
+        nextAttemptIdForSession(this.rootPath, sessionId, attempts),
+      materialize: (context) => {
+        testsPath = materializeCompiledCase(
+          compiled,
+          sessionAttemptDir(this.rootPath, sessionId, context.attemptId)
+        ).testsPath;
+      },
+      buildRunStartedPayload: (context: BeginRunContext) => ({
         engine,
         planRevision: plan.revision,
         strictSoftAssertions,
         acceptedWarnings,
-        receiptId: receipt.receiptId
-      }
-    });
-    await this.store.appendEvent(sessionId, {
-      type: "attempt.started",
-      attemptId,
-      payload: {
+        acceptedLossCodes,
+        receiptId: `receipt-${options.commandId}`,
+        attemptId: context.attemptId
+      }),
+      buildAttemptStartedPayload: () => ({
         kind,
         engine,
         planRevision: plan.revision,
         commandId: options.commandId
-      }
+      })
     });
+    if (begun.duplicate) return begun.receipt;
+    if (begun.attemptId === null || testsPath === null) {
+      throw new Error(`session-start-incomplete:${sessionId}`);
+    }
 
     const state: ActiveRun = {
-      attemptId,
+      attemptId: begun.attemptId,
       engine,
       abort: false,
+      stopObserved: false,
       promise: Promise.resolve()
     };
     this.activeRuns.set(sessionId, state);
     state.promise = this.runAttempt({
-      session: snapshot,
-      plan,
-      attemptId,
+      session: begun.session,
+      plan: begun.plan ?? plan,
+      attemptId: begun.attemptId,
       kind,
       engine,
       compiled,
-      testsPath: materialized.testsPath,
+      testsPath,
       secrets,
       resetPolicy: evaluation.resetPolicy,
       lockedAppPackage: compiled.lockedAppPackage,
@@ -1436,7 +1640,7 @@ export class SessionService {
           this.activeRuns.delete(sessionId);
         }
       });
-    return receipt;
+    return begun.receipt;
   }
 
   async wait(sessionId: string): Promise<SessionSnapshot> {
@@ -1474,35 +1678,14 @@ export class SessionService {
     if (unsupported !== null) throw new Error(unsupported);
 
     if (parsed.command.kind === "stop") {
-      if (isTerminal(snapshot.status)) {
-        throw new Error(`session-terminal:${snapshot.status}`);
-      }
-      if (snapshot.status !== "running") {
-        throw new Error(`session-not-running:${snapshot.status}`);
-      }
+      const stopped = await this.store.requestStop({
+        sessionId,
+        commandId: parsed.commandId,
+        stop: capabilities.stop
+      });
       const active = this.activeRuns.get(sessionId);
       if (active !== undefined) active.abort = true;
-      await this.store.updateSession(sessionId, { stopRequested: true });
-      const receipt = receiptFor(
-        sessionId,
-        parsed.commandId,
-        "stop",
-        this.nowIso(),
-        active?.attemptId
-      );
-      await this.store.appendEvent(sessionId, {
-        type: "command.received",
-        payload: receipt
-      });
-      await this.store.appendEvent(sessionId, {
-        type: "control.stop",
-        attemptId: active?.attemptId,
-        payload: {
-          commandId: parsed.commandId,
-          stop: capabilities.stop
-        }
-      });
-      return receipt;
+      return stopped.receipt;
     }
 
     if (parsed.command.kind === "retry-case") {
@@ -1520,6 +1703,9 @@ export class SessionService {
           ...(previous.acceptedWarnings === undefined
             ? {}
             : { acceptedWarnings: previous.acceptedWarnings }),
+          ...(previous.acceptedLossCodes === undefined
+            ? {}
+            : { acceptedLossCodes: previous.acceptedLossCodes }),
           ...(previous.strictSoftAssertions === undefined
             ? {}
             : { strictSoftAssertions: previous.strictSoftAssertions })
@@ -1543,7 +1729,8 @@ export class SessionService {
   }
 
   async readSnapshot(sessionId: string): Promise<SessionSnapshot> {
-    return this.store.readSnapshot(sessionId);
+    const snapshot = await this.store.readSnapshot(sessionId);
+    return { ...snapshot, warnings: snapshotWarnings(snapshot) };
   }
 
   async recoverInterrupted(): Promise<TestSession[]> {
@@ -1628,6 +1815,7 @@ export class SessionService {
       capabilities,
       terminal: isTerminal(snapshot.status),
       stopRequested: snapshot.stopRequested === true,
+      stopObserved: payload?.stopObserved === true,
       engine: asText(payload?.engine),
       ...(typeof payload?.unresolvedAssertions === "number"
         ? { unresolvedAssertions: payload.unresolvedAssertions }
@@ -1648,7 +1836,7 @@ export class SessionService {
       result: snapshot.result,
       attempts: snapshot.attempts,
       events: snapshot.events,
-      warnings: snapshot.warnings,
+      warnings: snapshotWarnings(snapshot),
       capabilities,
       triage: buildSessionTriage(snapshot.result, evidence)
     };
@@ -1759,6 +1947,18 @@ export class SessionService {
     let traceId: string | null = null;
     let observedTraceStatus = new Map<number, string>();
 
+    const observeStop = async (): Promise<void> => {
+      if (input.state.abort) {
+        input.state.stopObserved = true;
+        return;
+      }
+      const current = await this.store.get(input.session.id);
+      if (current?.stopRequested === true) {
+        input.state.abort = true;
+        input.state.stopObserved = true;
+      }
+    };
+
     const recordStep = (
       index: number,
       status: unknown,
@@ -1777,6 +1977,7 @@ export class SessionService {
     };
 
     const onCaseEvent: NonNullable<SuiteRunOptions["onCaseEvent"]> = async (event) => {
+      await observeStop();
       if (event.traceId !== null) traceId = event.traceId;
       await this.store.appendEvent(input.session.id, {
         type: event.phase === "start" ? "case.start" : "case.finish",
@@ -1824,6 +2025,7 @@ export class SessionService {
     };
 
     const onTracePoll: NonNullable<SuiteRunOptions["onTracePoll"]> = async (event) => {
+      await observeStop();
       traceId = event.traceId;
       if (input.session.platform !== "ios") return;
       const observed = this.readTraceSteps(event.traceId);
@@ -1852,6 +2054,7 @@ export class SessionService {
     };
 
     try {
+      await observeStop();
       const runValue = await this.runTests({
         sessionId: input.session.id,
         attemptId: input.attemptId,
@@ -1871,7 +2074,10 @@ export class SessionService {
         onCaseEvent,
         onStepEvent,
         onTracePoll,
-        shouldAbort: () => input.state.abort
+        shouldAbort: () => {
+          if (input.state.abort) input.state.stopObserved = true;
+          return input.state.abort;
+        }
       });
       const outcome = isRunOutcome(runValue)
         ? runValue
@@ -1898,11 +2104,13 @@ export class SessionService {
       const latest = await this.store.get(input.session.id);
       const stopRequested =
         input.state.abort || latest?.stopRequested === true;
+      const stopObserved = input.state.stopObserved;
       const mapping = mapRunOutcome(
         report,
         caseResult,
         input.engine,
-        stopRequested
+        stopRequested,
+        stopObserved
       );
       const failure =
         caseResult?.failure === null || caseResult?.failure === undefined
@@ -1934,6 +2142,7 @@ export class SessionService {
             runId: outcome.runId ?? null,
             engine: input.engine,
             stopRequested,
+            stopObserved,
             realtime: false,
             traceSteps: finalTrace ?? [],
             logs,
@@ -1974,6 +2183,7 @@ export class SessionService {
           failure: null,
           engine: input.engine,
           stopRequested: input.state.abort,
+          stopObserved: input.state.stopObserved,
           realtime: false,
           traceSteps: []
         }
@@ -2007,14 +2217,13 @@ export class SessionService {
         `Guided Session attempt 写入失败：${attempt.sessionId}/${attempt.attemptId} · ${errorMessage(error)}`
       );
       try {
-        await this.store.appendEvent(attempt.sessionId, {
-          type: "attempt.record-failed",
+        await this.store.markRunFailed(attempt.sessionId, {
           attemptId: attempt.attemptId,
-          payload: { reason: errorMessage(error) }
+          reason: `record-attempt-failed: ${errorMessage(error)}`
         });
-      } catch (appendError) {
+      } catch (markError) {
         logWarn(
-          `Guided Session 失败事件写入失败：${attempt.sessionId}/${attempt.attemptId} · ${errorMessage(appendError)}`
+          `Guided Session 失败会话收尾失败：${attempt.sessionId}/${attempt.attemptId} · ${errorMessage(markError)}`
         );
       }
     }

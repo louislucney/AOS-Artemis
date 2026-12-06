@@ -32,6 +32,7 @@ export interface SessionTriageEvidence {
   capabilities?: ExecutionCapabilities | null;
   terminal?: boolean;
   stopRequested?: boolean;
+  stopObserved?: boolean;
   engine?: string | null;
   unresolvedAssertions?: number;
   unverifiedCause?: SessionUnverifiedCause | null;
@@ -49,6 +50,7 @@ export interface SessionTriageLink {
 
 export type SessionTriageNextStepKind =
   | "retry-case"
+  | "new-session"
   | "inspect-trace"
   | "review-crash"
   | "fix-environment"
@@ -184,7 +186,8 @@ function nextStepsFor(
   evidence: SessionTriageEvidence,
   domain: FailureDomain | null,
   crashes: readonly string[],
-  unverifiedCause: SessionUnverifiedCause | null
+  unverifiedCause: SessionUnverifiedCause | null,
+  firstGateFailed: boolean
 ): SessionTriageNextStep[] {
   if (verdict === null) {
     return [{ kind: "none", label: "尚未执行：先解决前置条件", available: false }];
@@ -212,13 +215,23 @@ function nextStepsFor(
   const retry = (): void =>
     add(
       "retry-case",
-      "重跑该用例",
+      firstGateFailed
+        ? "重跑该用例（仅诊断，不能洗绿首次门禁）"
+        : "重跑该用例",
       canRetry,
       canRetry ? undefined : "会话未结束或引擎不支持重跑"
     );
+  const newSession = (): void =>
+    add("new-session", "创建新 Session（全新门禁）", true);
   const inspect = (): void => {
     if (hasTrace) add("inspect-trace", "查看执行轨迹与证据");
   };
+  if (
+    firstGateFailed &&
+    (verdict === "passed" || verdict === "passed-with-warnings")
+  ) {
+    newSession();
+  }
 
   if (verdict === "failed") {
     switch (domain ?? "unclassified") {
@@ -254,7 +267,11 @@ function nextStepsFor(
         retry();
         break;
       case "case-defect":
-        add("edit-plan", "修正测试计划后重跑");
+        if (evidence.terminal === true) {
+          newSession();
+        } else {
+          add("edit-plan", "修正测试计划后重跑");
+        }
         inspect();
         retry();
         break;
@@ -306,11 +323,15 @@ export function buildSessionTriage(
       : null);
   const notes: string[] = [];
   if (evidence.stopRequested === true) {
-    notes.push(
-      verdict === "unverified"
-        ? "停止已生效：当前用例未完成，结果未验证"
-        : "已请求停止：该次尝试保留了实际执行结果"
-    );
+    if (evidence.stopObserved === false) {
+      notes.push("已请求停止，但该次结果未被停止中断");
+    } else {
+      notes.push(
+        verdict === "unverified"
+          ? "停止已生效：当前用例未完成，结果未验证"
+          : "已请求停止：该次尝试保留了实际执行结果"
+      );
+    }
   }
   if ((evidence.unresolvedAssertions ?? 0) > 0) {
     notes.push(`未核对断言 ${String(evidence.unresolvedAssertions)} 条`);
@@ -348,6 +369,18 @@ export function buildSessionTriage(
   }
 
   const crashes = crashEvidence(evidence);
+  const firstGateFailed =
+    gate?.result === "fail" && evidence.terminal !== false;
+  if (
+    firstGateFailed &&
+    (verdict === "passed" || verdict === "passed-with-warnings")
+  ) {
+    summary = `最新执行已通过，但首次完整 attempt 门禁失败：${
+      gate?.reasons.join("、") || "未提供原因"
+    }`;
+    reason = "首次门禁是发布授权；重试只用于诊断，不能洗绿首次失败。";
+    notes.push("首次门禁不可被重试洗绿；需要干净门禁请创建新 Session。");
+  }
   return {
     schemaVersion: 1,
     generatedBy: "deterministic",
@@ -359,7 +392,14 @@ export function buildSessionTriage(
     summary,
     reason,
     evidence: evidenceLinks(evidence),
-    nextSteps: nextStepsFor(verdict, evidence, domain, crashes, unverifiedCause),
+    nextSteps: nextStepsFor(
+      verdict,
+      evidence,
+      domain,
+      crashes,
+      unverifiedCause,
+      firstGateFailed
+    ),
     notes,
     advisory: null,
     sideEffects: { ...SIDE_EFFECTS }

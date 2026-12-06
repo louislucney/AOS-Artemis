@@ -159,6 +159,61 @@ export interface SavePlanInput {
   expectedRevision: number;
 }
 
+export type SessionReceiptKind = "start" | "stop" | "retry-case";
+
+export interface SessionCommandReceipt {
+  receiptId: string;
+  commandId: string;
+  sessionId: string;
+  kind: SessionReceiptKind;
+  acceptedAt: string;
+  attemptId?: string;
+}
+
+export interface BeginRunContext {
+  session: TestSession;
+  plan: TestPlan;
+  attemptId: string;
+}
+
+export interface BeginRunInput {
+  sessionId: string;
+  commandId: string;
+  kind: "initial" | "retry-case";
+  expectedPlanRevision?: number;
+  /** Reserve a filesystem-safe attempt id while holding the session lock. */
+  reserveAttemptId?: (attempts: readonly SessionAttempt[]) => string;
+  /** Exclusive attempt materialization (tests.json) while holding the session lock. */
+  materialize: (context: BeginRunContext) => void | Promise<void>;
+  buildRunStartedPayload?: (context: BeginRunContext) => unknown;
+  buildAttemptStartedPayload?: (context: BeginRunContext) => unknown;
+}
+
+export interface BeginRunResult {
+  receipt: SessionCommandReceipt;
+  duplicate: boolean;
+  session: TestSession;
+  plan: TestPlan | null;
+  attemptId: string | null;
+}
+
+export interface RequestStopInput {
+  sessionId: string;
+  commandId: string;
+  stop: "case-boundary" | "current-case" | "step" | "none";
+}
+
+export interface RequestStopResult {
+  receipt: SessionCommandReceipt;
+  duplicate: boolean;
+  session: TestSession;
+}
+
+export interface MarkRunFailedInput {
+  attemptId?: string;
+  reason: string;
+}
+
 export interface SessionStoreOptions {
   ownerId?: string;
   now?: () => Date;
@@ -427,6 +482,31 @@ function uniqueAttemptId(
   return `${base}-${String(suffix)}`;
 }
 
+function nextRunAttemptId(attempts: readonly SessionAttempt[]): string {
+  let number = attempts.length + 1;
+  while (attempts.some((attempt) => attempt.attemptId === `attempt-${String(number)}`)) {
+    number += 1;
+  }
+  return `attempt-${String(number)}`;
+}
+
+function receiptFor(
+  sessionId: string,
+  commandId: string,
+  kind: SessionReceiptKind,
+  acceptedAt: string,
+  attemptId?: string
+): SessionCommandReceipt {
+  return {
+    receiptId: `receipt-${commandId}`,
+    commandId,
+    sessionId,
+    kind,
+    acceptedAt,
+    ...(attemptId === undefined ? {} : { attemptId })
+  };
+}
+
 function attemptReason(attempt: SessionAttempt, fallback: string): string {
   const reason = attempt.reason?.trim();
   return reason === undefined || reason === "" ? fallback : reason;
@@ -597,6 +677,39 @@ export class SessionStore {
     return { events, warnings };
   }
 
+  private findReceiptLocked(
+    sessionId: string,
+    commandId: string
+  ): SessionCommandReceipt | null {
+    for (const event of this.scanEvents(sessionId).events) {
+      if (event.type !== "command.received") continue;
+      const payload =
+        event.payload !== null &&
+        typeof event.payload === "object" &&
+        !Array.isArray(event.payload)
+          ? (event.payload as Record<string, unknown>)
+          : null;
+      if (payload === null || payload.commandId !== commandId) continue;
+      const kind = payload.kind;
+      if (
+        typeof payload.receiptId !== "string" ||
+        typeof payload.acceptedAt !== "string" ||
+        (kind !== "start" && kind !== "stop" && kind !== "retry-case")
+      ) {
+        continue;
+      }
+      return {
+        receiptId: payload.receiptId,
+        commandId,
+        sessionId,
+        kind,
+        acceptedAt: payload.acceptedAt,
+        ...(typeof payload.attemptId === "string" ? { attemptId: payload.attemptId } : {})
+      };
+    }
+    return null;
+  }
+
   private readPlanSnapshot(
     session: TestSession
   ): { plan: TestPlan | null; warning: string | null } {
@@ -754,6 +867,222 @@ export class SessionStore {
         payload: { planId: plan.id, revision: plan.revision }
       });
       return structuredClone(plan);
+    });
+  }
+
+  async beginRun(input: BeginRunInput): Promise<BeginRunResult> {
+    return this.withSessionLock(input.sessionId, async () => {
+      const document = this.requireDocument(input.sessionId);
+      const existing = this.findReceiptLocked(input.sessionId, input.commandId);
+      if (existing !== null) {
+        const planRead = this.readPlanSnapshot(document.session);
+        return {
+          receipt: existing,
+          duplicate: true,
+          session: structuredClone(document.session),
+          plan: planRead.plan === null ? null : structuredClone(planRead.plan),
+          attemptId: existing.attemptId ?? null
+        };
+      }
+      if (
+        input.expectedPlanRevision !== undefined &&
+        input.expectedPlanRevision !== document.session.planRevision
+      ) {
+        throw new Error(
+          `stale-plan: 期望 revision ${String(input.expectedPlanRevision)}，当前 ${String(document.session.planRevision)}`
+        );
+      }
+      if (input.kind === "retry-case") {
+        if (!TERMINAL_SESSION_STATUSES.has(document.session.status)) {
+          throw new Error(`session-not-terminal:${document.session.status}`);
+        }
+      } else if (TERMINAL_SESSION_STATUSES.has(document.session.status)) {
+        throw new Error(`session-terminal:${document.session.status}`);
+      } else if (
+        document.session.status !== "ready" &&
+        document.session.status !== "needs-input"
+      ) {
+        throw new Error(`session-not-ready:${document.session.status}`);
+      }
+      const planRead = this.readPlanSnapshot(document.session);
+      if (planRead.plan === null) {
+        throw new Error(
+          `plan-missing:${document.session.planId}@${String(document.session.planRevision)}`
+        );
+      }
+      const attemptId = input.reserveAttemptId
+        ? input.reserveAttemptId(document.attempts)
+        : nextRunAttemptId(document.attempts);
+      assertSegment(attemptId, "attempt-id");
+      const context: BeginRunContext = {
+        session: structuredClone(document.session),
+        plan: structuredClone(planRead.plan),
+        attemptId
+      };
+      const runStartedPayload = input.buildRunStartedPayload?.(context);
+      const attemptStartedPayload = input.buildAttemptStartedPayload?.(context);
+      await input.materialize(context);
+
+      const acceptedAt = this.nowIso();
+      const receipt = receiptFor(
+        input.sessionId,
+        input.commandId,
+        input.kind === "initial" ? "start" : "retry-case",
+        acceptedAt,
+        attemptId
+      );
+      const session = testSessionSchema.parse({
+        ...document.session,
+        status: "running",
+        stopRequested: false,
+        startedAt: document.session.startedAt ?? acceptedAt,
+        finishedAt: null
+      });
+      document.session = session;
+      document.updatedAt = acceptedAt;
+      this.writeDocument(document);
+      this.appendEventLocked(input.sessionId, {
+        type: "session.updated",
+        payload: { status: "running" }
+      });
+      this.appendEventLocked(input.sessionId, {
+        type: "command.received",
+        payload: receipt
+      });
+      this.appendEventLocked(input.sessionId, {
+        type: "session.run-started",
+        attemptId,
+        payload: runStartedPayload ?? {}
+      });
+      this.appendEventLocked(input.sessionId, {
+        type: "attempt.started",
+        attemptId,
+        payload: attemptStartedPayload ?? {}
+      });
+      return {
+        receipt,
+        duplicate: false,
+        session: structuredClone(session),
+        plan: structuredClone(planRead.plan),
+        attemptId
+      };
+    });
+  }
+
+  async requestStop(input: RequestStopInput): Promise<RequestStopResult> {
+    return this.withSessionLock(input.sessionId, async () => {
+      const document = this.requireDocument(input.sessionId);
+      const existing = this.findReceiptLocked(input.sessionId, input.commandId);
+      if (existing !== null) {
+        return {
+          receipt: existing,
+          duplicate: true,
+          session: structuredClone(document.session)
+        };
+      }
+      if (TERMINAL_SESSION_STATUSES.has(document.session.status)) {
+        throw new Error(`session-terminal:${document.session.status}`);
+      }
+      if (document.session.status !== "running") {
+        throw new Error(`session-not-running:${document.session.status}`);
+      }
+      const acceptedAt = this.nowIso();
+      const receipt = receiptFor(
+        input.sessionId,
+        input.commandId,
+        "stop",
+        acceptedAt
+      );
+      const session = testSessionSchema.parse({
+        ...document.session,
+        stopRequested: true
+      });
+      document.session = session;
+      document.updatedAt = acceptedAt;
+      this.writeDocument(document);
+      this.appendEventLocked(input.sessionId, {
+        type: "session.updated",
+        payload: { status: session.status }
+      });
+      this.appendEventLocked(input.sessionId, {
+        type: "command.received",
+        payload: receipt
+      });
+      this.appendEventLocked(input.sessionId, {
+        type: "control.stop",
+        payload: { commandId: input.commandId, stop: input.stop }
+      });
+      return {
+        receipt,
+        duplicate: false,
+        session: structuredClone(session)
+      };
+    });
+  }
+
+  async markRunFailed(
+    sessionId: string,
+    input: MarkRunFailedInput
+  ): Promise<SessionSnapshot> {
+    return this.withSessionLock(sessionId, async () => {
+      const document = this.requireDocument(sessionId);
+      if (TERMINAL_SESSION_STATUSES.has(document.session.status)) {
+        return this.readSnapshotLocked(sessionId);
+      }
+      const at = this.nowIso();
+      const existingFirst = firstCompleteAttempt(document.attempts);
+      const requestedId = input.attemptId?.trim();
+      const attemptId =
+        requestedId !== undefined &&
+        requestedId !== "" &&
+        !document.attempts.some((attempt) => attempt.attemptId === requestedId)
+          ? requestedId
+          : uniqueAttemptId(`recovered-${sessionId}`, document.attempts);
+      const attempt = sessionAttemptSchema.parse({
+        attemptId,
+        sessionId,
+        planId: document.session.planId,
+        planRevision: document.session.planRevision,
+        kind: existingFirst === null ? "initial" : "retry-case",
+        status: "error",
+        verdict: "unverified",
+        assertionFailures: { hard: 0, soft: 0 },
+        startedAt: document.session.startedAt ?? at,
+        finishedAt: at,
+        steps: [],
+        reason: input.reason,
+        recovered: true
+      });
+      const storedGate = document.session.result?.gate;
+      const first = existingFirst ?? attempt;
+      const gate =
+        existingFirst === null
+          ? evaluateSessionGate(first)
+          : storedGate?.attemptId === existingFirst.attemptId
+            ? storedGate
+            : evaluateSessionGate(existingFirst);
+      document.attempts.push(attempt);
+      document.session.status = "error";
+      document.session.finishedAt = at;
+      document.session.result = {
+        attemptId,
+        verdict: "unverified",
+        assertionFailures: { hard: 0, soft: 0 },
+        gate: structuredClone(gate)
+      };
+      document.updatedAt = at;
+      this.writeDocument(document);
+      this.appendEventLocked(sessionId, {
+        type: "session.record-failed",
+        attemptId,
+        payload: { reason: input.reason }
+      });
+      this.appendEventLocked(sessionId, {
+        type: "attempt.recorded",
+        attemptId,
+        payload: { kind: attempt.kind, status: attempt.status, verdict: attempt.verdict }
+      });
+      return this.readSnapshotLocked(sessionId);
     });
   }
 

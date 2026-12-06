@@ -160,6 +160,62 @@ test("triage: 软警告保留计数与首次 gate，结果确定性可重复", (
   assert.equal(first.nextSteps.find((step) => step.kind === "retry-case").available, true);
 });
 
+test("triage: 首次完整 attempt gate 失败时不被最新重试洗绿", () => {
+  const triage = buildSessionTriage(
+    result({
+      attemptId: "a2",
+      verdict: "passed-with-warnings",
+      assertionFailures: { hard: 0, soft: 1 },
+      gate: { attemptId: "a1", result: "fail", reasons: ["soft-assertions:1"] }
+    }),
+    {
+      failure: null,
+      traceId: "trace-1",
+      terminal: true,
+      capabilities: nativeCaps
+    }
+  );
+  assert.match(triage.summary, /首次完整 attempt 门禁失败/);
+  assert.equal(triage.gate.result, "fail");
+  assert.deepEqual(triage.gate.reasons, ["soft-assertions:1"]);
+  assert.ok(triage.notes.some((note) => /新 Session/.test(note)));
+  assert.ok(
+    triage.nextSteps.some(
+      (step) => step.kind === "new-session" && step.available === true
+    )
+  );
+  assert.equal(
+    triage.nextSteps.find((step) => step.kind === "retry-case").label.includes(
+      "诊断"
+    ),
+    true
+  );
+  assert.equal(triage.summary.includes("全部断言通过"), false);
+});
+
+test("triage: 终态 case-defect 建议创建新 Session，不再提示编辑当前会话", () => {
+  const triage = buildSessionTriage(
+    result({
+      verdict: "failed",
+      assertionFailures: { hard: 1, soft: 0 }
+    }),
+    {
+      failure: {
+        domain: "case-defect",
+        confidence: "medium",
+        reason: "计划中的步骤无法执行",
+        evidence: []
+      },
+      traceId: "trace-1",
+      terminal: true,
+      capabilities: nativeCaps
+    }
+  );
+  assert.equal(triage.domain, "case-defect");
+  assert.equal(triage.nextSteps.some((step) => step.kind === "edit-plan"), false);
+  assert.ok(triage.nextSteps.some((step) => step.kind === "new-session"));
+});
+
 test("triage: 未执行时没有 gate，不生成虚假重跑", () => {
   const triage = buildSessionTriage(null, {
     failure: null,
