@@ -25,6 +25,7 @@ const HELP_CASES = [
   ["suite", "--help"],
   ["suite", "run", "--help"],
   ["suite", "runner", "--help"],
+  ["session", "--help"],
   ["jira", "--help"],
   ["jira", "issue", "--help"],
   ["doctor", "--help"],
@@ -58,6 +59,16 @@ test("cli help: suite run --help 不执行套件；suite runner --help 不启动
   const runner = runCliHelp(["suite", "runner", "--help"]);
   assert.equal(runner.result.status, 0, runner.output.slice(0, 300));
   assert.equal(runner.output.includes("[runner] 启动"), false, "不得启动常驻");
+});
+
+test("cli help: session --help 零副作用且不展示单步控制", () => {
+  const { dir, result, output } = runCliHelp(["session", "--help"]);
+  assert.equal(result.status, 0, output.slice(0, 300));
+  assert.match(output, /mobile-testing-mcp session/);
+  assert.match(output, /session run --id/);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.equal(output.includes("retry-step"), false);
+  assert.equal(output.includes("takeover"), false);
 });
 
 test("cli help: 拼写错误子命令也走 help（--help 优先于校验）", () => {
