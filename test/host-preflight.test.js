@@ -115,7 +115,7 @@ test("host preflight: iOS disk_usage 不可解析不阻断", async () => {
   assert.equal(result.reason, "unavailable");
 });
 
-import { checkAndroidBootState } from "../dist/figma/host-preflight.js";
+import { checkAndroidBootState, guidedHostGate } from "../dist/figma/host-preflight.js";
 
 test("host preflight: Android 未完成启动阻断", async () => {
   const result = await checkAndroidBootState({
@@ -141,4 +141,50 @@ test("host preflight: Android 启动完成放行，读取失败不阻断", async
   });
   assert.equal(unknown.ok, true);
   assert.equal(unknown.reason, "unavailable");
+});
+
+const diskWarning = { ok: false, reason: "insufficient-disk", message: "磁盘不足" };
+const unavailableWarning = { ok: true, reason: "unavailable", message: "信息不可用（不阻断）" };
+const notBooted = { ok: false, reason: "device-not-booted", message: "设备未启动" };
+const deviceDiskWarning = {
+  ok: false,
+  reason: "insufficient-device-disk",
+  message: "设备磁盘不足"
+};
+
+test("guided host gate: 可降级警告须逐项显式接受", () => {
+  assert.equal(guidedHostGate([diskWarning], []).ok, false);
+  assert.equal(guidedHostGate([diskWarning], ["insufficient-disk"]).ok, true);
+  assert.equal(guidedHostGate([unavailableWarning], []).ok, false);
+  assert.equal(guidedHostGate([unavailableWarning], ["unavailable"]).ok, true);
+  assert.equal(guidedHostGate([diskWarning, unavailableWarning], ["insufficient-disk"]).ok, false);
+});
+
+test("guided host gate: 接受后产生风险事件", () => {
+  const gate = guidedHostGate([diskWarning], ["insufficient-disk"]);
+  assert.equal(gate.ok, true);
+  assert.deepEqual(gate.blocked, []);
+  assert.equal(gate.riskEvents.length, 1);
+  assert.equal(gate.riskEvents[0].type, "host-risk-accepted");
+  assert.equal(gate.riskEvents[0].code, "insufficient-disk");
+  assert.equal(guidedHostGate([unavailableWarning], ["unavailable"]).riskEvents[0].code, "unavailable");
+});
+
+test("guided host gate: device-not-booted 与设备磁盘不足永不可绕过", () => {
+  const accepted = [
+    "unavailable",
+    "insufficient-disk",
+    "device-not-booted",
+    "insufficient-device-disk"
+  ];
+  assert.equal(guidedHostGate([notBooted], accepted).ok, false);
+  assert.equal(guidedHostGate([notBooted], ["unavailable", "insufficient-disk"]).ok, false);
+  assert.equal(guidedHostGate([deviceDiskWarning], accepted).ok, false);
+  assert.equal(guidedHostGate([diskWarning, notBooted], ["insufficient-disk"]).ok, false);
+});
+
+test("guided host gate: 未知接受项不豁免，正常结果放行", () => {
+  assert.equal(guidedHostGate([diskWarning], ["device-not-booted"]).ok, false);
+  assert.equal(guidedHostGate([{ ok: true, reason: null, message: "正常" }], []).ok, true);
+  assert.equal(guidedHostGate([{ ok: false, reason: null, message: "未知失败" }], []).ok, false);
 });

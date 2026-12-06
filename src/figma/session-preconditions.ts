@@ -1,0 +1,214 @@
+import { parseResetPolicy, resolveResetPolicy, type ResetPolicy } from "../device/reset-policy.js";
+import type { SecretEntry } from "../web/llm/secrets.js";
+
+export interface HttpRequest {
+  method: string;
+  url: string;
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+export type Precondition =
+  | { kind: "api.seed"; request: HttpRequest }
+  | { kind: "deepLink"; url: string }
+  | { kind: "account"; alias: string }
+  | { kind: "appReset"; mode: ResetPolicy }
+  | { kind: "manual"; instruction: string };
+
+export type PreconditionIssueCode =
+  | "missing-secret"
+  | "manual-unconfirmed"
+  | "unsupported-precondition"
+  | "invalid-precondition"
+  | "conflicting-reset-policy";
+
+export interface PreconditionIssue {
+  code: PreconditionIssueCode;
+  message: string;
+  kind?: Precondition["kind"];
+  alias?: string;
+  instruction?: string;
+}
+
+export interface ManualConfirmation {
+  instruction: string;
+  actor: string;
+  at: string;
+}
+
+export interface SessionPreconditionInput {
+  preconditions?: readonly Precondition[];
+  secrets?: readonly SecretEntry[];
+  manualConfirmations?: readonly ManualConfirmation[];
+  resetPolicy?: ResetPolicy | null;
+  env?: NodeJS.ProcessEnv;
+}
+
+export type SessionPreconditionResult =
+  | { status: "ready"; resetPolicy: ResetPolicy | null }
+  | { status: "needs-input"; issues: PreconditionIssue[] };
+
+function trimmedText(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function hasSecret(secrets: readonly SecretEntry[], alias: string): boolean {
+  const target = alias.toLowerCase();
+  return secrets.some(
+    (entry) =>
+      entry !== null &&
+      typeof entry === "object" &&
+      typeof entry.alias === "string" &&
+      entry.alias.toLowerCase() === target &&
+      typeof entry.value === "string" &&
+      entry.value.trim() !== ""
+  );
+}
+
+function isConfirmed(
+  confirmations: readonly ManualConfirmation[],
+  instruction: string
+): boolean {
+  return confirmations.some(
+    (entry) =>
+      entry !== null &&
+      typeof entry === "object" &&
+      trimmedText(entry.instruction) === instruction &&
+      trimmedText(entry.actor) !== "" &&
+      Number.isFinite(Date.parse(trimmedText(entry.at)))
+  );
+}
+
+function invalidPrecondition(
+  message: string,
+  kind?: Precondition["kind"]
+): PreconditionIssue {
+  return {
+    code: "invalid-precondition",
+    message,
+    ...(kind === undefined ? {} : { kind })
+  };
+}
+
+export function evaluateSessionPreconditions(
+  input: SessionPreconditionInput = {}
+): SessionPreconditionResult {
+  const issues: PreconditionIssue[] = [];
+  const preconditions = Array.isArray(input.preconditions) ? input.preconditions : [];
+  if (input.preconditions !== undefined && !Array.isArray(input.preconditions)) {
+    issues.push(invalidPrecondition("preconditions 必须是数组"));
+  }
+  const secrets = Array.isArray(input.secrets) ? input.secrets : [];
+  const confirmations = Array.isArray(input.manualConfirmations)
+    ? input.manualConfirmations
+    : [];
+  const missingAliases = new Set<string>();
+  const reportedManual = new Set<string>();
+  const resetModes: ResetPolicy[] = [];
+
+  for (const raw of preconditions) {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      issues.push(invalidPrecondition("前置条件必须是对象"));
+      continue;
+    }
+    const kind = (raw as { kind?: unknown }).kind;
+    switch (kind) {
+      case "account": {
+        const alias = trimmedText((raw as { alias?: unknown }).alias);
+        if (alias === "") {
+          issues.push(invalidPrecondition("account 前置条件缺少 alias", "account"));
+          break;
+        }
+        const key = alias.toLowerCase();
+        if (!hasSecret(secrets, alias) && !missingAliases.has(key)) {
+          missingAliases.add(key);
+          issues.push({
+            code: "missing-secret",
+            kind: "account",
+            alias,
+            message: `缺少测试账号 secret：alias=「${alias}」`
+          });
+        }
+        break;
+      }
+      case "manual": {
+        const instruction = trimmedText((raw as { instruction?: unknown }).instruction);
+        if (instruction === "") {
+          issues.push(invalidPrecondition("manual 前置条件缺少 instruction", "manual"));
+          break;
+        }
+        if (!reportedManual.has(instruction) && !isConfirmed(confirmations, instruction)) {
+          reportedManual.add(instruction);
+          issues.push({
+            code: "manual-unconfirmed",
+            kind: "manual",
+            instruction,
+            message: `人工前置「${instruction}」尚未确认（需要带 actor/at 的确认记录）`
+          });
+        }
+        break;
+      }
+      case "appReset": {
+        const mode = parseResetPolicy((raw as { mode?: unknown }).mode);
+        if (mode === null) {
+          issues.push(invalidPrecondition("appReset 前置条件的 mode 无效", "appReset"));
+        } else if (!resetModes.includes(mode)) {
+          resetModes.push(mode);
+        }
+        break;
+      }
+      case "api.seed":
+      case "deepLink":
+        issues.push({
+          code: "unsupported-precondition",
+          kind,
+          message: `P0 不支持 ${kind} 前置条件，需在 P1 接入`
+        });
+        break;
+      default:
+        issues.push(invalidPrecondition("前置条件缺少可识别的 kind"));
+    }
+  }
+
+  if (resetModes.length > 1) {
+    issues.push({
+      code: "conflicting-reset-policy",
+      kind: "appReset",
+      message: `appReset 前置条件互相冲突：${resetModes.join(" / ")}`
+    });
+  }
+
+  let explicitReset: ResetPolicy | null = null;
+  if (input.resetPolicy !== undefined && input.resetPolicy !== null) {
+    explicitReset = parseResetPolicy(input.resetPolicy);
+    if (explicitReset === null) {
+      issues.push(invalidPrecondition("启动复位策略无效"));
+    }
+  }
+  if (
+    explicitReset !== null &&
+    resetModes.length === 1 &&
+    resetModes[0] !== explicitReset
+  ) {
+    issues.push({
+      code: "conflicting-reset-policy",
+      kind: "appReset",
+      message: `appReset 前置条件「${resetModes[0]}」与启动复位策略「${explicitReset}」冲突`
+    });
+  }
+
+  if (issues.length > 0) return { status: "needs-input", issues };
+  return {
+    status: "ready",
+    resetPolicy: resetModes[0] ?? explicitReset ?? resolveResetPolicy(input.env ?? process.env)
+  };
+}
+
+export {
+  guidedHostGate,
+  type GuidedHostCheck,
+  type GuidedHostGateIssue,
+  type GuidedHostGateResult,
+  type GuidedHostWarningCode,
+  type GuidedRiskEvent
+} from "./host-preflight.js";

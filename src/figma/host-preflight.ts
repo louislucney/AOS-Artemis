@@ -291,3 +291,88 @@ export async function checkAndroidBootState(input: {
   }
 }
 
+export type GuidedHostWarningCode = "insufficient-disk" | "unavailable";
+
+export type GuidedHostCheckReason =
+  | HostPreflightResult["reason"]
+  | DeviceStorageResult["reason"]
+  | DeviceBootResult["reason"];
+
+export interface GuidedHostCheck {
+  ok: boolean;
+  reason: GuidedHostCheckReason;
+  message: string;
+  serial?: string;
+  source?: string;
+}
+
+export interface GuidedHostGateIssue {
+  code: Exclude<GuidedHostCheckReason, null> | "unknown-failure";
+  message: string;
+  serial?: string;
+  source?: string;
+}
+
+export interface GuidedRiskEvent {
+  type: "host-risk-accepted";
+  code: GuidedHostWarningCode;
+  message: string;
+  serial?: string;
+  source?: string;
+}
+
+export interface GuidedHostGateResult {
+  ok: boolean;
+  blocked: GuidedHostGateIssue[];
+  riskEvents: GuidedRiskEvent[];
+}
+
+function isGuidedHostWarning(reason: GuidedHostCheckReason): reason is GuidedHostWarningCode {
+  return reason === "insufficient-disk" || reason === "unavailable";
+}
+
+function checkedTarget(result: GuidedHostCheck): { serial?: string; source?: string } {
+  return {
+    ...(result.serial === undefined ? {} : { serial: result.serial }),
+    ...(result.source === undefined ? {} : { source: result.source })
+  };
+}
+
+/** Guided Session 的宿主门禁：只有显式列名接受的 insufficient-disk/unavailable
+ * 可以风险继续；其余 reason（含 device-not-booted）始终阻断。 */
+export function guidedHostGate(
+  results: readonly GuidedHostCheck[],
+  acceptedWarnings: readonly string[] = []
+): GuidedHostGateResult {
+  const accepted = new Set<GuidedHostWarningCode>();
+  for (const code of acceptedWarnings) {
+    if (isGuidedHostWarning(code as GuidedHostCheckReason)) {
+      accepted.add(code as GuidedHostWarningCode);
+    }
+  }
+  const blocked: GuidedHostGateIssue[] = [];
+  const riskEvents: GuidedRiskEvent[] = [];
+  for (const result of results) {
+    const target = checkedTarget(result);
+    if (isGuidedHostWarning(result.reason)) {
+      if (accepted.has(result.reason)) {
+        riskEvents.push({
+          type: "host-risk-accepted",
+          code: result.reason,
+          message: result.message,
+          ...target
+        });
+      } else {
+        blocked.push({ code: result.reason, message: result.message, ...target });
+      }
+      continue;
+    }
+    if (result.reason === null && result.ok) continue;
+    blocked.push({
+      code: result.reason ?? "unknown-failure",
+      message: result.message,
+      ...target
+    });
+  }
+  return { ok: blocked.length === 0, blocked, riskEvents };
+}
