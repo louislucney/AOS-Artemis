@@ -895,6 +895,8 @@ function buildLiveProjection(snapshot: SessionSnapshot): SessionLive | null {
     const payload = asRecord(event.payload);
     if (payload === null) continue;
     lastEventAt = event.at;
+    const stepTraceId = asText(payload.traceId);
+    if (stepTraceId !== null) traceId = stepTraceId;
     const rawIndex =
       typeof payload.stepIndex === "number" && Number.isInteger(payload.stepIndex)
         ? payload.stepIndex

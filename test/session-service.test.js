@@ -10,6 +10,8 @@ import { executeSuiteBatch } from "../dist/figma/suite-batch.js";
 import { loadLatestRunManifest } from "../dist/figma/run-manifest.js";
 import { SessionStore } from "../dist/figma/test-session.js";
 import { renderSessionWorkbench } from "../dist/console/session-page.js";
+import { handleArtifactRequest } from "../dist/panel/artifact-route.js";
+import { MemoryStore } from "../dist/db/memory.js";
 import { baseConfig, loadTestRuntime, makeTempProject } from "./helpers.js";
 
 function nativePlan(overrides = {}) {
@@ -1992,6 +1994,146 @@ test("SessionService: stop/retry 干预进入 attempt 证据投影", async (t) =
   assert.deepEqual(exported.attempts[0].interventions.map((entry) => entry.kind), ["stop"]);
   assert.deepEqual(exported.attempts[1].interventions.map((entry) => entry.kind), ["retry"]);
   assert.equal(exported.interventions[0].planRevision, 1);
+});
+
+test("SessionService: live trace/evidence 只取活动 attempt 的 trace，重试不沿用上次", async (t) => {
+  let firstStartedResolve;
+  let secondStartedResolve;
+  const firstStarted = new Promise((resolve) => {
+    firstStartedResolve = resolve;
+  });
+  const secondStarted = new Promise((resolve) => {
+    secondStartedResolve = resolve;
+  });
+  let releaseFirst;
+  let releaseSecond;
+  const firstGate = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  const secondGate = new Promise((resolve) => {
+    releaseSecond = resolve;
+  });
+  let calls = 0;
+  const { root, service } = makeService(t, {
+    runTests: async (request) => {
+      calls += 1;
+      const traceId = calls === 1 ? "trace-live-1" : "trace-live-2";
+      await request.onStepEvent({
+        caseId: "plan-native",
+        traceId,
+        phase: "start",
+        stepIndex: 0,
+        action: "tap",
+        screenshotPath: "session-steps/step-0.png",
+        axPath: "session-steps/step-0-ax.json"
+      });
+      if (calls === 1) {
+        firstStartedResolve();
+        await firstGate;
+      } else {
+        secondStartedResolve();
+        await secondGate;
+      }
+      await request.onStepEvent({
+        caseId: "plan-native",
+        traceId,
+        phase: "finish",
+        stepIndex: 0,
+        action: "tap",
+        status: "passed"
+      });
+      return makeReport(
+        {},
+        { caseId: "plan-native", engine: "native-ios", traceId }
+      );
+    }
+  });
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=",
+    "base64"
+  );
+  const traceDir = (traceId) => path.join(root, ".artemis", "traces", traceId);
+  for (const traceId of ["trace-live-1", "trace-live-2"]) {
+    fs.mkdirSync(path.join(traceDir(traceId), "session-steps"), { recursive: true });
+    fs.writeFileSync(path.join(traceDir(traceId), "session-steps", "step-0.png"), png);
+    fs.writeFileSync(
+      path.join(traceDir(traceId), "session-steps", "step-0-ax.json"),
+      JSON.stringify({ schemaVersion: 1, traceId, step: 0, nodes: [] })
+    );
+  }
+  const artifactDeps = {
+    store: new MemoryStore(),
+    env: {},
+    workspaceRoot: path.dirname(root),
+    localHostId: null
+  };
+  const renderLive = (detail) =>
+    renderSessionWorkbench({
+      detail,
+      rootPath: root,
+      capabilities: { actions: false, usage: false, mode: "standalone", role: "viewer" }
+    });
+  const artifactStatus = async (href) => {
+    const response = await handleArtifactRequest(
+      new URL(`http://x${href}`),
+      artifactDeps
+    );
+    return response.status;
+  };
+
+  await service.createSession({
+    plan: nativePlan(),
+    platform: "ios",
+    deviceSerial: "SIM-1",
+    engine: "native"
+  });
+  await service.start("sess-1", { commandId: "live-trace-start" });
+  await firstStarted;
+  const firstLive = await service.export("sess-1");
+  assert.equal(firstLive.live.traceId, "trace-live-1");
+  assert.equal(firstLive.live.steps[0].screenshotPath, "session-steps/step-0.png");
+  const firstHtml = renderLive(firstLive);
+  const htmlText = (html) => html.replace(/&amp;/g, "&");
+  const firstHref = `/panel/artifact?project=${encodeURIComponent(root)}&path=${encodeURIComponent(
+    ".artemis/traces/trace-live-1/session-steps/step-0.png"
+  )}`;
+  assert.ok(htmlText(firstHtml).includes(firstHref), "live 截图链接使用当前 attempt trace");
+  assert.equal(await artifactStatus(firstHref), 200);
+  releaseFirst();
+  const firstDone = await service.wait("sess-1");
+  assert.equal(firstDone.attempts[0].traceId, "trace-live-1");
+
+  await service.control("sess-1", {
+    commandId: "live-trace-retry",
+    command: { kind: "retry-case" }
+  });
+  await secondStarted;
+  const retryLive = await service.export("sess-1");
+  assert.equal(retryLive.live.attemptId, "attempt-2");
+  assert.equal(retryLive.live.traceId, "trace-live-2");
+  assert.notEqual(retryLive.live.traceId, "trace-live-1");
+  const retryHtml = renderLive(retryLive);
+  const retryHref = `/panel/artifact?project=${encodeURIComponent(root)}&path=${encodeURIComponent(
+    ".artemis/traces/trace-live-2/session-steps/step-0.png"
+  )}`;
+  assert.ok(htmlText(retryHtml).includes(retryHref), "重试 live 链接不得沿用上次 trace");
+  assert.ok(!htmlText(retryHtml).includes(`path=${encodeURIComponent(
+    ".artemis/traces/trace-live-1/session-steps/step-0.png"
+  )}`), "活动时间线不得链到上次 attempt");
+  assert.equal(await artifactStatus(retryHref), 200);
+  releaseSecond();
+  const retried = await service.wait("sess-1");
+  const terminal = await service.export("sess-1");
+  assert.equal(terminal.live, null);
+  assert.equal(
+    terminal.triage.evidence.find((link) => link.kind === "trace")?.path,
+    "trace-live-2",
+    "终态 Triage 证据使用最新 attempt trace"
+  );
+  assert.deepEqual(
+    retried.attempts.map((attempt) => attempt.traceId),
+    ["trace-live-1", "trace-live-2"]
+  );
 });
 
 test("SessionService: native 执行器错误映射 error/unverified 并保留原因", async (t) => {

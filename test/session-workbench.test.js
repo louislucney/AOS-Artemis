@@ -1650,6 +1650,7 @@ test("P0 垂直：真实 SessionService+executeSuiteBatch+runGeneratedTests 只�
   assert.equal(running.attempts.length, 0);
   assert.ok(running.live);
   assert.equal(running.live.engine, "native");
+  assert.ok(running.live.traceId, "真实批次 step 事件应带回当前 attempt trace");
   assert.equal(running.live.steps[0].planIndex, 0);
   assert.equal(running.live.steps[0].phase, "start");
   assert.equal(running.live.currentIndex, 0);
