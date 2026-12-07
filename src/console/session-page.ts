@@ -216,6 +216,24 @@ function traceArtifactPath(filePath: string, traceId: string | null): string {
   return path.posix.join(".artemis", "traces", traceId, filePath);
 }
 
+function evidenceArtifactHref(
+  rootPath: string,
+  filePath: string,
+  traceId: string | null,
+  hostId: string | null
+): string | null {
+  const resolved = traceArtifactPath(filePath, traceId);
+  if (
+    (traceId === null || traceId.trim() === "") &&
+    resolved === filePath &&
+    !resolved.startsWith(".artemis/") &&
+    !resolved.startsWith(".artemis\\")
+  ) {
+    return null;
+  }
+  return artifactHref(rootPath, resolved, hostId);
+}
+
 function attemptStepFor(
   attempt: SessionAttempt | null,
   step: PlanStep,
@@ -454,7 +472,7 @@ function renderEvidence(
       const href =
         link.kind === "trace"
           ? null
-          : artifactHref(rootPath, traceArtifactPath(link.path, traceId), hostId);
+          : evidenceArtifactHref(rootPath, link.path, traceId, hostId);
       return `<li>${label} · ${
         href === null
           ? `<code>${escapeHtml(link.path)}</code>`
@@ -669,6 +687,12 @@ export function renderSessionWorkbench(input: SessionWorkbenchData | SessionExpo
   const precondition = preconditionView(detail);
   const actionsEnabled = writesEnabled(data.capabilities);
   const editable = actionsEnabled && EDITABLE_STATUSES.has(session.status) && detail.plan !== null;
+  const previousAttemptEvidence =
+    live !== null && attempt !== null
+      ? `<p class="muted" data-evidence-previous-attempt="${escapeHtml(attempt.attemptId)}">当前重试运行中；最近证据与 Triage 属于已完成 ${escapeHtml(
+          attempt.attemptId
+        )}（trace ${escapeHtml(attempt.traceId ?? "未记录")}），链接按该 attempt 的 trace 打开；当前实时步骤证据见时间线。</p>`
+      : "";
   const shortcutCapabilities: SessionShortcutCapabilities = {
     pause: capabilities.pause,
     resume: capabilities.resume,
@@ -694,9 +718,12 @@ export function renderSessionWorkbench(input: SessionWorkbenchData | SessionExpo
     triage?.evidence ?? [],
     rootPath,
     hostId,
-    live?.traceId ?? attempt?.traceId ?? null
+    attempt?.traceId ?? null
   );
-  const triageBody = triage === null ? '<p class="empty">暂无 Triage</p>' : renderTriage(triage);
+  const triageBody =
+    triage === null
+      ? '<p class="empty">暂无 Triage</p>'
+      : `${previousAttemptEvidence}${renderTriage(triage)}`;
   const attemptsBody = renderAttempts(detail.attempts);
   const eventsBody = renderEvents(detail.events);
   const capabilityRows: string[][] = [
@@ -745,6 +772,7 @@ export function renderSessionWorkbench(input: SessionWorkbenchData | SessionExpo
           capabilities.observation === "case"
             ? '<p><strong>代理执行：</strong>步骤、截图与 AX 均为事后采集，不是实时事件。</p>'
             : "",
+          previousAttemptEvidence,
           `<h2 class="c-card-title">最近证据</h2>`,
           evidence
         ].join("\n")
@@ -833,7 +861,8 @@ function renderTimeline(
   const timings = live === null ? timingByStep(detail, attempt) : new Map<string, StepTiming>();
   const evidence = buildEvidenceIndex(detail.triage ?? null);
   const eventEvidence = live === null ? stepEventEvidence(detail, attempt) : new Map<string, StepEventEvidence>();
-  const traceId = live?.traceId ?? attempt?.traceId ?? null;
+  const attemptTraceId = attempt?.traceId ?? null;
+  const liveTraceId = live?.traceId ?? null;
   const current = currentStepPosition(detail, attempt, live);
   const items = plan.steps.map((step, position) => {
     const result = live === null ? attemptStepFor(attempt, step, position) : null;
@@ -844,12 +873,19 @@ function renderTimeline(
         ? (active.status ?? (active.phase === "start" ? "running" : null))
         : (result?.status ?? observed?.status ?? null);
     const timing = indexedEntry(timings, step, position);
-    const links = linkForStep(evidence, step, position);
-    const screenshotPath = active?.screenshotPath ?? links.screenshot?.path ?? observed?.screenshotPath;
+    const links: { screenshot?: SessionTriageLink; ax?: SessionTriageLink } =
+      live === null ? linkForStep(evidence, step, position) : {};
+    const screenshotPath =
+      active?.screenshotPath ?? links.screenshot?.path ?? observed?.screenshotPath;
     const screenshotHref =
       screenshotPath === undefined
         ? null
-        : artifactHref(rootPath, traceArtifactPath(screenshotPath, traceId), hostId);
+        : evidenceArtifactHref(
+            rootPath,
+            screenshotPath,
+            active !== null ? liveTraceId : attemptTraceId,
+            hostId
+          );
     const screenshot =
       screenshotPath === undefined
         ? active !== null && active.phase === "start"
@@ -862,7 +898,14 @@ function renderTimeline(
           }`;
     const axPath = active?.axPath ?? links.ax?.path ?? observed?.axPath;
     const axHref =
-      axPath === undefined ? null : artifactHref(rootPath, traceArtifactPath(axPath, traceId), hostId);
+      axPath === undefined
+        ? null
+        : evidenceArtifactHref(
+            rootPath,
+            axPath,
+            active !== null ? liveTraceId : attemptTraceId,
+            hostId
+          );
     const axLabel =
       active?.axSummary !== undefined
         ? `AX：${active.axSummary}`

@@ -2040,7 +2040,9 @@ test("SessionService: live trace/evidence 只取活动 attempt 的 trace，重�
         phase: "finish",
         stepIndex: 0,
         action: "tap",
-        status: "passed"
+        status: "passed",
+        screenshotPath: "session-steps/step-0.png",
+        axPath: "session-steps/step-0-ax.json"
       });
       return makeReport(
         {},
@@ -2099,6 +2101,11 @@ test("SessionService: live trace/evidence 只取活动 attempt 的 trace，重�
   )}`;
   assert.ok(htmlText(firstHtml).includes(firstHref), "live 截图链接使用当前 attempt trace");
   assert.equal(await artifactStatus(firstHref), 200);
+  const firstAxHref = `/panel/artifact?project=${encodeURIComponent(root)}&path=${encodeURIComponent(
+    ".artemis/traces/trace-live-1/session-steps/step-0-ax.json"
+  )}`;
+  assert.ok(htmlText(firstHtml).includes(firstAxHref), "live AX 链接使用当前 attempt trace");
+  assert.equal(await artifactStatus(firstAxHref), 200);
   releaseFirst();
   const firstDone = await service.wait("sess-1");
   assert.equal(firstDone.attempts[0].traceId, "trace-live-1");
@@ -2113,14 +2120,32 @@ test("SessionService: live trace/evidence 只取活动 attempt 的 trace，重�
   assert.equal(retryLive.live.traceId, "trace-live-2");
   assert.notEqual(retryLive.live.traceId, "trace-live-1");
   const retryHtml = renderLive(retryLive);
-  const retryHref = `/panel/artifact?project=${encodeURIComponent(root)}&path=${encodeURIComponent(
+  const artifactPaths = (html) =>
+    [
+      ...new Set(
+        [...htmlText(html).matchAll(/\/panel\/artifact\?[^"]*?path=([^&"]+)/g)].map(
+          (match) => decodeURIComponent(match[1])
+        )
+      )
+    ].sort();
+  const expectedRetryPaths = [
+    ".artemis/traces/trace-live-1/session-steps/step-0-ax.json",
+    ".artemis/traces/trace-live-1/session-steps/step-0.png",
+    ".artemis/traces/trace-live-2/session-steps/step-0-ax.json",
     ".artemis/traces/trace-live-2/session-steps/step-0.png"
-  )}`;
-  assert.ok(htmlText(retryHtml).includes(retryHref), "重试 live 链接不得沿用上次 trace");
-  assert.ok(!htmlText(retryHtml).includes(`path=${encodeURIComponent(
-    ".artemis/traces/trace-live-1/session-steps/step-0.png"
-  )}`), "活动时间线不得链到上次 attempt");
-  assert.equal(await artifactStatus(retryHref), 200);
+  ].sort();
+  assert.deepEqual(
+    artifactPaths(retryHtml),
+    expectedRetryPaths,
+    "上一 attempt 证据用 trace-A，活动 live 用 trace-B，不混用"
+  );
+  assert.match(htmlText(retryHtml), /当前重试运行中；最近证据与 Triage 属于已完成 attempt-1/);
+  for (const pathValue of expectedRetryPaths) {
+    const href = `/panel/artifact?project=${encodeURIComponent(root)}&path=${encodeURIComponent(
+      pathValue
+    )}`;
+    assert.equal(await artifactStatus(href), 200, pathValue);
+  }
   releaseSecond();
   const retried = await service.wait("sess-1");
   const terminal = await service.export("sess-1");
@@ -2129,6 +2154,15 @@ test("SessionService: live trace/evidence 只取活动 attempt 的 trace，重�
     terminal.triage.evidence.find((link) => link.kind === "trace")?.path,
     "trace-live-2",
     "终态 Triage 证据使用最新 attempt trace"
+  );
+  const terminalHtml = renderLive(terminal);
+  assert.deepEqual(
+    artifactPaths(terminalHtml),
+    [
+      ".artemis/traces/trace-live-2/session-steps/step-0-ax.json",
+      ".artemis/traces/trace-live-2/session-steps/step-0.png"
+    ].sort(),
+    "终态证据仍只使用最新 attempt 的 trace"
   );
   assert.deepEqual(
     retried.attempts.map((attempt) => attempt.traceId),
