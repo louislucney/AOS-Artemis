@@ -29,7 +29,9 @@ import {
   type UiSummary,
   type UiVerification
 } from "../ui/verification.js";
-import { executeCase } from "./case-runner.js";import { designFlowsPath } from "./design-source.js";
+import { executeCase } from "./case-runner.js";
+import type { StructuredDevice } from "../structured/device.js";
+import { designFlowsPath } from "./design-source.js";
 import { designDir, loadDesignFlowGraph, loadGeneratedCases, type GeneratedCase } from "./design-store.js";
 import {
   hitsFromRunSteps,
@@ -54,6 +56,34 @@ export type SuiteResetFn = (
   request: AppResetRequest,
   options?: { device?: IosDevice } & AppResetOptions
 ) => Promise<AppResetOutcome>;
+
+export type SuiteExecutionVerdict =
+  | "passed"
+  | "passed-with-warnings"
+  | "failed"
+  | "unverified";
+
+/** 只读步骤事件（Session 时间线）：只含安全字段，不含 target/input/文本/secret。 */
+export interface SuiteStepEvent {
+  caseId: string;
+  traceId: string;
+  phase: "start" | "finish";
+  stepIndex: number;
+  action: string;
+  status?: string;
+  screenshotPath?: string;
+  axSummary?: string;
+  axPath?: string;
+}
+
+/** Session 执行上下文：证据步骤按 planStepIdByIndex 反查 Plan step。 */
+export interface SuiteSessionContext {
+  sessionId: string;
+  attemptId: string;
+  planId: string;
+  planRevision: number;
+  planStepIdByIndex: Record<number, string>;
+}
 
 /** Reset strategy per target: simulator/physical UDIDs use the iOS backend
  * (physical devices get the WDA device facade injected by the suite runner). */
@@ -85,6 +115,12 @@ export interface SuiteCaseResult {
   ui?: UiVerification;
   /** 执行引擎：native-ios/native-android 直连 structured runner，proxy 走 mobile_run_task/Artemis。 */
   engine?: "native-ios" | "native-android" | "proxy";
+  /** 执行结论；与人工裁决 `verdict` 完全分离。旧产物没有该字段。 */
+  executionVerdict?: SuiteExecutionVerdict;
+  /** 执行器级错误信号（运行环境/unsupported/secret 等），用于 Session 映射 error。 */
+  executionError?: { signal: "native-execution-error" };
+  /** 断言失败计数；执行错误只记 status/failure，不伪造断言失败。 */
+  assertionFailures: { hard: number; soft: number };
   quarantined?: boolean;
   /** Present when `--retry` re-ran this non-passed case. Diagnosis only: the
    * first-run status still decides the gate (D3 口径：重跑转绿不计首跑门禁). */
@@ -104,6 +140,10 @@ export interface SuiteRunReport {
   skipped: number;
   passed: number;
   failed: number;
+  /** 带软断言警告的用例数（status 仍为 passed）。 */
+  warned?: number;
+  /** 断言计数缺失/非法的非隔离用例数；严格软门禁据此 fail closed。 */
+  unknownAssertionCounters?: number;
   /** UI 核验计数（与功能通过/失败分开）。 */
   ui: UiSummary;
   /** 访问屏/契约屏 UI 覆盖账本；未跑 UI diff 时省略。 */
@@ -168,6 +208,16 @@ export interface SuiteRunOptions {
   failOnUiWeight?: boolean;
   /** Opt-in hard gate: non-quarantined cases with unresolved script assertions → exit 2. */
   failOnUnresolved?: boolean;
+  /** Opt-in strict soft gate: non-quarantined soft assertion failures → exit 1. */
+  failOnSoftAssertions?: boolean;
+  /** 只读步骤事件（native structured）；回调异常不改变 verdict。 */
+  onStepEvent?: (event: SuiteStepEvent) => void | Promise<void>;
+  /** proxy/iOS LLM 轮询快照（只读）；回调异常不改变 verdict。 */
+  onTracePoll?: (event: { traceId: string; status: string | null }) => void | Promise<void>;
+  /** Session 证据上下文；缺省不写 session 扩展。 */
+  session?: SuiteSessionContext;
+  /** 测试注入：结构化设备边界（native iOS/Android 共用）；缺省按平台解析真实设备。 */
+  structuredDevice?: StructuredDevice;
   pollIntervalMs?: number;
   pollTimeoutMs?: number;
   reset?: SuiteResetFn;
@@ -183,6 +233,39 @@ export interface SuiteRunOptions {
     windowEndMs: number | null;
   }) => Promise<LogcatWindowResult>;
   iosLogCollector?: (request: IosLogWindowRequest) => Promise<LogcatWindowResult>;
+}
+
+export interface SoftFailureCounts {
+  /** 合法 soft 计数之和（非隔离用例）。 */
+  soft: number;
+  /** 断言计数缺失/非法的非隔离用例数；严格门禁必须 fail closed。 */
+  unknown: number;
+}
+
+function isCounter(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+/** 非隔离软断言计数：只接受非负整数；缺失/非法计入 unknown，不以缺省 0 掩盖。 */
+export function countSoftFailures(cases: readonly SuiteCaseResult[]): SoftFailureCounts {
+  let soft = 0;
+  let unknown = 0;
+  for (const entry of cases) {
+    if (entry.quarantined === true) continue;
+    const failures = entry.assertionFailures;
+    if (
+      failures === null ||
+      typeof failures !== "object" ||
+      Array.isArray(failures) ||
+      !isCounter((failures as { hard?: unknown }).hard) ||
+      !isCounter((failures as { soft?: unknown }).soft)
+    ) {
+      unknown += 1;
+      continue;
+    }
+    soft += failures.soft;
+  }
+  return { soft, unknown };
 }
 
 interface FlowHintMeta {
@@ -514,6 +597,8 @@ function emptySuiteReport(testsPath: string, error: string): SuiteRunReport {
     skipped: 0,
     passed: 0,
     failed: 0,
+    warned: 0,
+    unknownAssertionCounters: 0,
     ui: { passed: 0, failed: 0, unverified: 0, notApplicable: 0 },
     preflight: null,
     apiErrorCatalog: null,
@@ -656,7 +741,13 @@ export async function runGeneratedTests(
       pollTimeoutMs,
       shouldAbort: options.shouldAbort,
       collectLogcat,
-      collectIosLogs
+      collectIosLogs,
+      ...(options.onStepEvent === undefined ? {} : { onStepEvent: options.onStepEvent }),
+      ...(options.onTracePoll === undefined ? {} : { onTracePoll: options.onTracePoll }),
+      ...(options.session === undefined ? {} : { session: options.session }),
+      ...(options.structuredDevice === undefined
+        ? {}
+        : { structuredDevice: options.structuredDevice })
     });
     if (outcome.submitted) submitted += 1;
     if (outcome.submitError && !firstSubmitError) firstSubmitError = outcome.submitError;
@@ -701,6 +792,10 @@ export async function runGeneratedTests(
 
   const passed = results.filter((entry) => entry.status === "passed").length;
   const failed = results.length - passed;
+  const warned = results.filter(
+    (entry) => entry.executionVerdict === "passed-with-warnings"
+  ).length;
+  const softCounters = countSoftFailures(results);
   const ok = submitted > 0;
   const uiCoverage = summarizeUiCoverage(results, uiContractScreens(runtime));
   const report: SuiteRunReport = {
@@ -711,6 +806,8 @@ export async function runGeneratedTests(
     skipped: cases.length - results.length,
     passed,
     failed,
+    warned,
+    unknownAssertionCounters: softCounters.unknown,
     ui: summarizeUi(results),
     ...(uiCoverage === null ? {} : { uiCoverage }),
     preflight,

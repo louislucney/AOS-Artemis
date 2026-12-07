@@ -5,9 +5,11 @@ import { isExploreKind, resolveProvenance, summarizeScriptProvenance } from "../
 import { normalizeFlowGraph, type FlowGraph } from "./flows.js";
 import type { ExploreStepSignal } from "./reconciliation.js";
 import {
+  validateStepDependencies,
   validateStructuredActions,
   type ActionEngine,
-  type StructuredAction
+  type StructuredAction,
+  type StructuredStepDependency
 } from "./structured-actions.js";
 
 /** design 资源单一读取（DESIGN §13.84）：tests.json / flows.json 的所有消费方
@@ -70,6 +72,8 @@ export interface GeneratedCaseRecord {
   expectations: unknown[];
   /** Phase 1 structured actions (raw; validated by consumers). */
   actions: unknown[];
+  /** Native step dependencies (raw; optional for legacy artifacts). */
+  dependencies: unknown[];
   engine: ActionEngine | null;
   engineReason: string | null;
   /** 功能段 key（回归服务 §5.1；旧产物缺失 → null）。 */
@@ -121,6 +125,7 @@ export function readTestsDocument(
         steps: stringArray(record.steps),
         expectations: Array.isArray(record.expectations) ? record.expectations : [],
         actions: Array.isArray(record.actions) ? record.actions : [],
+        dependencies: Array.isArray(record.dependencies) ? record.dependencies : [],
         engine:
           record.engine === "native" || record.engine === "artemis" || record.engine === "auto"
             ? record.engine
@@ -208,6 +213,8 @@ export interface GeneratedCase {
   scriptProvenance: { asserts: number; explores: number } | null;
   /** Phase 1 structured actions (parsed; empty for legacy/artemis cases). */
   actions: StructuredAction[];
+  /** Parsed native step dependencies; empty for legacy/artemis cases. */
+  dependencies: StructuredStepDependency[];
   engine: ActionEngine | null;
   engineReason: string | null;
 }
@@ -227,6 +234,7 @@ export function toGeneratedCase(record: GeneratedCaseRecord): GeneratedCase {
     hintScreens: hintScreensOf(record.expectations),
     scriptProvenance: summarizeScriptProvenance(record.expectations),
     actions: parsedActions.actions,
+    dependencies: validateStepDependencies(record.dependencies),
     engine: record.engine,
     engineReason: record.engineReason
   };

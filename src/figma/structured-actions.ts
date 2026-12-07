@@ -28,6 +28,13 @@ export interface StructuredActionExpect {
   hints?: string[];
   absent?: string[];
   timeoutMs?: number;
+  /** 断言失败是否立即终止；缺省 hard，旧用例行为不变。 */
+  severity?: "hard" | "soft";
+}
+
+export interface StructuredStepDependency {
+  stepIndex: number;
+  dependsOn: number[];
 }
 
 export interface StructuredAction {
@@ -94,6 +101,9 @@ function expectOf(value: unknown): StructuredActionExpect | null {
     Number.isFinite(record.timeoutMs) &&
     record.timeoutMs > 0
       ? { timeoutMs: record.timeoutMs }
+      : {}),
+    ...(record.severity === "hard" || record.severity === "soft"
+      ? { severity: record.severity }
       : {})
   };
   return Object.keys(out).length > 0 ? out : null;
@@ -189,8 +199,42 @@ export function validateStructuredActions(
   return { actions, errors };
 }
 
-/** Missing actions for assert steps → not native-ready. Explore steps are not
- * required; callers should also reject native when explore steps exist. */
+function isStepIndex(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+/** Parse optional `dependencies[]`; invalid entries are dropped rather than
+ * promoted into execution semantics. Runner execution remains fail-open for
+ * legacy artifacts without the field. */
+export function validateStepDependencies(raw: unknown): StructuredStepDependency[] {
+  if (!Array.isArray(raw)) return [];
+  const dependencies: StructuredStepDependency[] = [];
+  for (const entry of raw) {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as { stepIndex?: unknown; dependsOn?: unknown };
+    if (!isStepIndex(record.stepIndex)) continue;
+    if (!Array.isArray(record.dependsOn)) continue;
+    const dependsOn = [...new Set(record.dependsOn.filter(isStepIndex))];
+    dependencies.push({ stepIndex: record.stepIndex, dependsOn });
+  }
+  return dependencies;
+}
+
+/** Missing actions for assert steps → not native-ready. A wait action with a
+ * meaningful expect covers its own step and the immediately preceding step
+ * (compiled Plan: action followed by its independent assert). Explore steps
+ * are not required; callers should also reject native when explore steps exist. */
+export function hasMeaningfulExpect(
+  expect: StructuredActionExpect | undefined
+): boolean {
+  return (
+    expect !== undefined &&
+    (expect.screen !== undefined ||
+      (expect.hints?.length ?? 0) > 0 ||
+      (expect.absent?.length ?? 0) > 0)
+  );
+}
+
 export function hasCompleteActions(
   actions: StructuredAction[],
   expectations: Array<{ kind?: StepKind }>
@@ -200,12 +244,9 @@ export function hasCompleteActions(
     if (expectation.kind === "explore") return true;
     const action = byStep.get(index);
     if (action === undefined) return false;
-    return (
-      action.expect !== undefined &&
-      (action.expect.screen !== undefined ||
-        (action.expect.hints?.length ?? 0) > 0 ||
-        (action.expect.absent?.length ?? 0) > 0)
-    );
+    if (hasMeaningfulExpect(action.expect)) return true;
+    const next = byStep.get(index + 1);
+    return next?.action === "wait" && hasMeaningfulExpect(next.expect);
   });
 }
 

@@ -272,3 +272,24 @@ test("console shell: 顶栏显示进程级角色", () => {
   assert.match(html, /角色：派发/);
   assert.match(html, /AOS_PANEL_ROLE/);
 });
+
+test("console shell: 引导会话进入项目导航并可高亮", () => {
+  const keys = DEFAULT_CONSOLE_NAV.map((item) => item.key);
+  assert.ok(keys.includes("sessions"), "一级导航包含引导会话");
+
+  const html = renderConsoleShell({
+    title: "引导会话",
+    active: "sessions",
+    body: "<p>会话列表</p>",
+    project: "/w/p",
+    capabilities: {
+      actions: true,
+      usage: true,
+      mode: "http",
+      role: "viewer",
+      scopes: { dispatch: false, tasks: false, sessions: false }
+    }
+  });
+  assert.match(html, /aria-current="page"[^>]*>引导会话</);
+  assert.match(html, /href="\/panel\?project=%2Fw%2Fp&amp;section=sessions"/);
+});

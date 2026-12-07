@@ -189,6 +189,8 @@ test("case-runner: iOS native 断言失败不回退 Artemis", async () => {
     const outcome = await executeCase(nativeCase(), contextStub(runtime));
     assert.equal(outcome.submitted, true);
     assert.equal(outcome.result.status, "failed");
+    assert.equal(outcome.result.executionVerdict, "failed");
+    assert.deepEqual(outcome.result.assertionFailures, { hard: 1, soft: 0 });
     assert.equal(outcome.result.failure.domain, "behavior-or-design");
     assert.deepEqual(calls, [], "失败也不得重跑 Artemis");
     const statusPath = path.join(runtime.traceDir(outcome.result.traceId), "status.json");
@@ -212,8 +214,218 @@ test("case-runner: iOS native 设备错误归 environment", async () => {
   try {
     const outcome = await executeCase(nativeCase(), contextStub(runtime));
     assert.equal(outcome.result.status, "failed");
+    assert.equal(outcome.result.executionVerdict, "unverified");
+    assert.deepEqual(outcome.result.assertionFailures, { hard: 0, soft: 0 });
     assert.equal(outcome.result.failure.domain, "environment");
+    const native = JSON.parse(
+      fs.readFileSync(path.join(runtime.traceDir(outcome.result.traceId), "native-ios.json"), "utf8")
+    );
+    assert.ok(Array.isArray(native.observationErrors));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("case-runner: iOS native 执行错误带显式 executionError，供 Session 映射 error", async () => {
+  for (const [name, actions, device] of [
+    [
+      "unsupported",
+      [{ stepIndex: 0, action: "back" }],
+      fakeDevice([node("login_button", "登录", "", 20, 200)], () => [])
+    ],
+    [
+      "secret",
+      [
+        {
+          stepIndex: 0,
+          action: "type",
+          target: { kind: "resource-id", value: "password" },
+          input: { kind: "secretRef", ref: "missing-secret" }
+        }
+      ],
+      fakeDevice([node("password", "密码", "", 20, 200)], () => [])
+    ],
+    [
+      "device",
+      [
+        {
+          stepIndex: 0,
+          action: "tap",
+          target: { kind: "resource-id", value: "login_button" }
+        }
+      ],
+      (() => {
+        const value = fakeDevice([], () => []);
+        value.nodes = async () => {
+          throw new Error("idb connection failed");
+        };
+        return value;
+      })()
+    ]
+  ]) {
+    const { runtime, root } = runtimeStub(device);
+    try {
+      const outcome = await executeCase(
+        nativeCase({ actions }),
+        contextStub(runtime, { secrets: [] })
+      );
+      assert.equal(outcome.result.status, "failed", name);
+      assert.equal(outcome.result.executionVerdict, "unverified", name);
+      assert.deepEqual(
+        outcome.result.executionError,
+        { signal: "native-execution-error" },
+        name
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("case-runner: iOS native 软失败保持 passed，计数/汇总/证据不把 warning 当 passed", async () => {
+  const login = [node("login_button", "登录", "", 20, 200)];
+  const wrong = [node("home_title", "错误页", "", 20, 40)];
+  const device = fakeDevice(login, () => wrong);
+  const { runtime, root } = runtimeStub(device);
+  try {
+    const outcome = await executeCase(
+      nativeCase({
+        actions: [
+          {
+            stepIndex: 0,
+            action: "tap",
+            target: { kind: "resource-id", value: "login_button" },
+            expect: { screen: "首页", hints: ["首页"], severity: "soft" }
+          },
+          {
+            stepIndex: 1,
+            action: "wait",
+            expect: { screen: "首页", severity: "soft" }
+          }
+        ],
+        dependencies: [{ stepIndex: 1, dependsOn: [0] }]
+      }),
+      contextStub(runtime)
+    );
+    assert.equal(outcome.result.status, "passed");
+    assert.equal(outcome.result.executionVerdict, "passed-with-warnings");
+    assert.deepEqual(outcome.result.assertionFailures, { hard: 0, soft: 1 });
+    const traceDir = runtime.traceDir(outcome.result.traceId);
+    const status = JSON.parse(fs.readFileSync(path.join(traceDir, "status.json"), "utf8"));
+    assert.equal(status.status, "completed");
+    assert.equal(status.test_summary.passed, 0);
+    assert.equal(status.test_summary.failed, 0);
+    assert.equal(status.test_summary.inconclusive, 2);
+    assert.deepEqual(status.test_summary.failed_items, []);
+    const native = JSON.parse(fs.readFileSync(path.join(traceDir, "native-ios.json"), "utf8"));
+    assert.deepEqual(
+      native.steps.map((step) => [step.index, step.status]),
+      [
+        [0, "warning"],
+        [1, "skipped"]
+      ]
+    );
+    assert.equal(native.softFailures, 1);
+    assert.equal(native.hardFailures, 0);
+    const evidence = JSON.parse(fs.readFileSync(path.join(traceDir, "execution-evidence.json"), "utf8"));
+    assert.equal(evidence.status, "passed");
+    assert.equal(evidence.executionVerdict, "passed-with-warnings");
+    assert.deepEqual(evidence.assertionFailures, { hard: 0, soft: 1 });
+    assert.equal(evidence.steps[0].severity, "soft");
+    assert.equal(evidence.steps[0].status, "warning");
+    assert.equal(evidence.steps[1].status, "skipped");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("case-runner: session native finish 截图/AX 证据安全，截图失败只降级", async () => {
+  const login = [node("login_button", "登录", "", 20, 200)];
+  const spacedSecret = "Pwd12345".split("").join("\u2006");
+  const home = [node("home_title", "首页", `${spacedSecret} abc`, 20, 40)];
+  const device = fakeDevice(login, () => home);
+  device.screenshot = async () => Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+  const { runtime, root } = runtimeStub(device);
+  let degradedRoot = null;
+  const events = [];
+  const session = {
+    sessionId: "sess-1",
+    attemptId: "attempt-1",
+    planId: "plan-1",
+    planRevision: 2,
+    planStepIdByIndex: { 0: "step-login" }
+  };
+  try {
+    const outcome = await executeCase(
+      nativeCase(),
+      contextStub(runtime, {
+        session,
+        secrets: [
+          { alias: "pwd", label: "密码", value: "Pwd12345", kind: "password" },
+          { alias: "short", label: "短密钥", value: "abc", kind: "other" }
+        ],
+        onStepEvent: (event) => {
+          events.push(event);
+        }
+      })
+    );
+    assert.equal(outcome.result.status, "passed");
+    const finish = events.find((event) => event.phase === "finish");
+    assert.ok(finish);
+    assert.equal(finish.caseId, "TC_NATIVE");
+    assert.equal(finish.traceId, outcome.result.traceId);
+    assert.equal(finish.status, "passed");
+    assert.equal(finish.screenshotPath, "session-steps/step-0.png");
+    assert.equal(finish.axPath, "session-steps/step-0-ax.json");
+    assert.ok(finish.axSummary.includes("首页"));
+    assert.equal(finish.axSummary.includes("Pwd12345"), false, "事件不落 secret");
+    assert.equal(finish.axSummary.includes(spacedSecret), false, "事件不落逐字分隔 secret");
+    assert.equal(finish.axSummary.includes("abc"), false, "短 secret 也不落事件");
+    assert.equal("input" in finish, false);
+    assert.equal("target" in finish, false);
+    const traceDir = runtime.traceDir(outcome.result.traceId);
+    assert.ok(fs.existsSync(path.join(traceDir, finish.screenshotPath)));
+    const evidence = JSON.parse(fs.readFileSync(path.join(traceDir, "execution-evidence.json"), "utf8"));
+    assert.deepEqual(evidence.session, {
+      sessionId: "sess-1",
+      attemptId: "attempt-1",
+      planId: "plan-1"
+    });
+    assert.equal(evidence.steps[0].stepId, "step-login");
+    assert.equal(evidence.steps[0].planRevision, 2);
+    assert.equal(evidence.steps[0].screenshot, "session-steps/step-0.png");
+    assert.equal(evidence.steps[0].axPath, finish.axPath);
+    const evidenceJson = JSON.stringify(evidence);
+    const axJson = fs.readFileSync(path.join(traceDir, finish.axPath), "utf8");
+    for (const secret of ["Pwd12345", spacedSecret, "abc"]) {
+      assert.equal(evidenceJson.includes(secret), false, `证据不落 secret: ${secret}`);
+      assert.equal(axJson.includes(secret), false, `AX 不落 secret: ${secret}`);
+    }
+
+    const degradedDevice = fakeDevice(login, () => home);
+    degradedDevice.screenshot = async () => {
+      throw new Error("screenshot down");
+    };
+    const degradedRuntime = runtimeStub(degradedDevice);
+    degradedRoot = degradedRuntime.root;
+    const degraded = await executeCase(
+      nativeCase(),
+      contextStub(degradedRuntime.runtime, { session, onStepEvent: () => {} })
+    );
+    assert.equal(degraded.result.status, "passed", JSON.stringify(degraded.result));
+    assert.equal(degraded.result.executionVerdict, "passed");
+    const degradedDir = degradedRuntime.runtime.traceDir(degraded.result.traceId);
+    const native = JSON.parse(fs.readFileSync(path.join(degradedDir, "native-ios.json"), "utf8"));
+    assert.ok(native.observationErrors.some((entry) => entry.includes("screenshot")));
+    const degradedEvidence = JSON.parse(
+      fs.readFileSync(path.join(degradedDir, "execution-evidence.json"), "utf8")
+    );
+    assert.ok(
+      degradedEvidence.observationErrors.some((entry) => entry.includes("screenshot"))
+    );
+    assert.equal(degradedEvidence.steps[0].screenshot, undefined);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    if (degradedRoot !== null) fs.rmSync(degradedRoot, { recursive: true, force: true });
   }
 });

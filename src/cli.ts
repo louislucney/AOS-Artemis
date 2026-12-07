@@ -13,6 +13,7 @@ import { runInstall } from "./install.js";
 import { runJiraCommand } from "./jira-command.js";
 import { printUserUsage, runUserCommand } from "./user-command.js";
 import { runServer } from "./server.js";
+import { printSessionUsage, runSessionCommand } from "./session-command.js";
 import { printSuiteUsage, runSuiteCommand } from "./suite-command.js";
 import { runUsageCommand } from "./usage-command.js";
 import { printLlmUsage, runLlmCommand } from "./llm/command.js";
@@ -40,6 +41,9 @@ Usage:
                     Deterministic test loop over .artemis/design/tests.json:
                     run | check | calibrate | loop | flake | evidence <traceId> | baseline save|compare | report | feedback
                     (see "mobile-testing-mcp suite help" for options; exit codes: 0 ok / 1 test failure / 2 error)
+  mobile-testing-mcp session <create|run|control|show|export> [options]
+                    本机 Guided Session（P0）：create/run/control/show/export；run 等待终态
+                    (see "mobile-testing-mcp session help"；exit codes: 0 通过/默认软警告 / 1 测试失败/严格软门禁 / 2 用法或执行错误)
   mobile-testing-mcp host <list|show|register|adopt-legacy> [options]
                     中心主机登记（只连 PostgreSQL，需 MOBILE_TESTING_DATABASE_URL）：
                     list | show <id|hostname> | register <id> | adopt-legacy --local|--host <id> --path <rootPath>
@@ -90,6 +94,7 @@ void (async () => {
   const wantsHelp = rest.includes("-h") || rest.includes("--help");
   if (wantsHelp && command !== "jira" && command !== "cms-open") {
     if (command === "suite") printSuiteUsage((line) => console.log(line));
+    else if (command === "session") printSessionUsage((line) => console.log(line));
     else if (command === "host") printHostUsage((line) => console.log(line));
     else if (command === "user") printUserUsage((line) => console.log(line));
     else if (command === "web") printWebUsage((line) => console.log(line));
@@ -144,6 +149,14 @@ void (async () => {
     }
     case "suite": {
       const code = await runSuiteCommand(rest);
+      process.exit(code);
+      break;
+    }
+    case "session": {
+      const code = await runSessionCommand(rest, {
+        log: (line) => console.log(line),
+        errorLog: (line) => console.error(line)
+      });
       process.exit(code);
       break;
     }

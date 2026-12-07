@@ -98,6 +98,25 @@ import {
   type PanelCompareProject,
   type PanelCompareView
 } from "./compare.js";
+import {
+  buildSessionDetail,
+  classifySessionFailure,
+  listSessionSummaries,
+  PanelSessionRequestError,
+  projectSessionEvents,
+  resolveSessionService,
+  requireSessionRuntime,
+  sessionLossCodes,
+  sessionPreconditions,
+  type PanelSessionList,
+  type PanelSessionSummary,
+  type SessionFailure
+} from "./sessions.js";
+import type { SessionExport, SessionService } from "../figma/session-service.js";
+import {
+  renderSessionListPage,
+  renderSessionWorkbench
+} from "../console/session-page.js";
 
 /** 总览面板 Web 处理（overview-panel T3/T4，DESIGN §13.97/§13.98）：
  * 服务端渲染 HTML（内联 CSS、零依赖）+ 同源 JSON；只读、默认 loopback；
@@ -121,6 +140,8 @@ export interface PanelWebDeps {
   deep?: PanelDeepProbe | null;
   /** 面板建单动作的运行时解析（HTTP 模式注入 deepRuntimeFor）。 */
   runtimeFor?: (rootPath: string) => Promise<Runtime | null>;
+  /** 引导会话服务（测试/嵌入式注入）；缺省按 Runtime 缓存取 getSessionService。 */
+  sessionServiceFor?: (runtime: Runtime) => SessionService;
   /** 测试注入：设计来源提取（Figma/pen）；缺省走真实实现。 */
   designExtract?: {
     figma?: (
@@ -243,6 +264,22 @@ type PanelView =
       filter: "all" | "active";
       page?: number;
       query: string;
+    }
+  | {
+      kind: "sessions";
+      rootPath: string;
+      hostId: string | null;
+      rootLabel: string;
+      sessions: PanelSessionSummary[];
+      total: number;
+      truncated: boolean;
+    }
+  | {
+      kind: "session";
+      rootPath: string;
+      hostId: string | null;
+      rootLabel: string;
+      detail: SessionExport;
     }
   | {
       kind: "library";
@@ -393,6 +430,46 @@ function ambiguousProjectResponse(error: AmbiguousProjectError, asJson: boolean)
     ].join("\n")
   });
   return { status: 409, contentType: HTML_CONTENT_TYPE, body: html };
+}
+
+function sessionFailureResponse(failure: SessionFailure, asJson: boolean): PanelWebResponse {
+  if (asJson) {
+    return {
+      status: failure.status,
+      contentType: JSON_CONTENT_TYPE,
+      body: JSON.stringify(
+        {
+          ok: false,
+          error: failure.message,
+          code: failure.code,
+          ...(failure.lossCodes === undefined ? {} : { lossCodes: failure.lossCodes }),
+          ...(failure.issues === undefined ? {} : { issues: failure.issues })
+        },
+        null,
+        2
+      )
+    };
+  }
+  const title =
+    failure.status === 404
+      ? "未找到"
+      : failure.status === 409
+        ? "会话状态冲突"
+        : failure.status === 400
+          ? "请求不合法"
+          : failure.status === 503
+            ? "会话服务不可用"
+            : "服务内部错误";
+  const html = renderConsoleShell({
+    title,
+    active: null,
+    body: [
+      `<h1>${escapeHtml(title)}</h1>`,
+      `<p>${escapeHtml(failure.message)}</p>`,
+      '<p><a class="c-button c-button-primary" href="/panel">← 多项目总览</a></p>'
+    ].join("\n")
+  });
+  return { status: failure.status, contentType: HTML_CONTENT_TYPE, body: html };
 }
 
 function normalizeSince(raw: string | null): string | null {
@@ -807,6 +884,43 @@ async function buildView(url: URL, deps: PanelWebDeps): Promise<PanelView> {
       ...(embeddedCreate === "suite" ? { embeddedCreate: "suite" as const } : {})
     };
   }
+  if (section === "sessions") {
+    let list: PanelSessionList;
+    try {
+      const runtime = await requireSessionRuntime(deps, resolved.rootPath);
+      resolveSessionService(deps, runtime);
+      list = listSessionSummaries(resolved.rootPath);
+    } catch (error) {
+      throw new PanelSessionRequestError(classifySessionFailure(error));
+    }
+    return {
+      kind: "sessions",
+      rootPath: resolved.rootPath,
+      hostId: resolved.hostId,
+      rootLabel: resolved.name,
+      sessions: list.sessions,
+      total: list.total,
+      truncated: list.truncated
+    };
+  }
+  if (section === "session") {
+    const sessionId = trimmed(url.searchParams.get("id"));
+    if (sessionId === null) {
+      throw new PanelSessionRequestError({
+        status: 400,
+        code: "invalid_payload",
+        message: "缺少会话 id"
+      });
+    }
+    const detail = await buildSessionDetail(deps, resolved.rootPath, sessionId);
+    return {
+      kind: "session",
+      rootPath: resolved.rootPath,
+      hostId: resolved.hostId,
+      rootLabel: resolved.name,
+      detail
+    };
+  }
   if (section === "assets") {
     const tabRaw = trimmed(url.searchParams.get("tab"));
     if (tabRaw === "case-sets") {
@@ -1196,6 +1310,38 @@ function toJsonView(view: PanelView): Record<string, unknown> {
       }))
     };
   }
+  if (view.kind === "sessions") {
+    return {
+      ok: true,
+      view: "sessions",
+      project: view.rootPath,
+      total: view.total,
+      truncated: view.truncated,
+      sessions: view.sessions
+    };
+  }
+  if (view.kind === "session") {
+    const detail = view.detail;
+    const warnings = Array.isArray(detail.warnings) ? detail.warnings : [];
+    return {
+      ok: true,
+      view: "session",
+      project: view.rootPath,
+      session: detail.session,
+      plan: detail.plan,
+      result: detail.result,
+      attempts: detail.attempts,
+      events: projectSessionEvents(detail.events),
+      warnings,
+      lossCodes: sessionLossCodes(warnings),
+      capabilities: detail.capabilities,
+      preconditions: sessionPreconditions(detail.events),
+      triage: detail.triage ?? null,
+      live: detail.live ?? null,
+      preflight: detail.preflight ?? null,
+      interventions: detail.interventions ?? []
+    };
+  }
   if (view.kind === "create") {
     return {
       ok: true,
@@ -1546,6 +1692,9 @@ export async function handlePanelRequest(
     }
     if (error instanceof AmbiguousProjectError) {
       return ambiguousProjectResponse(error, url.pathname.endsWith(".json"));
+    }
+    if (error instanceof PanelSessionRequestError) {
+      return sessionFailureResponse(error.failure, url.pathname.endsWith(".json"));
     }
     throw error;
   }
@@ -4316,6 +4465,10 @@ function activeForView(view: PanelView): ConsoleNavKey | null {
       return "create";
     case "tasks":
       return "tasks";
+    case "sessions":
+      return "sessions";
+    case "session":
+      return "sessions";
     case "dispatch":
       return view.embeddedCreate ? "create" : "dispatch";
     case "web-assets":
@@ -4578,6 +4731,28 @@ function renderPanelHtml(
       filter: view.filter,
       page: view.page,
       query: view.query,
+      capabilities: deps.capabilities,
+      storeHealth: currentShell.storeHealth
+    });
+  }
+  if (view.kind === "sessions") {
+    return renderSessionListPage({
+      rootPath: view.rootPath,
+      rootLabel: view.rootLabel,
+      hostId: view.hostId,
+      sessions: view.sessions,
+      total: view.total,
+      truncated: view.truncated,
+      capabilities: deps.capabilities,
+      storeHealth: currentShell.storeHealth
+    });
+  }
+  if (view.kind === "session") {
+    return renderSessionWorkbench({
+      rootPath: view.rootPath,
+      rootLabel: view.rootLabel,
+      hostId: view.hostId,
+      detail: view.detail,
       capabilities: deps.capabilities,
       storeHealth: currentShell.storeHealth
     });

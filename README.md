@@ -270,6 +270,38 @@ node dist/cli.js export --what results|process|data [--format json|csv] \
 - Web 看板：`usage --web` 提供 `GET /usage`（HTML）与 `GET /usage.json`（同源 JSON）；HTTP 模式下跟随服务器绑定自动挂载同一路由（纳入 `MOBILE_TESTING_HTTP_TOKEN` 闸门；见「鉴权」段），`AOS_USAGE_WEB=0` 关闭页面。v1 纯只读、无处置标记；独立 `usage --web` CLI 看板为 loopback 只读、暂不带鉴权（另立小票）。
 - 环境变量（进程/客户端 env，不读项目 `.env`）：`AOS_USAGE=0` 关闭采集（历史数据仍可查询与展示）、`AOS_USAGE_RETENTION_DAYS`（保留天数，默认 90，0 不清理）、`AOS_USAGE_MAX_EVENTS`（每项目事件上限，默认 50000，超出丢最旧）、`AOS_USAGE_WEB=0`（关闭 `/usage` 与 `/usage.json` 路由）。
 
+### Guided Session 命令行（P0，本机）
+
+`session` 复用 MCP/面板同一 `SessionService`，在本机已连接设备上执行单用例会话；计划生成/复用、用例物化与 Triage 都由服务端完成，CLI 只做创建、运行、查看、控制与导出。
+
+```bash
+# 用已生成用例（--tests 相对项目根；与 --case 成对）
+node dist/cli.js session create --tests .artemis/design/tests.json --case <caseId> \
+  --device <serial> [--engine auto|native|proxy] [--project <dir>] [--json]
+
+# 用自然语言目标（需要 active LLM）
+node dist/cli.js session create --goal "登录后查看订单" --device emulator-5554 --json
+
+node dist/cli.js session run --id <id> [--strict-soft-assertions] \
+  [--accept-risk insufficient-disk,unavailable] [--accept-loss <codes>] \
+  [--command-id <uuid>] [--json]
+node dist/cli.js session control --id <id> --kind stop|retry-case --command-id <uuid> [--json]
+node dist/cli.js session show --id <id> [--json]
+node dist/cli.js session export --id <id> --out <file> [--json]
+node dist/cli.js session recover [--project <dir>] [--json]
+```
+
+- 所有命令都支持 `--project <dir>`；`--tests` 相对项目根解析。平台由 `--device` 自动判定（iOS 模拟器 UDID / 真机 UDID → iOS，其余 → Android）；设备须已授权并连接本机。
+- `--goal` 不能与 `--tests/--case` 同用；`needs-input`（人工前置未确认）创建成功但 `run` 会 exit 2，CLI 不提供确认入口，请在面板/工作台处理后重新 `run`。
+- 布尔旗标（`--json`、`--strict-soft-assertions`）只接受裸旗标或 `=true|false`，不会吞下一个 token；多余位置参数、重复参数与非法布尔值均 exit 2。
+- `run` 缺省等待本次执行终态；`--strict-soft-assertions` 把软断言失败升级为门禁失败；`--command-id` 可选（缺省生成 UUID，便于幂等重试）。`--accept-risk` 只接受宿主风险 code（`insufficient-disk`/`unavailable`），`--accept-loss` 接受设计能力损失 code（执行错误会列出缺失 code）；未显式接受即 exit 2。`device-missing` 等硬失败不能通过 `--accept-risk` 绕过。
+- `control` 只开放 `stop` 与 `retry-case`，`retry-case` 同样等待本次终态并沿用上次 `run` 的 `--accept-risk/--accept-loss` 接受记录；本次新出现未接受的风险/损失时，CLI control 不接受这些参数，请到面板/工作台处理或新建会话。没有暂停、单步、接管、交互式编辑或局部重生成。
+- 退出码（`run` 与 `control retry-case` 同口径）：`0` 通过或仅默认软警告；`1` 测试失败、`unverified`、`cancelled`（主动停止/未完成）或严格软门禁失败；`2` 用法错误、前置/宿主/能力损失未接受、执行错误（会话 `error`）。`create` 成功（含 `needs-input`）为 0。历史 gate 不洗绿：重跑后仍可能因首次 attempt 的 gate fail 返回 1。
+- 会话持久化在 `.artemis/design/sessions/`；`show`/`export` 读取同一快照，`export` 写 schemaVersion 1 JSON（session/plan/attempts/events/triage，运行中另含服务端 `live` 投影、`preflight` 安全摘要与 `interventions`）；`export --json` 额外把导出元数据写 stdout。`--json` 与文本同源，密钥不输出。会话侧车不自动清理，终态会话由人工归档删除。
+- `session recover` 只收尾其它进程遗留的 `running/paused` 会话（error/unverified，不自动续跑）；面板「恢复中断会话」同源。SIGKILL 遗留锁按 PID 存活检测清理。
+- `start` 不豁免三件套/`【真实数据】`：源 `tests.json` 缺配套 xlsx 或 taskDesc 缺标记时以 `artifact-gate` 失败（goal/无源计划同样 fail closed）；不会伪造 xlsx 或标记。
+- 观察能力：native Android/iOS 结构化执行器逐步回传真实步骤（可带截图/AX）；iOS LLM 是执行中轮询安全 trace（`realtime:false`）；Android/iOS proxy 只有 case 级，步骤在结束后从安全 trace 读取（不含截图/AX）。P0 仅本机单进程/单设备；不支持跨机下发、设备接管、UI 操作或步骤级控制。跨机回归用 `suite runner`/`suite task`，计划编辑用面板工作台。
+
 ### 多项目总览面板（overview-panel）
 
 HTTP 模式挂总览面板：`GET /panel`（服务端渲染 HTML）与 `GET /panel.json`（同源 JSON，`view: overview|project|batch|task|review|stats|compare|library|web-assets|create|tasks`）。三层视图：**L1 项目总览**（接入健康灯 + 最新批次摘要）、**L2 项目详情**（集成信息 + **深探信息** + 批次列表与**批次趋势** + **回归引用**（新建回归测试：勾选用例集 → 创建任务）+ **回归任务**列表 + **执行机（runner）**区块（机队摘要：在线/设备容量/任务队列/设备租约）+ **定时回归（schedule）**区块 + **磁盘资产**（崩溃签名/对账/设备基线热点/保留期摘要）+ 独立运行 + 设计资产）、**L3 批次详情**（结果概览：门禁/失败域/UI 核验/置信度/用例/证据链；用例表含 UI 列，旧清单显示 —）；L1/L2 每 15s 轮询刷新（运行中任务页 10s；页面隐藏或表单聚焦时暂停，可手动暂停/继续）；回归视图：**任务页**（`?task=<id>`：状态/领取方（在线/失联）/来源/设备运行（含 UI 列）/对比/跨端差异/活跃态自动刷新/产物链接）、**归因队列**（`?view=review`：失败用例初判+证据+批量裁决，写库后 reload 可见；含「打开证据」链接）、**统计下钻**（`?view=stats`：功能通过率/趋势、最不稳用例、跨端差异、调用量与耗时（生成/执行，近 7 天）、改进出口三清单）。

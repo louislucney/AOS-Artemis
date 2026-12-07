@@ -4,7 +4,11 @@ import path from "node:path";
 import test from "node:test";
 
 import { traceEvidence } from "../dist/artemis/evidence.js";
-import { baseConfig, loadTestRuntime, makeTempProject } from "./helpers.js";
+import {
+  parseExecutionEvidence,
+  readSafeTraceSteps
+} from "../dist/figma/execution-evidence.js";
+import { baseConfig, loadTestRuntime, makeTempDir, makeTempProject } from "./helpers.js";
 
 function textJson(payload) {
   return { content: [{ type: "text", text: JSON.stringify(payload) }] };
@@ -274,6 +278,95 @@ test("traceEvidence: fullTrace copies every anchor candidate step", async () => 
   const copied = bundle.artifacts.filter((artifact) => artifact.copied);
   assert.equal(copied.length, 4);
   assert.ok(copied.some((artifact) => artifact.path.endsWith("step-5-post.png")));
+});
+
+test("execution evidence: session/step 扩展可读，旧证据无字段保持兼容", () => {
+  const plan = {
+    schemaVersion: 1,
+    platform: "ios",
+    engine: "native-ios",
+    reset: { mode: "reuse" },
+    data: { aliases: [] }
+  };
+  const old = parseExecutionEvidence({
+    schemaVersion: 1,
+    stepsAvailable: true,
+    plan,
+    steps: [{ index: 0, action: "tap", status: "passed" }]
+  });
+  assert.notEqual(old.plan, null);
+  assert.equal(old.session, null);
+  assert.deepEqual(old.steps, [{ index: 0, action: "tap", status: "passed" }]);
+
+  const extended = parseExecutionEvidence({
+    schemaVersion: 1,
+    stepsAvailable: true,
+    plan,
+    session: { sessionId: "sess-1", attemptId: "attempt-1", planId: "plan-1" },
+    executionVerdict: "passed-with-warnings",
+    assertionFailures: { hard: 0, soft: 1 },
+    steps: [
+      {
+        index: 0,
+        action: "tap",
+        status: "warning",
+        stepId: "step-login",
+        planRevision: 2,
+        severity: "soft",
+        screenshot: "session-steps/step-0.png",
+        axSummary: "首页",
+        axPath: "session-steps/step-0-ax.json",
+        secretInput: "must-not-escape"
+      }
+    ]
+  });
+  assert.deepEqual(extended.session, {
+    sessionId: "sess-1",
+    attemptId: "attempt-1",
+    planId: "plan-1"
+  });
+  assert.equal(extended.executionVerdict, "passed-with-warnings");
+  assert.deepEqual(extended.assertionFailures, { hard: 0, soft: 1 });
+  assert.deepEqual(extended.steps, [
+    {
+      index: 0,
+      action: "tap",
+      status: "warning",
+      stepId: "step-login",
+      planRevision: 2,
+      severity: "soft",
+      screenshot: "session-steps/step-0.png",
+      axSummary: "首页",
+      axPath: "session-steps/step-0-ax.json"
+    }
+  ]);
+  assert.equal(JSON.stringify(extended).includes("must-not-escape"), false);
+});
+
+test("execution evidence: 安全 trace 步骤只读 index/action/status/resolvedBy", () => {
+  const dir = makeTempDir("aos-safe-trace-");
+  fs.writeFileSync(
+    path.join(dir, "run.json"),
+    JSON.stringify({
+      steps: [
+        {
+          step: 1,
+          action: "type",
+          status: "passed",
+          resolvedBy: "label",
+          input: { text: "SecretPass123" },
+          outcome: "typed SecretPass123",
+          params: { foo: "bar" }
+        }
+      ]
+    })
+  );
+  const steps = readSafeTraceSteps(dir);
+  assert.deepEqual(steps, [
+    { index: 1, action: "type", status: "passed", resolvedBy: "label" }
+  ]);
+  assert.equal(JSON.stringify(steps).includes("SecretPass123"), false);
+  assert.equal(JSON.stringify(steps).includes("realtime"), false);
 });
 
 test("traceEvidence: runner 上传的 remote-evidence 可作为中心证据来源", async () => {

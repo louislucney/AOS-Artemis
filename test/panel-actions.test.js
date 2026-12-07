@@ -1292,9 +1292,11 @@ test("panel roles: 默认/显式角色与动作范围", () => {
   assert.equal(panelRequiredRoleForPath("/panel/api/issues"), "admin");
   assert.equal(panelRequiredRoleForPath("/panel/api/projects/config"), "admin");
   assert.equal(panelRequiredRoleForPath("/panel/api/unknown"), null);
+  assert.equal(panelRequiredRoleForPath("/panel/api/sessions"), "dispatcher");
   assert.deepEqual(panelRoleScopes("viewer"), {
     dispatch: false,
     tasks: false,
+    sessions: false,
     export: false,
     verdicts: false,
     library: false,
@@ -1303,6 +1305,7 @@ test("panel roles: 默认/显式角色与动作范围", () => {
   });
   const dispatcher = panelRoleScopes("dispatcher");
   assert.equal(dispatcher.tasks, true);
+  assert.equal(dispatcher.sessions, true);
   assert.equal(dispatcher.verdicts, false);
   const maintainer = panelRoleScopes("maintainer");
   assert.equal(maintainer.verdicts, true);
@@ -1341,4 +1344,432 @@ test("panel roles: 动作路由按角色拒绝", async () => {
     { ...deps, env: { AOS_PANEL_ROLE: "admin" } }
   );
   assert.notEqual(adminVerdict.status, 403, "admin 不应被角色闸门拦截");
+});
+
+function fakeSessionService() {
+  const capabilities = {
+    schemaVersion: 1,
+    observation: "case",
+    stepControl: "case",
+    pause: false,
+    resume: false,
+    stop: "current-case",
+    retryStep: false,
+    retryCase: true,
+    takeover: false,
+    resumeFrom: "none"
+  };
+  const snapshot = {
+    id: "s1",
+    sessionGroupId: "g1",
+    projectId: "p1",
+    taskId: null,
+    status: "ready",
+    intent: { goal: "登录", platforms: ["android"] },
+    planId: "plan-s1",
+    planRevision: 1,
+    platform: "android",
+    deviceSerial: "emulator-1",
+    sourceSnapshot: null,
+    startedAt: null,
+    finishedAt: null,
+    result: null,
+    plan: {
+      id: "plan-s1",
+      revision: 1,
+      source: { intent: "登录" },
+      steps: [
+        {
+          id: "s1",
+          kind: "action",
+          action: { instruction: "点击登录" },
+          confidence: 1
+        }
+      ]
+    },
+    attempts: [],
+    events: [],
+    warnings: ["loss:proxy-assertions-unresolved"]
+  };
+  const state = { attemptsCreated: 0, starts: [], receipts: new Map(), created: null };
+  const service = {
+    async createSession(input) {
+      state.created = input;
+      if (input.id === "exists") throw new Error("session-exists:exists");
+      if (input.goal === "no-llm") {
+        throw new Error("plan-generation-unavailable: 需要可用 LLM");
+      }
+      return snapshot;
+    },
+    async updatePlan(sessionId, input) {
+      if (input.expectedRevision === 66) throw new Error("session-not-editable:running");
+      if (input.expectedRevision === 77) throw new Error("plan-revision-gap: 当前 1，提交 3");
+      return snapshot;
+    },
+    async regenerateStep() {
+      return snapshot;
+    },
+    async regeneratePlan() {
+      return snapshot;
+    },
+    async resolvePrecondition() {
+      return snapshot;
+    },
+    async start(sessionId, options) {
+      state.starts.push(options);
+      if (options.expectedPlanRevision === 99) {
+        throw new Error("stale-plan: 期望 revision 99，当前 1");
+      }
+      if (options.commandId === "start-needs-loss") {
+        throw new Error("accepted-loss-required:lossy-assert,lossy-wait");
+      }
+      if (options.commandId === "start-terminal") {
+        throw new Error("session-terminal:completed");
+      }
+      if (options.commandId === "start-preflight") {
+        throw new Error("host-preflight-blocked:insufficient-disk");
+      }
+      if (options.commandId === "start-invalid-id") {
+        throw new Error("invalid-session-id: ../bad");
+      }
+      if (options.commandId === "start-corrupt") {
+        throw new Error("session-corrupt:/tmp/private/sessions/s1.json");
+      }
+      const receipt = {
+        receiptId: `receipt-${options.commandId}`,
+        commandId: options.commandId,
+        sessionId,
+        kind: "start",
+        acceptedAt: "2026-12-06T10:00:00.000Z"
+      };
+      const existing = state.receipts.get(receipt.commandId);
+      if (existing !== undefined) return existing;
+      state.receipts.set(receipt.commandId, receipt);
+      state.attemptsCreated += 1;
+      return receipt;
+    },
+    async control(sessionId, request) {
+      if (request.command.kind === "pause") {
+        throw new Error("unsupported-control:pause");
+      }
+      if (request.commandId === "stop-idle") {
+        throw new Error("session-not-running:ready");
+      }
+      const existing = state.receipts.get(request.commandId);
+      if (existing !== undefined) return existing;
+      const receipt = {
+        receiptId: `receipt-${request.commandId}`,
+        commandId: request.commandId,
+        sessionId,
+        kind: request.command.kind,
+        acceptedAt: "2026-12-06T10:00:00.000Z"
+      };
+      state.receipts.set(receipt.commandId, receipt);
+      state.attemptsCreated += 1;
+      return receipt;
+    },
+    async readSnapshot() {
+      return snapshot;
+    },
+    async preflight() {
+      return { checks: [], devicePresent: true };
+    },
+    async recoverInterrupted() {
+      state.recovered = (state.recovered ?? 0) + 1;
+      return [{ id: "s-recovered" }];
+    },
+    async capabilities() {
+      return capabilities;
+    },
+    async export() {
+      return {
+        schemaVersion: 1,
+        session: snapshot,
+        plan: snapshot.plan,
+        result: null,
+        attempts: [],
+        events: [],
+        warnings: snapshot.warnings,
+        capabilities,
+        triage: null
+      };
+    },
+    state
+  };
+  return service;
+}
+
+test("session API: 角色/跨站/陈旧 revision/能力失败与幂等", async () => {
+  const { runtime, store, deps } = await setup();
+  const rootPath = runtime.project.rootDir;
+  const service = fakeSessionService();
+  let cleared = 0;
+  const scopedDeps = {
+    ...deps,
+    runtimeFor: async () => runtime,
+    sessionServiceFor: () => service,
+    cache: {
+      get: () => undefined,
+      set: () => undefined,
+      clear: () => {
+        cleared += 1;
+      }
+    }
+  };
+  const post = (body, overrides = {}) =>
+    handlePanelActionRequest(
+      request({
+        url: new URL("http://localhost/panel/api/sessions"),
+        body: { project: rootPath, ...body },
+        ...overrides
+      }),
+      scopedDeps
+    );
+
+  const viewer = await post(
+    { action: "start", sessionId: "s1", commandId: "start-viewer" },
+    { identity: { name: "viewer", role: "viewer", source: "user" } }
+  );
+  assert.equal(viewer.status, 403);
+
+  const crossSite = await post(
+    { action: "start", sessionId: "s1", commandId: "start-cross" },
+    { headers: { "sec-fetch-site": "cross-site" } }
+  );
+  assert.equal(crossSite.status, 403);
+
+  const stale = await post({
+    action: "start",
+    sessionId: "s1",
+    commandId: "start-stale",
+    expectedPlanRevision: 99
+  });
+  assert.equal(stale.status, 409);
+  assert.equal(JSON.parse(stale.body).code, "stale_plan");
+
+  const pause = await post({
+    action: "control",
+    sessionId: "s1",
+    commandId: "pause-1",
+    command: { kind: "pause" }
+  });
+  assert.equal(pause.status, 409);
+  assert.equal(JSON.parse(pause.body).code, "unsupported_control");
+
+  const lossRequired = await post({
+    action: "start",
+    sessionId: "s1",
+    commandId: "start-needs-loss"
+  });
+  assert.equal(lossRequired.status, 409);
+  assert.equal(JSON.parse(lossRequired.body).code, "accepted_loss_required");
+  assert.deepEqual(JSON.parse(lossRequired.body).lossCodes, ["lossy-assert", "lossy-wait"]);
+
+  const terminal = await post({
+    action: "start",
+    sessionId: "s1",
+    commandId: "start-terminal"
+  });
+  assert.equal(terminal.status, 409);
+  assert.equal(JSON.parse(terminal.body).code, "session_terminal");
+
+  const preflight = await post({
+    action: "start",
+    sessionId: "s1",
+    commandId: "start-preflight"
+  });
+  assert.equal(preflight.status, 409);
+  assert.equal(JSON.parse(preflight.body).code, "host_preflight_blocked");
+
+  const malformedId = await post({
+    action: "start",
+    sessionId: "s1",
+    commandId: "start-invalid-id"
+  });
+  assert.equal(malformedId.status, 400);
+  assert.equal(JSON.parse(malformedId.body).code, "invalid_session_id");
+
+  const corrupt = await post({
+    action: "start",
+    sessionId: "s1",
+    commandId: "start-corrupt"
+  });
+  assert.equal(corrupt.status, 500);
+  const corruptPayload = JSON.parse(corrupt.body);
+  assert.equal(corruptPayload.code, "session_corrupt");
+  assert.equal(corruptPayload.error, "会话数据损坏或不可读");
+  assert.ok(!corrupt.body.includes("/tmp/private"), "损坏会话不泄露 fs 路径");
+
+  const duplicateCreate = await post({
+    action: "create",
+    id: "exists",
+    platform: "android",
+    deviceSerial: "emulator-1",
+    plan: {
+      id: "plan-exists",
+      revision: 1,
+      source: { intent: "登录" },
+      steps: [{ id: "s1", kind: "action", action: { instruction: "点击" }, confidence: 1 }]
+    }
+  });
+  assert.equal(duplicateCreate.status, 409);
+  assert.equal(JSON.parse(duplicateCreate.body).code, "session_exists");
+
+  const notEditable = await post({
+    action: "update-plan",
+    sessionId: "s1",
+    expectedRevision: 66,
+    steps: [{ id: "s1", kind: "action", action: { instruction: "点击" }, confidence: 1 }]
+  });
+  assert.equal(notEditable.status, 409);
+  assert.equal(JSON.parse(notEditable.body).code, "session_not_editable");
+
+  const revisionGap = await post({
+    action: "update-plan",
+    sessionId: "s1",
+    expectedRevision: 77,
+    steps: [{ id: "s1", kind: "action", action: { instruction: "点击" }, confidence: 1 }]
+  });
+  assert.equal(revisionGap.status, 409);
+  assert.equal(JSON.parse(revisionGap.body).code, "plan_revision_gap");
+
+  const notRunning = await post({
+    action: "control",
+    sessionId: "s1",
+    commandId: "stop-idle",
+    command: { kind: "stop" }
+  });
+  assert.equal(notRunning.status, 409);
+  assert.equal(JSON.parse(notRunning.body).code, "session_not_running");
+
+  const lossy = await post({
+    action: "start",
+    sessionId: "s1",
+    commandId: "start-loss",
+    acceptedLossCodes: ["lossy-assert"],
+    acceptedWarnings: ["insufficient-disk"]
+  });
+  assert.equal(lossy.status, 200);
+  assert.equal(cleared, 1);
+  assert.deepEqual(service.state.starts.at(-1).acceptedLossCodes, ["lossy-assert"]);
+  assert.deepEqual(service.state.starts.at(-1).acceptedWarnings, ["insufficient-disk"]);
+
+  const recovered = await post({ action: "recover" });
+  assert.equal(recovered.status, 200);
+  assert.deepEqual(JSON.parse(recovered.body).recovered, ["s-recovered"]);
+  assert.equal(service.state.recovered, 1);
+
+  const retry = { action: "control", sessionId: "s1", commandId: "retry-1", command: { kind: "retry-case" } };
+  const first = await post(retry);
+  const duplicate = await post(retry);
+  assert.equal(first.status, 200);
+  assert.equal(duplicate.status, 200);
+  assert.equal(JSON.parse(first.body).receipt.receiptId, JSON.parse(duplicate.body).receipt.receiptId);
+  assert.equal(service.state.attemptsCreated, 2, "start-loss 与 retry 各一次；重复 retry 不新增");
+
+  const created = await post({
+    action: "create",
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy",
+    plan: {
+      id: "plan-create",
+      revision: 1,
+      source: { intent: "登录" },
+      steps: [{ id: "s1", kind: "action", action: { instruction: "点击登录" }, confidence: 1 }]
+    }
+  });
+  assert.equal(created.status, 200);
+  assert.equal(JSON.parse(created.body).action, "create");
+  assert.equal(service.state.created.platform, "android");
+
+  const noLlm = await post({
+    action: "create",
+    platform: "android",
+    deviceSerial: "emulator-1",
+    goal: "no-llm"
+  });
+  assert.equal(noLlm.status, 503);
+  assert.equal(JSON.parse(noLlm.body).code, "plan_generation_unavailable");
+
+  const outside = await post({
+    action: "create",
+    platform: "android",
+    deviceSerial: "emulator-1",
+    testsPath: "/tmp/outside-tests.json",
+    caseId: "TC_1"
+  });
+  assert.equal(outside.status, 400);
+  assert.match(JSON.parse(outside.body).error, /\.artemis/);
+
+  const planSteps = [
+    { id: "s1", kind: "action", action: { instruction: "点击登录" }, confidence: 1 }
+  ];
+  const updated = await post({
+    action: "update-plan",
+    sessionId: "s1",
+    expectedRevision: 1,
+    steps: planSteps
+  });
+  assert.equal(updated.status, 200);
+  const regeneratedStep = await post({
+    action: "regenerate-step",
+    sessionId: "s1",
+    stepId: "s1",
+    instruction: "改成点击注册",
+    expectedRevision: 2
+  });
+  assert.equal(regeneratedStep.status, 200);
+  const regeneratedPlan = await post({
+    action: "regenerate-plan",
+    sessionId: "s1",
+    expectedRevision: 3,
+    goal: "重新生成登录计划"
+  });
+  assert.equal(regeneratedPlan.status, 200);
+  const resolved = await post({
+    action: "resolve-precondition",
+    sessionId: "s1",
+    instruction: "已准备测试账号",
+    expectedPlanRevision: 4
+  });
+  assert.equal(resolved.status, 200);
+
+  const invalid = await post({ action: "start", sessionId: "s1" });
+  assert.equal(invalid.status, 400);
+  const invalidPayload = JSON.parse(invalid.body);
+  assert.equal(invalidPayload.code, "invalid_payload");
+  assert.ok(
+    Array.isArray(invalidPayload.issues) &&
+      invalidPayload.issues.some((issue) => issue.path === "commandId"),
+    "invalid_payload 恢复字段级 issues"
+  );
+
+  const audit = await store.listAudit(rootPath, { domain: "panel" });
+  const startAudit = audit.find((event) => event.action === "session.start" && event.result === "ok");
+  assert.ok(startAudit);
+  assert.equal(startAudit.refs.sessionId, "s1");
+  const retryAudit = audit.find((event) => event.action === "session.control" && event.result === "ok");
+  assert.ok(retryAudit);
+  assert.equal(retryAudit.refs.sessionId, "s1");
+
+  const unknownProject = await handlePanelActionRequest(
+    request({
+      url: new URL("http://localhost/panel/api/sessions"),
+      body: { project: "nope", action: "start", sessionId: "s1", commandId: "c" }
+    }),
+    scopedDeps
+  );
+  assert.equal(unknownProject.status, 404);
+
+  const noRuntime = await handlePanelActionRequest(
+    request({
+      url: new URL("http://localhost/panel/api/sessions"),
+      body: { project: rootPath, action: "start", sessionId: "s1", commandId: "c" }
+    }),
+    { ...deps, sessionServiceFor: () => service }
+  );
+  assert.equal(noRuntime.status, 503);
+  assert.equal(JSON.parse(noRuntime.body).error, "会话服务不可用");
+  assert.equal(JSON.parse(noRuntime.body).code, "session_unavailable");
 });

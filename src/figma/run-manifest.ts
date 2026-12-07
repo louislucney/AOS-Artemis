@@ -17,7 +17,12 @@ import {
 import type { UiCoverageSummary, UiSummary, UiVerification } from "../ui/verification.js";
 import { designDir } from "./design-store.js";
 import type { ApiReviewSnapshot } from "../db/types.js";
-import type { SuiteCaseResult, SuiteRunReport } from "./suite-runner.js";
+import {
+  countSoftFailures,
+  type SuiteCaseResult,
+  type SoftFailureCounts,
+  type SuiteRunReport
+} from "./suite-runner.js";
 
 /** 批次清单（run manifest，DESIGN §13.95）：一次 suite run/loop 的一等实体，
  * 一批次一文件、append-only、永不覆写；面板以清单为权威源。
@@ -32,7 +37,8 @@ export type RunManifestSource =
   | "suite-loop"
   | "design_to_test"
   | "run_regression"
-  | "verify_jira_issue";
+  | "verify_jira_issue"
+  | "session";
 
 export interface RunManifestOptions {
   deviceSerial: string | null;
@@ -46,6 +52,8 @@ export interface RunManifestOptions {
   failOnUi?: boolean;
   /** Opt-in text-weight gate (non-quarantined high-confidence heavier). */
   failOnUiWeight?: boolean;
+  /** Opt-in strict soft-assertion gate (non-quarantined soft failures). */
+  failOnSoftAssertions?: boolean;
   strict: boolean;
   failOnUncovered: boolean;
   retry: number;
@@ -74,6 +82,10 @@ export interface RunManifestCase {
   traceId: string | null;
   error: string | null;
   failure: { domain: FailureDomain; confidence: FailureConfidence; reason: string } | null;
+  /** 执行结论；旧清单没有该字段，人工裁决 `verdict` 不在此读写。 */
+  executionVerdict?: SuiteCaseResult["executionVerdict"];
+  executionError?: SuiteCaseResult["executionError"];
+  assertionFailures?: SuiteCaseResult["assertionFailures"];
   /** UI 核验状态；旧清单没有该字段。 */
   ui?: UiVerification;
   scriptProvenance: { asserts: number; explores: number } | null;
@@ -95,6 +107,9 @@ export interface RunManifestRegistration {
   runner?: string | null;
   caseSetJsonPath?: string | null;
   testsPath?: string | null;
+  /** Session attempt 身份（Session 经 executeSuiteBatch 写现有清单）。 */
+  sessionId?: string | null;
+  attemptId?: string | null;
 }
 
 export interface RunManifest {
@@ -123,6 +138,10 @@ export interface RunManifest {
     failed: number;
     flaky: number;
     quarantinedFailed: number;
+    /** 软断言警告用例数；旧清单没有该字段。 */
+    warned?: number;
+    /** 断言计数缺失/非法的非隔离用例数；旧清单没有该字段。 */
+    unknownAssertionCounters?: number;
     /** UI 核验计数；旧清单没有该字段。 */
     ui?: UiSummary;
     /** UI 访问屏/契约屏覆盖；旧清单/未跑 UI diff 没有该字段。 */
@@ -291,6 +310,12 @@ export function apiReviewSnapshot(testsPath: string): ApiReviewSnapshot | null {
   }
 }
 
+function softGateReason(counters: SoftFailureCounts): string | null {
+  if (counters.soft > 0) return `soft-assertions:${counters.soft}`;
+  if (counters.unknown > 0) return "soft-assertions:unknown";
+  return null;
+}
+
 export function buildRunManifest(input: BuildRunManifestInput): RunManifest {
   const { report } = input;
   const quarantinedFailed = report.cases.filter(
@@ -298,6 +323,11 @@ export function buildRunManifest(input: BuildRunManifestInput): RunManifest {
   ).length;
   const flaky = report.cases.filter((entry) => entry.retry?.flaky === true).length;
   const failedRemaining = report.failed - quarantinedFailed;
+  const softCounters = countSoftFailures(report.cases);
+  const softReason = softGateReason(softCounters);
+  const warned = report.cases.filter(
+    (entry) => entry.executionVerdict === "passed-with-warnings"
+  ).length;
 
   const failureDomains: Partial<Record<FailureDomain, number>> = {};
   for (const entry of report.cases) {
@@ -312,6 +342,9 @@ export function buildRunManifest(input: BuildRunManifestInput): RunManifest {
   } else {
     if (input.coverageIssue !== null) reasons.push("preflight-gate");
     if (failedRemaining > 0) reasons.push(`failed:${failedRemaining}`);
+    if (input.options.failOnSoftAssertions === true && softReason !== null) {
+      reasons.push(softReason);
+    }
   }
 
   return {
@@ -348,6 +381,8 @@ export function buildRunManifest(input: BuildRunManifestInput): RunManifest {
       failed: report.failed,
       flaky,
       quarantinedFailed,
+      ...(typeof report.warned === "number" ? { warned: report.warned } : warned > 0 ? { warned } : {}),
+      unknownAssertionCounters: softCounters.unknown,
       ...(report.ui ? { ui: report.ui } : {}),
       ...(report.uiCoverage ? { uiCoverage: report.uiCoverage } : {})
     },
@@ -370,6 +405,15 @@ export function buildRunManifest(input: BuildRunManifestInput): RunManifest {
             reason: entry.failure.reason
           }
         : null,
+      ...(entry.executionVerdict === undefined
+        ? {}
+        : { executionVerdict: entry.executionVerdict }),
+      ...(entry.executionError === undefined
+        ? {}
+        : { executionError: entry.executionError }),
+      ...(entry.assertionFailures === undefined
+        ? {}
+        : { assertionFailures: entry.assertionFailures }),
       ...(entry.ui ? { ui: entry.ui } : {}),
       scriptProvenance: entry.scriptProvenance,
       apiErrors: entry.apiErrors,
