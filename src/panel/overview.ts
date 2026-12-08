@@ -58,6 +58,7 @@ import {
   type RunManifestBase,
   type RunManifestRead
 } from "../figma/run-manifest.js";
+import type { SuiteBlockedMetrics } from "../figma/suite-runner.js";
 import { jiraConfigFrom, type ResolvedJiraConfig } from "../jira/config.js";
 import { entriesFromConfig, entryFromStore, entryIssues, withEnvKeyFallback } from "../llm/registry.js";
 import { llmEntryKey } from "../llm/catalog.js";
@@ -142,6 +143,8 @@ export interface PanelBatchSummary {
   ui: UiSummary | null;
   /** UI 访问屏/契约屏覆盖；旧清单无该字段 → null。 */
   uiCoverage?: UiCoverageSummary | null;
+  /** 阻塞页度量；旧清单或无阻塞证据 → null。 */
+  blockedMetrics?: SuiteBlockedMetrics | null;
   note: string | null;
 }
 
@@ -642,6 +645,8 @@ export interface PanelBatchDetail {
   ui: UiSummary | null;
   /** UI 访问屏/契约屏覆盖；旧清单没有该字段 → null。 */
   uiCoverage: UiCoverageSummary | null;
+  /** 阻塞页度量（命中/恢复/阻塞失败）；旧清单或无阻塞证据 → null。 */
+  blockedMetrics: SuiteBlockedMetrics | null;
   failureDomains: Record<string, number> | null;
   options: RunManifest["options"] | null;
   tests: RunManifest["tests"] | null;
@@ -871,6 +876,7 @@ function batchSummaryFromRead(read: RunManifestRead | null): PanelBatchSummary |
       },
       ui: manifest.summary.ui ?? null,
       uiCoverage: manifest.summary.uiCoverage ?? null,
+      blockedMetrics: manifest.summary.blockedMetrics ?? null,
       note: null
     };
   }
@@ -884,13 +890,14 @@ function batchSummaryFromRead(read: RunManifestRead | null): PanelBatchSummary |
       gate: null,
       summary: read.base.summary,
       ui: null,
+      blockedMetrics: null,
       note: `清单版本 ${read.version} 高于当前面板（仅展示公共字段）`
     };
   }
   if (read.kind === "invalid") {
-    return { result: "invalid", runId: null, source: null, startedAt: null, finishedAt: null, gate: null, summary: null, ui: null, note: `清单不可读：${read.reason}` };
+    return { result: "invalid", runId: null, source: null, startedAt: null, finishedAt: null, gate: null, summary: null, ui: null, blockedMetrics: null, note: `清单不可读：${read.reason}` };
   }
-  return { result: "missing", runId: null, source: null, startedAt: null, finishedAt: null, gate: null, summary: null, ui: null, note: "清单已清理或不可读" };
+  return { result: "missing", runId: null, source: null, startedAt: null, finishedAt: null, gate: null, summary: null, ui: null, blockedMetrics: null, note: "清单已清理或不可读" };
 }
 
 function batchRowFromRead(read: RunManifestRead): PanelBatchRow {
@@ -1977,6 +1984,7 @@ function emptyBatchDetail(file: string, read: "missing" | "invalid", note: strin
     summary: null,
     ui: null,
     uiCoverage: null,
+    blockedMetrics: null,
     failureDomains: null,
     options: null,
     tests: null,
@@ -2033,6 +2041,7 @@ function batchDetailFromLedger(
     summary: { total: run.total, passed: run.passed, failed: run.failed },
     ui: null,
     uiCoverage: null,
+    blockedMetrics: null,
     failureDomains: run.failureDomains,
     options: null,
     tests: null,
@@ -2096,6 +2105,7 @@ export async function buildPanelBatchDetail(
       summary: base.summary,
       ui: null,
       uiCoverage: null,
+      blockedMetrics: null,
       failureDomains: null,
       options: null,
       tests: null,
@@ -2139,6 +2149,7 @@ export async function buildPanelBatchDetail(
     },
     ui: manifest.summary.ui ?? null,
     uiCoverage: manifest.summary.uiCoverage ?? null,
+    blockedMetrics: manifest.summary.blockedMetrics ?? null,
     failureDomains: manifest.failureDomains,
     options: manifest.options,
     tests: manifest.tests,

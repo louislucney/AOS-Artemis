@@ -15,6 +15,7 @@ class FakeWdaClient {
     this.sourceXml = VALID_SOURCE;
     this.screenshotBytes = Buffer.from("png-bytes");
     this.terminateResult = true;
+    this.activeAppInfo = { bundleId: "com.demo.app" };
     this.sessions = 0;
   }
 
@@ -56,6 +57,7 @@ class FakeWdaClient {
 
   async execute(sessionId, script, args) {
     this.calls.push({ op: "execute", script, args });
+    if (script === "mobile: activeAppInfo") return this.activeAppInfo;
     return true;
   }
 }
@@ -158,4 +160,14 @@ test("appium facade: launch/terminate/openUrl 语义", async () => {
   await device.openUrl("https://example.com");
   assert.equal(client.calls[2].script, "mobile: deepLink");
   assert.deepEqual(client.calls[2].args, [{ url: "https://example.com" }]);
+});
+
+test("appium facade: foregroundApp 走 activeAppInfo（无 bundleId 归 null）", async () => {
+  const { client, device } = makeFacade();
+  assert.equal(await device.foregroundApp(), "com.demo.app");
+  assert.equal(client.calls.at(-1).script, "mobile: activeAppInfo");
+  client.activeAppInfo = {};
+  assert.equal(await device.foregroundApp(), null);
+  client.activeAppInfo = true;
+  assert.equal(await device.foregroundApp(), null);
 });

@@ -75,6 +75,10 @@ export interface StructuredIosRunInput {
   /** Poll interval while waiting for UI stability; default 150ms. */
   pollMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  /** 被测应用 id（包名/bundleId）；无 expect 步骤的前台校验使用，缺省跳过前台比较。 */
+  appPackage?: string | null;
+  /** 无 expect 步骤的最低断言（非加载态 + 前台应用）；默认开启，false 关闭（AOS_STRUCTURED_MIN_CHECK=0）。 */
+  minCheck?: boolean;
   /** 执行期 secret 解析；返回 null/undefined 时该步显式失败，不回退明文。 */
   resolveSecret?: (ref: string) => string | null | undefined;
   /** 字段映射：secretRef 未显式给 target 时按 alias 解析目标，并用于回读校验。 */
@@ -236,25 +240,42 @@ async function verifySecretField(input: {
   }
 }
 
+const LOADING_TYPE = /activityindicator|progressindicator|progressview|progressbar|loading/i;
+const LOADING_TEXT = /^(?:loading|加载中|正在加载|正在载入|載入中|載入|请稍候|請稍候|稍候)[.…。!！\s]*$/i;
+
+/** 加载指示器判定：类型（ActivityIndicator/ProgressBar）或整段文本只是加载提示。
+ * 静态 spinner 的 AX 签名两次观测不变，不得据此当作稳定页证据。 */
+function loadingNode(nodes: IosUiNode[]): IosUiNode | null {
+  return (
+    nodes.find((node) => {
+      if (LOADING_TYPE.test(node.type)) return true;
+      const text = (node.label || node.value).trim();
+      return text !== "" && LOADING_TEXT.test(text);
+    }) ?? null
+  );
+}
+
 async function observeStable(
   device: StructuredDevice,
   screen: { width: number; height: number } | null,
   timeoutMs: number,
   pollMs: number,
   sleep: (ms: number) => Promise<void>
-): Promise<IosUiNode[]> {
+): Promise<{ nodes: IosUiNode[]; loading: boolean }> {
   const deadline = Date.now() + timeoutMs;
   let last = "";
   let latest: IosUiNode[] = [];
+  let loading = false;
   for (;;) {
     const nodes = visibleNodes(await device.nodes(), screen);
     const signature = nodes
       .map((node) => `${node.id}\u0000${node.label}\u0000${node.value}\u0000${node.rect.x},${node.rect.y},${node.rect.width},${node.rect.height}`)
       .join("\n");
     latest = nodes;
-    if (signature === last) return nodes;
+    loading = loadingNode(nodes) !== null;
+    if (!loading && signature === last) return { nodes, loading: false };
     last = signature;
-    if (Date.now() >= deadline) return latest;
+    if (Date.now() >= deadline) return { nodes: latest, loading };
     await sleep(pollMs);
   }
 }
@@ -486,13 +507,13 @@ export async function runStructuredIosCase(
         sleep
       );
       base.actual = {
-        texts: textsOf(observed)
+        texts: textsOf(observed.nodes)
           .map((text) => redactSecretValues(text, secretValues))
           .slice(0, 30),
         screen,
         ...(input.captureAx === true
           ? {
-              nodes: observed.slice(0, 500).map((node) => ({
+              nodes: observed.nodes.slice(0, 500).map((node) => ({
                 type: node.type,
                 id: redactSecretValues(node.id, secretValues),
                 label: redactSecretValues(node.label, secretValues),
@@ -502,7 +523,7 @@ export async function runStructuredIosCase(
             }
           : {})
       };
-      const mismatch = expectError(action.expect, observed);
+      const mismatch = expectError(action.expect, observed.nodes);
       if (mismatch !== null) {
         const severity = action.expect?.severity ?? "hard";
         if (severity === "soft") {
@@ -514,6 +535,33 @@ export async function runStructuredIosCase(
         hardFailures += 1;
         await finishStep({ ...base, status: "failed", error: mismatch, severity });
         return resultOf("failed", `step ${action.stepIndex}: ${mismatch}`);
+      }
+      if (action.expect === undefined && input.minCheck !== false) {
+        // 无 expect 的最低断言：动作后不得停在加载态，且前台必须仍是被测应用。
+        let violation: string | null = null;
+        if (observed.loading) {
+          violation = "loading-state:still-loading";
+        } else if (
+          input.appPackage !== undefined &&
+          input.appPackage !== null &&
+          input.appPackage !== "" &&
+          input.device.foregroundApp !== undefined
+        ) {
+          let actual: string | null = null;
+          try {
+            actual = await input.device.foregroundApp();
+          } catch {
+            actual = null; // 前台读取失败按不可用跳过，不制造失败
+          }
+          if (actual !== null && actual !== input.appPackage) {
+            violation = `foreground-lost:${actual}`;
+          }
+        }
+        if (violation !== null) {
+          hardFailures += 1;
+          await finishStep({ ...base, status: "failed", error: violation, severity: "hard" });
+          return resultOf("failed", `step ${action.stepIndex}: ${violation}`);
+        }
       }
       await finishStep({ ...base, status: "passed" });
     } catch (error) {

@@ -19,7 +19,9 @@ import { designDir } from "./design-store.js";
 import type { ApiReviewSnapshot } from "../db/types.js";
 import {
   countSoftFailures,
+  type SuiteBlockedMetrics,
   type SuiteCaseResult,
+  type SuiteIsolationSummary,
   type SoftFailureCounts,
   type SuiteRunReport
 } from "./suite-runner.js";
@@ -146,9 +148,13 @@ export interface RunManifest {
     ui?: UiSummary;
     /** UI 访问屏/契约屏覆盖；旧清单/未跑 UI diff 没有该字段。 */
     uiCoverage?: UiCoverageSummary;
+    /** 阻塞页度量（命中/恢复/阻塞失败）；旧清单或无阻塞证据时没有该字段。 */
+    blockedMetrics?: SuiteBlockedMetrics;
   };
   gate: { result: "pass" | "fail"; exitCode: number; reasons: string[] };
   failureDomains: Partial<Record<FailureDomain, number>>;
+  /** 级联隔离：阻塞不可恢复导致剩余用例未执行（skipped 已计数）；旧清单没有该字段。 */
+  isolation?: SuiteIsolationSummary;
   cases: RunManifestCase[];
 }
 
@@ -342,6 +348,7 @@ export function buildRunManifest(input: BuildRunManifestInput): RunManifest {
   } else {
     if (input.coverageIssue !== null) reasons.push("preflight-gate");
     if (failedRemaining > 0) reasons.push(`failed:${failedRemaining}`);
+    if (report.isolation) reasons.push(`cascade-isolation:${report.isolation.skippedCaseIds.length}`);
     if (input.options.failOnSoftAssertions === true && softReason !== null) {
       reasons.push(softReason);
     }
@@ -384,13 +391,15 @@ export function buildRunManifest(input: BuildRunManifestInput): RunManifest {
       ...(typeof report.warned === "number" ? { warned: report.warned } : warned > 0 ? { warned } : {}),
       unknownAssertionCounters: softCounters.unknown,
       ...(report.ui ? { ui: report.ui } : {}),
-      ...(report.uiCoverage ? { uiCoverage: report.uiCoverage } : {})
+      ...(report.uiCoverage ? { uiCoverage: report.uiCoverage } : {}),
+      ...(report.blockedMetrics ? { blockedMetrics: report.blockedMetrics } : {})
     },
     gate: {
       result: input.exitCode === 0 ? "pass" : "fail",
       exitCode: input.exitCode,
       reasons
     },
+    ...(report.isolation === undefined ? {} : { isolation: report.isolation }),
     failureDomains,
     cases: report.cases.map((entry) => ({
       caseId: entry.caseId,

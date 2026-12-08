@@ -72,7 +72,10 @@ const BASE_OPTIONS = {
   quarantinedCaseIds: []
 };
 
-function makeBatch(dir, { startedIso, traceId, exitCode = 0, failureDomain = null, evidence = null }) {
+function makeBatch(
+  dir,
+  { startedIso, traceId, exitCode = 0, failureDomain = null, evidence = null, blockedMetrics = null }
+) {
   const report = {
     ok: true,
     testsPath: path.join(dir, ".artemis", "design", "tests.json"),
@@ -81,6 +84,7 @@ function makeBatch(dir, { startedIso, traceId, exitCode = 0, failureDomain = nul
     skipped: 0,
     passed: exitCode === 0 ? 1 : 0,
     failed: exitCode === 0 ? 0 : 1,
+    ...(blockedMetrics === null ? {} : { blockedMetrics }),
     preflight: null,
     apiErrorCatalog: null,
     cases: [
@@ -421,7 +425,15 @@ test("panel batch detail: ok 读取 + 证据链存在性校验（缺失→占位
   const manifest = makeBatch(dir, {
     startedIso: "2026-10-13T09:00:00.000Z",
     traceId: "trace-1",
-    evidence: { notesDir: null, stderrLog: "/nonexistent/stderr.log", stdoutLog: null }
+    evidence: { notesDir: null, stderrLog: "/nonexistent/stderr.log", stdoutLog: null },
+    blockedMetrics: {
+      executed: 1,
+      blockedCases: 1,
+      failed: 0,
+      blockedFailures: 0,
+      recoveryAttempts: 1,
+      recoverySucceeded: 1
+    }
   });
   fs.mkdirSync(path.join(dir, ".artemis", "traces", "trace-1"), { recursive: true });
 
@@ -431,7 +443,15 @@ test("panel batch detail: ok 读取 + 证据链存在性校验（缺失→占位
   assert.equal(detail.read, "ok");
   assert.equal(detail.runId, manifest.runId);
   assert.equal(detail.gate.result, "pass");
-  assert.equal(detail.taxonomyVersion, 1);
+  assert.equal(detail.taxonomyVersion, 2);
+  assert.deepEqual(detail.blockedMetrics, {
+    executed: 1,
+    blockedCases: 1,
+    failed: 0,
+    blockedFailures: 0,
+    recoveryAttempts: 1,
+    recoverySucceeded: 1
+  });
 
   const entry = detail.cases[0];
   assert.equal(entry.evidence.find((link) => link.kind === "trace").status, "present");

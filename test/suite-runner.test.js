@@ -7,7 +7,7 @@ import test from "node:test";
 import { MemoryStore } from "../dist/db/memory.js";
 import { taskDescForTarget } from "../dist/figma/case-runner.js";
 import { buildRunReport } from "../dist/figma/run-report.js";
-import { countSoftFailures, runGeneratedTests } from "../dist/figma/suite-runner.js";
+import { countSoftFailures, runGeneratedTests, summarizeBlockedMetrics } from "../dist/figma/suite-runner.js";
 import { baseConfig, loadTestRuntime, makeTempProject, SuiteProxy } from "./helpers.js";
 
 function caseEntry(index, overrides = {}) {
@@ -151,6 +151,40 @@ test("suite runner: countSoftFailures 区分 soft 与缺失/非法计数", () =>
     ]),
     { soft: 0, unknown: 5 }
   );
+});
+
+test("suite runner: summarizeBlockedMetrics 无阻塞证据返回 null，不伪造 0 命中", () => {
+  assert.equal(
+    summarizeBlockedMetrics([
+      { status: "passed", blockedPages: [], blockedPageRecoveries: [] },
+      { status: "failed" }
+    ]),
+    null
+  );
+});
+
+test("suite runner: summarizeBlockedMetrics 聚合命中/阻塞失败/恢复成功率", () => {
+  const metrics = summarizeBlockedMetrics([
+    {
+      status: "failed",
+      blockedPages: [{ ruleId: "android-permission" }],
+      blockedPageRecoveries: [
+        { ruleId: "android-permission", ok: true },
+        { ruleId: "android-permission", ok: false }
+      ]
+    },
+    { status: "passed", stalled: { kind: "screen-unchanged", probes: 3 } },
+    { status: "failed", blockedPageRecoveries: [{ ruleId: "interstitial-ad", ok: true }] },
+    { status: "passed" }
+  ]);
+  assert.deepEqual(metrics, {
+    executed: 4,
+    blockedCases: 3,
+    failed: 2,
+    blockedFailures: 2,
+    recoveryAttempts: 3,
+    recoverySucceeded: 2
+  });
 });
 
 test("suite runner: onStepEvent 抛错只记观察降级，批次仍 ok", async () => {
@@ -932,4 +966,139 @@ test("suite runner -> report: logcat API errors reach the exported report", asyn
   assert.equal(exportedCase.failure.domain, "api-error");
   assert.equal(exportedCase.apiErrors[0].code, "AUTH_401");
   assert.match(fs.readFileSync(exported.saved.junit, "utf-8"), /api_error: AUTH_401/);
+});
+
+function blockedObservation(overrides = {}) {
+  return {
+    ruleId: "android-permission",
+    kind: "permission",
+    summary: "允许获取位置信息",
+    package: "com.google.android.permissioncontroller",
+    matchedText: "允许获取位置信息",
+    firstSeenMs: 1,
+    lastSeenMs: 1,
+    count: 1,
+    ...overrides
+  };
+}
+
+test("suite runner: 阻塞失败后复位仍阻塞 → 级联隔离跳过剩余用例", async () => {
+  const probeCalls = [];
+  const { run, resetCalls } = await setup({
+    cases: [caseEntry(1), caseEntry(2), caseEntry(3)],
+    statuses: { "trace-1": { status: "failed", error: "assert mismatch" } }
+  });
+  const report = await run({
+    deviceSerial: "emulator-5554",
+    lockedAppPackage: "com.example.app",
+    pollTimeoutMs: 200,
+    blockedPageProbe: async ({ serial, nowMs }) => {
+      probeCalls.push({ serial, nowMs });
+      return { status: "observed", observation: blockedObservation(), signature: "sig-1" };
+    }
+  });
+  assert.equal(report.executed, 1);
+  assert.equal(report.passed, 0);
+  assert.equal(report.failed, 1);
+  assert.equal(report.skipped, 2);
+  assert.ok(report.isolation, "设备仍阻塞时必须给出隔离摘要");
+  assert.equal(report.isolation.caseId, "case-1");
+  assert.equal(report.isolation.ruleId, "android-permission");
+  assert.equal(report.isolation.kind, "permission");
+  assert.deepEqual(report.isolation.skippedCaseIds, ["case-2", "case-3"]);
+  assert.equal(report.cases.length, 1);
+  assert.equal(report.cases[0].blockedPages.length, 1);
+  assert.equal(report.cases[0].failure.domain, "environment");
+  assert.equal(report.cases[0].failure.confidence, "medium");
+  assert.deepEqual(report.blockedMetrics, {
+    executed: 1,
+    blockedCases: 1,
+    failed: 1,
+    blockedFailures: 1,
+    recoveryAttempts: 0,
+    recoverySucceeded: 0
+  });
+  assert.ok(probeCalls.length >= 2, "用例内探测 + 隔离前复位复测");
+  assert.equal(resetCalls.length, 2, "用例开始复位 + 隔离前恢复复位");
+  assert.equal(resetCalls[1].packageName, "com.example.app");
+});
+
+test("suite runner: 阻塞失败后复位恢复 → 继续执行后续用例", async () => {
+  let probes = 0;
+  const { run } = await setup({
+    cases: [caseEntry(1), caseEntry(2)],
+    statuses: {
+      "trace-1": { status: "failed", error: "assert mismatch" },
+      "trace-2": { status: "completed" }
+    }
+  });
+  const report = await run({
+    deviceSerial: "emulator-5554",
+    lockedAppPackage: "com.example.app",
+    pollTimeoutMs: 200,
+    blockedPageProbe: async () => {
+      probes += 1;
+      return probes === 1
+        ? { status: "observed", observation: blockedObservation(), signature: "sig-1" }
+        : { status: "observed", observation: null, signature: `sig-${probes}` };
+    }
+  });
+  assert.equal(report.executed, 2);
+  assert.equal(report.passed, 1);
+  assert.equal(report.failed, 1);
+  assert.equal(report.skipped, 0);
+  assert.equal(report.isolation, undefined, "恢复后不应隔离");
+  assert.equal(report.blockedMetrics.blockedCases, 1);
+  assert.equal(report.blockedMetrics.blockedFailures, 1);
+  assert.equal(report.blockedMetrics.failed, 1);
+});
+
+test("suite runner: AOS_CASCADE_ISOLATION=0 关闭隔离但仍保留阻塞证据", async () => {
+  const { run } = await setup({
+    cases: [caseEntry(1), caseEntry(2)],
+    statuses: {
+      "trace-1": { status: "failed", error: "assert mismatch" },
+      "trace-2": { status: "completed" }
+    },
+    baseEnv: { ...process.env, AOS_CASCADE_ISOLATION: "0" }
+  });
+  const report = await run({
+    deviceSerial: "emulator-5554",
+    lockedAppPackage: "com.example.app",
+    pollTimeoutMs: 200,
+    blockedPageProbe: async () => ({
+      status: "observed",
+      observation: blockedObservation(),
+      signature: "sig-1"
+    })
+  });
+  assert.equal(report.executed, 2);
+  assert.equal(report.failed, 1);
+  assert.equal(report.isolation, undefined);
+  assert.equal(report.cases[0].blockedPages.length, 1);
+});
+
+test("suite runner: 隔离复测降级（dump 不可用）时不隔离", async () => {
+  let probes = 0;
+  const { run } = await setup({
+    cases: [caseEntry(1), caseEntry(2)],
+    statuses: {
+      "trace-1": { status: "failed", error: "assert mismatch" },
+      "trace-2": { status: "completed" }
+    }
+  });
+  const report = await run({
+    deviceSerial: "emulator-5554",
+    lockedAppPackage: "com.example.app",
+    pollTimeoutMs: 200,
+    blockedPageProbe: async () => {
+      probes += 1;
+      if (probes === 1) {
+        return { status: "observed", observation: blockedObservation(), signature: "sig-1" };
+      }
+      return { status: "unavailable", reason: "device offline" };
+    }
+  });
+  assert.equal(report.executed, 2);
+  assert.equal(report.isolation, undefined, "探测降级不得触发隔离");
 });

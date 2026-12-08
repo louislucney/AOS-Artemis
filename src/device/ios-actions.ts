@@ -63,6 +63,8 @@ export interface IosDevice {
   size(): Promise<{ width: number; height: number } | null>;
   screenshot(): Promise<Buffer>;
   handleAlerts(policy?: IosAlertPolicy): Promise<IosAlertResult>;
+  /** 当前前台应用 bundleId（WDA `mobile: activeAppInfo`）；不支持时可缺省。 */
+  foregroundApp?(): Promise<string | null>;
 }
 
 interface RunContext {

@@ -3,6 +3,14 @@ import path from "node:path";
 
 import { loadApiErrorCatalog, type ApiErrorObservation } from "../artemis/api-errors.js";
 import { type FailureClassification } from "../artemis/failure-taxonomy.js";
+import {
+  blockedPageProbeEnabled,
+  createAndroidBlockedPageProbe,
+  type BlockedPageKind,
+  type BlockedPageObservation,
+  type BlockedPageProbe,
+  type BlockedPageRecovery
+} from "./blocked-page.js";
 import { type TaskStatus } from "../artemis/task-result.js";
 import { classifyIosSerial } from "../device/ios.js";
 import { IosLogCollector, type IosLogWindowRequest } from "../device/ios-log.js";
@@ -121,6 +129,12 @@ export interface SuiteCaseResult {
   executionError?: { signal: "native-execution-error" };
   /** 断言失败计数；执行错误只记 status/failure，不伪造断言失败。 */
   assertionFailures: { hard: number; soft: number };
+  /** 执行期间只读检测到的阻塞页（Android proxy 轮询）；用于失败归因与人工复核，不自动处置。 */
+  blockedPages?: BlockedPageObservation[];
+  /** 无进展熔断命中时记录（屏幕结构持续无变化/前台持续离开应用），用于级联隔离判定。 */
+  stalled?: { kind: "screen-unchanged" | "foreground-lost"; probes: number };
+  /** 有限自动恢复尝试（默认关闭；仅规则声明 autoRecoverText 时），供报告/复核。 */
+  blockedPageRecoveries?: BlockedPageRecovery[];
   quarantined?: boolean;
   /** Present when `--retry` re-ran this non-passed case. Diagnosis only: the
    * first-run status still decides the gate (D3 口径：重跑转绿不计首跑门禁). */
@@ -130,6 +144,35 @@ export interface SuiteCaseResult {
     finalTraceId: string | null;
     flaky: boolean;
   };
+}
+
+/** 级联隔离：阻塞失败后设备复位仍被阻塞，剩余用例不执行（计入 skipped，不计 failed）。 */
+export interface SuiteIsolationSummary {
+  /** 触发隔离的用例（其失败带阻塞证据或熔断）。 */
+  caseId: string;
+  /** 复位后仍命中的阻塞规则；探测降级不会触发隔离。 */
+  ruleId: string;
+  kind: BlockedPageKind;
+  summary: string;
+  deviceSerial: string | null;
+  /** 未执行、被隔离跳过的用例 id。 */
+  skippedCaseIds: string[];
+}
+
+/** 阻塞页度量：命中率、自动恢复成功率与阻塞导致的失败占比；无阻塞证据时省略。 */
+export interface SuiteBlockedMetrics {
+  /** 执行用例数（命中率/失败占比分母）。 */
+  executed: number;
+  /** 带阻塞证据（命中阻塞页/无进展熔断/自动恢复）的用例数。 */
+  blockedCases: number;
+  /** 失败用例数（阻塞失败占比分母）。 */
+  failed: number;
+  /** 失败且带阻塞证据的用例数。 */
+  blockedFailures: number;
+  /** 自动恢复尝试次数。 */
+  recoveryAttempts: number;
+  /** 自动恢复成功次数（tap 已执行）。 */
+  recoverySucceeded: number;
 }
 
 export interface SuiteRunReport {
@@ -148,6 +191,10 @@ export interface SuiteRunReport {
   ui: UiSummary;
   /** 访问屏/契约屏 UI 覆盖账本；未跑 UI diff 时省略。 */
   uiCoverage?: UiCoverageSummary;
+  /** 级联隔离摘要；未触发时省略。 */
+  isolation?: SuiteIsolationSummary;
+  /** 阻塞页度量（命中/恢复/阻塞失败）；无阻塞证据时省略。 */
+  blockedMetrics?: SuiteBlockedMetrics;
   preflight: PreflightReport | null;
   apiErrorCatalog: { file: string; rules: number; errors: string[] } | null;
   cases: SuiteCaseResult[];
@@ -233,6 +280,8 @@ export interface SuiteRunOptions {
     windowEndMs: number | null;
   }) => Promise<LogcatWindowResult>;
   iosLogCollector?: (request: IosLogWindowRequest) => Promise<LogcatWindowResult>;
+  /** 测试注入：级联隔离探测（缺省按 Android 环境变量与项目规则构建；iOS 不启用）。 */
+  blockedPageProbe?: BlockedPageProbe | null;
 }
 
 export interface SoftFailureCounts {
@@ -266,6 +315,48 @@ export function countSoftFailures(cases: readonly SuiteCaseResult[]): SoftFailur
     soft += failures.soft;
   }
   return { soft, unknown };
+}
+
+function hasBlockedEvidence(entry: SuiteCaseResult): boolean {
+  return (
+    (Array.isArray(entry.blockedPages) && entry.blockedPages.length > 0) ||
+    entry.stalled !== undefined ||
+    (Array.isArray(entry.blockedPageRecoveries) && entry.blockedPageRecoveries.length > 0)
+  );
+}
+
+/** 阻塞页度量：无任何阻塞证据时返回 null（报告省略该字段，不伪造 0 命中）。 */
+export function summarizeBlockedMetrics(
+  cases: readonly SuiteCaseResult[]
+): SuiteBlockedMetrics | null {
+  let blockedCases = 0;
+  let failed = 0;
+  let blockedFailures = 0;
+  let recoveryAttempts = 0;
+  let recoverySucceeded = 0;
+  for (const entry of cases) {
+    const blocked = hasBlockedEvidence(entry);
+    if (blocked) blockedCases += 1;
+    if (entry.status !== "passed") {
+      failed += 1;
+      if (blocked) blockedFailures += 1;
+    }
+    if (Array.isArray(entry.blockedPageRecoveries)) {
+      for (const recovery of entry.blockedPageRecoveries) {
+        recoveryAttempts += 1;
+        if (recovery.ok) recoverySucceeded += 1;
+      }
+    }
+  }
+  if (blockedCases === 0) return null;
+  return {
+    executed: cases.length,
+    blockedCases,
+    failed,
+    blockedFailures,
+    recoveryAttempts,
+    recoverySucceeded
+  };
 }
 
 interface FlowHintMeta {
@@ -607,6 +698,59 @@ function emptySuiteReport(testsPath: string, error: string): SuiteRunReport {
   };
 }
 
+interface BlockedRecoveryHit {
+  ruleId: string;
+  kind: BlockedPageKind;
+  summary: string;
+}
+
+/** 阻塞失败后先复位一次再探测：仍命中阻塞页才返回命中信息（级联隔离依据）；
+ * 恢复或探测降级返回 null（不基于降级信号判设备不可用）。 */
+async function probeAfterBlockedFailure(input: {
+  resetFn: SuiteResetFn;
+  device: IosDevice | null;
+  serial: string;
+  appPackage: string | null;
+  probe: BlockedPageProbe;
+  env: NodeJS.ProcessEnv;
+  resetPolicy: ResetPolicy | null;
+  now: () => number;
+}): Promise<BlockedRecoveryHit | null> {
+  if (input.appPackage !== null) {
+    try {
+      await input.resetFn(
+        { packageName: input.appPackage, serial: input.serial },
+        {
+          ...(input.device !== null ? { device: input.device } : {}),
+          env: {
+            ...input.env,
+            ...(input.resetPolicy === null ? {} : { AOS_RESET_POLICY: input.resetPolicy })
+          }
+        }
+      );
+    } catch (error) {
+      logWarn(`级联隔离复位失败：${errorMessage(error)}`);
+    }
+  }
+  let probed: Awaited<ReturnType<BlockedPageProbe>>;
+  try {
+    probed = await input.probe({ serial: input.serial, nowMs: input.now() });
+  } catch (error) {
+    logWarn(`级联隔离探测失败：${errorMessage(error)}`);
+    return null;
+  }
+  if (probed.status === "unavailable") {
+    logWarn(`级联隔离探测降级：${probed.reason}`);
+    return null;
+  }
+  if (probed.observation === null) return null;
+  return {
+    ruleId: probed.observation.ruleId,
+    kind: probed.observation.kind,
+    summary: probed.observation.summary
+  };
+}
+
 export async function runGeneratedTests(
   runtime: Runtime,
   options: SuiteRunOptions = {}
@@ -634,6 +778,20 @@ export async function runGeneratedTests(
   const serial = options.deviceSerial ?? null;
   const serialKind = serial !== null ? classifyIosSerial(serial) : null;
   const resetFn = options.reset ?? suiteResetFor(serial);
+  const runEnv =
+    typeof runtime.iosEnvironment === "function" ? runtime.iosEnvironment() : process.env;
+  const cascadeIsolationEnabled = (runEnv.AOS_CASCADE_ISOLATION ?? "1").trim() !== "0";
+  const blockedPageProbe: BlockedPageProbe | null =
+    options.blockedPageProbe !== undefined
+      ? options.blockedPageProbe
+      : serial !== null && serialKind === null && blockedPageProbeEnabled(runEnv)
+        ? createAndroidBlockedPageProbe({
+            rootDir: runtime.project.rootDir,
+            appPackage: options.lockedAppPackage ?? null,
+            env: runEnv,
+            onWarning: (message) => logWarn(`阻塞页规则：${message}`)
+          })
+        : null;
   let iosDeviceWda: IosDevice | null = null;
   if (serialKind === "device" && options.reset === undefined) {
     try {
@@ -709,9 +867,11 @@ export async function runGeneratedTests(
   const results: SuiteCaseResult[] = [];
   let submitted = 0;
   let firstSubmitError: string | null = null;
+  let isolation: SuiteIsolationSummary | null = null;
 
   for (const [index, testCase] of cases.entries()) {
     if (options.shouldAbort?.() === true) break;
+    if (isolation !== null) break;
     const quarantined = options.quarantinedCaseIds?.has(testCase.id) === true;
     await options.onCaseEvent?.({
       phase: "start",
@@ -742,6 +902,9 @@ export async function runGeneratedTests(
       shouldAbort: options.shouldAbort,
       collectLogcat,
       collectIosLogs,
+      ...(blockedPageProbe === null && options.blockedPageProbe === undefined
+        ? {}
+        : { blockedPageProbe }),
       ...(options.onStepEvent === undefined ? {} : { onStepEvent: options.onStepEvent }),
       ...(options.onTracePoll === undefined ? {} : { onTracePoll: options.onTracePoll }),
       ...(options.session === undefined ? {} : { session: options.session }),
@@ -780,6 +943,39 @@ export async function runGeneratedTests(
     }
     results.push(outcome.result);
     if (
+      isolation === null &&
+      cascadeIsolationEnabled &&
+      blockedPageProbe !== null &&
+      serial !== null &&
+      index + 1 < cases.length &&
+      outcome.result.status !== "passed" &&
+      ((outcome.result.blockedPages?.length ?? 0) > 0 || outcome.result.stalled !== undefined)
+    ) {
+      const hit = await probeAfterBlockedFailure({
+        resetFn,
+        device: iosDeviceWda,
+        serial,
+        appPackage: options.lockedAppPackage ?? null,
+        probe: blockedPageProbe,
+        env: runEnv,
+        resetPolicy: options.resetPolicy ?? null,
+        now
+      });
+      if (hit !== null) {
+        isolation = {
+          caseId: testCase.id,
+          ruleId: hit.ruleId,
+          kind: hit.kind,
+          summary: hit.summary,
+          deviceSerial: serial,
+          skippedCaseIds: cases.slice(index + 1).map((entry) => entry.id)
+        };
+        logWarn(
+          `级联隔离：用例 ${testCase.id} 阻塞失败且复位后仍命中阻塞页（${hit.ruleId}：${hit.summary}），跳过剩余 ${isolation.skippedCaseIds.length} 条用例`
+        );
+      }
+    }
+    if (
       outcome.terminal &&
       outcome.result.traceId !== null &&
       (testCase.exploreSteps.length > 0 || testCase.hintScreens.length > 0)
@@ -798,6 +994,7 @@ export async function runGeneratedTests(
   const softCounters = countSoftFailures(results);
   const ok = submitted > 0;
   const uiCoverage = summarizeUiCoverage(results, uiContractScreens(runtime));
+  const blockedMetrics = summarizeBlockedMetrics(results);
   const report: SuiteRunReport = {
     ok,
     testsPath,
@@ -810,6 +1007,8 @@ export async function runGeneratedTests(
     unknownAssertionCounters: softCounters.unknown,
     ui: summarizeUi(results),
     ...(uiCoverage === null ? {} : { uiCoverage }),
+    ...(isolation === null ? {} : { isolation }),
+    ...(blockedMetrics === null ? {} : { blockedMetrics }),
     preflight,
     apiErrorCatalog: apiCatalog
       ? { file: apiCatalog.file, rules: apiCatalog.rules.size, errors: apiCatalog.errors }

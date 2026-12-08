@@ -12,6 +12,7 @@ import {
   checkAndroidDeviceStorage,
   checkHostDisk,
   checkIosDeviceStorage,
+  checkIosSystemDialog,
   guidedHostGate,
   type GuidedHostCheck,
   type GuidedRiskEvent
@@ -1298,6 +1299,16 @@ async function defaultHostChecks(
       message: storage.message,
       serial: storage.serial
     });
+  }
+  const iosKind = present ? classifyIosSerial(session.deviceSerial) : null;
+  if (iosKind !== null) {
+    const dialog = await checkIosSystemDialog({
+      serial: session.deviceSerial,
+      kind: iosKind,
+      env: runtime.iosEnvironment(),
+      resolveDevice: () => runtime.iosDevice(session.deviceSerial)
+    });
+    if (dialog !== null) checks.push(dialog);
   }
   return { checks, devicePresent: present };
 }

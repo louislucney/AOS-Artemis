@@ -27,6 +27,9 @@ export interface StructuredDevice {
   size(): Promise<{ width: number; height: number } | null>;
   screenshot(): Promise<Buffer>;
   handleAlerts(policy?: IosAlertPolicy): Promise<IosAlertResult>;
+  /** 当前前台应用 id（Android 包名 / iOS bundleId）；无 expect 步骤的最低断言用。
+   * 不支持或读取失败时返回 null（调用方跳过，不制造失败）。 */
+  foregroundApp?(): Promise<string | null>;
 }
 
 export type StructuredInputPoint = IosPoint;

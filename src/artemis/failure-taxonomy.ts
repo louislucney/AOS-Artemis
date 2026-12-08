@@ -13,8 +13,9 @@ export type FailureDomain =
 
 export type FailureConfidence = "high" | "medium" | "low";
 
-/** 失败域分类规则版本：随批次清单记录，区分"运行期原判"与"按当前规则重算"。 */
-export const FAILURE_TAXONOMY_VERSION = 1;
+/** 失败域分类规则版本：随批次清单记录，区分"运行期原判"与"按当前规则重算"。
+ * v2：引入阻塞页证据与无进展熔断信号，阻塞点之后的失败不再直接判高置信 behavior-or-design。 */
+export const FAILURE_TAXONOMY_VERSION = 2;
 
 export interface FailureClassification {
   domain: FailureDomain;
@@ -63,6 +64,20 @@ export function scriptProvenanceSignal(
   };
 }
 
+export interface BlockedPageSignal {
+  ruleId: string;
+  kind: "system-dialog" | "permission" | "login-wall" | "interstitial" | "offline" | "app-foreground-lost";
+  summary: string;
+  package?: string | null;
+  count?: number;
+}
+
+/** 无进展熔断信号：前台持续离开应用，或屏幕结构连续多次探测无变化。 */
+export interface StalledSignal {
+  kind: "screen-unchanged" | "foreground-lost";
+  probes: number;
+}
+
 export interface FailureInput {
   status?: TaskStatus | null;
   crashes?: CrashSignal[];
@@ -72,6 +87,12 @@ export interface FailureInput {
   timedOut?: boolean;
   apiErrors?: ApiErrorSignal[];
   scriptProvenance?: ScriptProvenanceSignal | null;
+  /** 执行期间只读检测到的阻塞页（系统弹窗/登录墙/广告/断网/退桌面）；仅用于归因，不改变执行。 */
+  blockedPages?: BlockedPageSignal[];
+  /** 被测应用包名：有阻塞证据时，只有该包的崩溃签名仍可直接判应用缺陷。 */
+  appPackage?: string | null;
+  /** 无进展熔断命中时由 runner 注入：执行已停滞，失败属环境/阻塞而非应用缺陷。 */
+  stalled?: StalledSignal | null;
 }
 
 const ENVIRONMENT_RESET_REASONS = new Set([
@@ -125,7 +146,23 @@ function matchedPrecondition(text: string, preconditions: string[] | undefined):
  * (ADR-0001) and returns `unclassified` with a reason when signals are weak. */
 export function classifyFailure(input: FailureInput): FailureClassification {
   const texts = failureTexts(input);
-  const crashes = input.crashes ?? [];
+  const blockedPages = input.blockedPages ?? [];
+  const lastBlocked = blockedPages.length > 0 ? blockedPages[blockedPages.length - 1]! : null;
+  const allCrashes = input.crashes ?? [];
+  // 有阻塞证据时，其它包（系统组件/第三方）的崩溃不再压过阻塞归因；被测包自身崩溃仍是高置信缺陷。
+  const crashes =
+    lastBlocked !== null && input.appPackage
+      ? allCrashes.filter((crash) => crash.package === input.appPackage)
+      : allCrashes;
+  const blockedEvidence = (prefix: string): string[] =>
+    lastBlocked === null
+      ? []
+      : [
+          `blocked:${lastBlocked.ruleId}`,
+          `${prefix}${lastBlocked.kind} · ${lastBlocked.summary}${
+            lastBlocked.count !== undefined && lastBlocked.count > 1 ? `（命中 ${lastBlocked.count} 次）` : ""
+          }`
+        ];
 
   if (crashes.length > 0) {
     const details = crashes.map(
@@ -201,6 +238,41 @@ export function classifyFailure(input: FailureInput): FailureClassification {
         ? `失败信息与前置数据假设「${precondition}」相关：${dataText}`
         : `失败信息包含登录/数据/网络信号，疑似数据环境不符：${dataText}`,
       evidence: precondition ? [dataText, `precondition:${precondition}`] : [dataText]
+    };
+  }
+
+  // 阻塞页证据优先于"断言失败＝应用行为/设计差异"：设备已不在预期页面时，
+  // 其后的断言失败是级联结果，不能作为高置信应用缺陷上报（用例仍判 failed，门禁不变）。
+  const stallEvidence = (): string[] =>
+    input.stalled
+      ? [`stall:${input.stalled.kind}`, `stall:probes=${input.stalled.probes}`]
+      : [];
+  if (lastBlocked !== null) {
+    const stallSuffix = input.stalled
+      ? `；执行无进展已熔断（${input.stalled.kind === "foreground-lost" ? "前台离开应用" : "屏幕结构无变化"}，连续 ${input.stalled.probes} 次探测）`
+      : "";
+    return {
+      domain: lastBlocked.kind === "login-wall" ? "data-environment" : "environment",
+      confidence: "medium",
+      reason: `执行期间检测到阻塞页（${lastBlocked.kind}：${lastBlocked.summary}）${stallSuffix}，后续失败按阻塞级联处理，不按应用缺陷计；需人工复核阻塞根因`,
+      evidence: [
+        ...blockedEvidence("阻塞页："),
+        ...stallEvidence(),
+        ...(input.status?.testSummary?.failedItems ?? [])
+          .slice(0, 3)
+          .map((item) => [item.itemText, item.evidence].filter(Boolean).join(" / "))
+          .filter((text) => text !== "")
+      ]
+    };
+  }
+
+  if (input.stalled) {
+    const label = input.stalled.kind === "foreground-lost" ? "前台持续离开被测应用" : "屏幕结构持续无变化";
+    return {
+      domain: "environment",
+      confidence: "medium",
+      reason: `执行无进展已熔断（${label}，连续 ${input.stalled.probes} 次探测）：失败按环境/阻塞处理，不按应用缺陷计；需人工复核页面是否被阻塞`,
+      evidence: stallEvidence()
     };
   }
 

@@ -92,6 +92,8 @@ test("maybeIosDeviceState: 真机截图 busy → 返回新鲜缓存帧并标注 
   assert.match(text, /^file:\/\//);
   assert.match(text, /device_busy：返回最近缓存帧，capturedAt=/);
   assert.match(text, /age≈\d+s/);
+  assert.match(text, /stale=false/);
+  assert.match(text, /frame_age_ms=\d+/);
   assert.doesNotMatch(text, /已陈旧/);
   const file = text.split("\n")[0].slice("file://".length);
   assert.equal(fs.readFileSync(file).equals(PNG_BYTES), true);
@@ -116,6 +118,8 @@ test("maybeIosDeviceState: 真机截图 busy → 陈旧缓存帧标注已陈旧"
       }
     }
   );
+  assert.match(textOf(result), /stale=true/);
+  assert.match(textOf(result), /frame_age_ms=\d+/);
   assert.match(textOf(result), /已陈旧/);
 });
 

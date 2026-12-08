@@ -143,6 +143,128 @@ test("host preflight: Android 启动完成放行，读取失败不阻断", async
   assert.equal(unknown.reason, "unavailable");
 });
 
+import { checkIosSystemDialog, iosSystemDialogCheckEnabled } from "../dist/figma/host-preflight.js";
+
+const REAL_IOS = "00008101-0000000000000000";
+const SIM_IOS = "11111111-1111-1111-1111-111111111111";
+
+function dialogNodes() {
+  return [
+    { type: "Alert", label: "允许“Demo”发送通知吗？", value: "", id: "alert", rect: { x: 20, y: 300, width: 340, height: 160 } },
+    { type: "Button", label: "允许", value: "", id: "", rect: { x: 20, y: 420, width: 160, height: 44 } },
+    { type: "Button", label: "不允许", value: "", id: "", rect: { x: 200, y: 420, width: 160, height: 44 } }
+  ];
+}
+
+function plainNodes() {
+  return [{ type: "Button", label: "登录", value: "", id: "login", rect: { x: 20, y: 200, width: 120, height: 44 } }];
+}
+
+test("host preflight: iOS 系统弹窗预检启用条件（条件式，与 suite 预检一致）", () => {
+  assert.equal(iosSystemDialogCheckEnabled({}, "device"), false);
+  assert.equal(iosSystemDialogCheckEnabled({ AOS_APPIUM_URL: "http://127.0.0.1:4723" }, "device"), true);
+  assert.equal(iosSystemDialogCheckEnabled({ AOS_IDB_PATH: "/opt/idb" }, "simulator"), true);
+  assert.equal(iosSystemDialogCheckEnabled({ AOS_IDB_PATH: "/opt/idb" }, "device"), false);
+  assert.equal(iosSystemDialogCheckEnabled({ AOS_APPIUM_URL: "http://x" }, "simulator"), false);
+  assert.equal(iosSystemDialogCheckEnabled({}, null), false);
+  assert.equal(iosSystemDialogCheckEnabled({ AOS_RUNNER_IOS_SYSTEM_DIALOG_CHECK: "1" }, "simulator"), true);
+  assert.equal(
+    iosSystemDialogCheckEnabled(
+      { AOS_RUNNER_IOS_SYSTEM_DIALOG_CHECK: "0", AOS_APPIUM_URL: "http://x" },
+      "device"
+    ),
+    false
+  );
+});
+
+test("host preflight: 读到系统弹窗默认阻断，warn 降级为不阻断警告", async () => {
+  let resolved = 0;
+  const base = {
+    serial: REAL_IOS,
+    kind: "device",
+    resolveDevice: async () => {
+      resolved += 1;
+      return { nodes: async () => dialogNodes() };
+    }
+  };
+  const blocked = await checkIosSystemDialog({
+    ...base,
+    env: { AOS_APPIUM_URL: "http://127.0.0.1:4723" }
+  });
+  assert.ok(blocked);
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.reason, "system-dialog");
+  assert.equal(blocked.serial, REAL_IOS);
+  assert.match(blocked.message, /允许“Demo”发送通知吗？/);
+  assert.match(blocked.message, /允许 \/ 不允许/);
+  assert.match(blocked.message, /关闭该弹窗后重试启动/);
+  assert.equal(resolved, 1);
+
+  const warned = await checkIosSystemDialog({
+    ...base,
+    env: {
+      AOS_APPIUM_URL: "http://127.0.0.1:4723",
+      AOS_RUNNER_SYSTEM_DIALOG_POLICY: "warn"
+    }
+  });
+  assert.ok(warned);
+  assert.equal(warned.ok, true);
+  assert.equal(warned.reason, null);
+  assert.match(warned.message, /警告（不阻断）/);
+});
+
+test("host preflight: 无弹窗/未启用/不可读一律不产生检查项", async () => {
+  const clean = await checkIosSystemDialog({
+    serial: SIM_IOS,
+    kind: "simulator",
+    env: { AOS_IDB_PATH: "/opt/idb" },
+    resolveDevice: async () => ({ nodes: async () => plainNodes() })
+  });
+  assert.equal(clean, null);
+
+  let resolved = 0;
+  const disabled = await checkIosSystemDialog({
+    serial: REAL_IOS,
+    kind: "device",
+    env: {},
+    resolveDevice: async () => {
+      resolved += 1;
+      return { nodes: async () => dialogNodes() };
+    }
+  });
+  assert.equal(disabled, null);
+  assert.equal(resolved, 0, "未启用时不得触碰设备");
+
+  const noDevice = await checkIosSystemDialog({
+    serial: REAL_IOS,
+    kind: "device",
+    env: { AOS_APPIUM_URL: "http://x" },
+    resolveDevice: async () => null
+  });
+  assert.equal(noDevice, null);
+
+  const resolveFailed = await checkIosSystemDialog({
+    serial: REAL_IOS,
+    kind: "device",
+    env: { AOS_APPIUM_URL: "http://x" },
+    resolveDevice: async () => {
+      throw new Error("appium unreachable");
+    }
+  });
+  assert.equal(resolveFailed, null);
+
+  const readerFailed = await checkIosSystemDialog({
+    serial: REAL_IOS,
+    kind: "device",
+    env: { AOS_APPIUM_URL: "http://x" },
+    resolveDevice: async () => ({ nodes: async () => [] }),
+    reader: async () => {
+      throw new Error("wda busy");
+    }
+  });
+  assert.equal(readerFailed, null);
+});
+
 const diskWarning = { ok: false, reason: "insufficient-disk", message: "磁盘不足" };
 const unavailableWarning = { ok: true, reason: "unavailable", message: "信息不可用（不阻断）" };
 const notBooted = { ok: false, reason: "device-not-booted", message: "设备未启动" };
@@ -203,4 +325,12 @@ test("guided host gate: 缺设备是硬输入，acceptedWarnings 不能豁免", 
   assert.equal(guidedHostGate([clean], [], { devicePresent: true }).ok, true);
   assert.equal(guidedHostGate([clean], [], { devicePresent: null }).ok, true);
   assert.equal(guidedHostGate([clean], []).ok, true);
+});
+
+test("guided host gate: system-dialog 阻断且不可风险接受", () => {
+  const dialog = { ok: false, reason: "system-dialog", message: "iOS 系统弹窗", serial: "U-1" };
+  const gate = guidedHostGate([dialog], []);
+  assert.equal(gate.ok, false);
+  assert.deepEqual(gate.blocked.map((issue) => issue.code), ["system-dialog"]);
+  assert.equal(guidedHostGate([dialog], ["system-dialog", "unavailable"]).ok, false);
 });

@@ -958,6 +958,7 @@ export async function designToTest(
       gate: report.failed - quarantinedFailures === 0 ? "passed" : "failed",
       ui: uiSummary,
       ...(report.uiCoverage !== undefined ? { uiCoverage: report.uiCoverage } : {}),
+      ...(report.blockedMetrics !== undefined ? { blockedMetrics: report.blockedMetrics } : {}),
       traceIds: report.cases
         .map((entry) => entry.traceId)
         .filter((traceId): traceId is string => traceId !== null)

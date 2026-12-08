@@ -146,10 +146,11 @@ export async function maybeIosDeviceState(
           const age = frameAgeMs(frame, now);
           const stale = isFrameStale(frame, now, resolveCachedFrameMaxAgeMs(runtime.iosEnvironment()));
           const ageNote = age !== null ? `，age≈${Math.round(age / 1000)}s` : "";
+          const ageToken = age !== null ? `，frame_age_ms=${age}` : "";
           return textResult(
-            `file://${file}\n（device_busy：返回最近缓存帧，capturedAt=${frame.capturedAt}${ageNote}${
-              stale ? "，已陈旧" : ""
-            }）`
+            `file://${file}\n（device_busy：返回最近缓存帧，capturedAt=${frame.capturedAt}${ageNote}，stale=${
+              stale ? "true" : "false"
+            }${ageToken}${stale ? "，已陈旧（不得作为当前页面断言证据）" : ""}）`
           );
         }
         return textResult(

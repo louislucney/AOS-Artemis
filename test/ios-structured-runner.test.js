@@ -416,3 +416,110 @@ test("ios structured runner: 目标多候选/缺失/断言失败/不支持动作
   assert.equal(unsupported.status, "error");
   assert.match(unsupported.error, /unsupported-action/);
 });
+
+function spinner(x = 10, y = 10) {
+  return { id: "spinner", label: "", value: "", type: "ActivityIndicator", rect: { x, y, width: 32, height: 32 } };
+}
+
+test("ios structured runner: 无 expect 时停在加载态 → loading-state 失败（最低断言）", async () => {
+  const device = fakeDevice([node("go", "去首页", "", 20, 200), spinner()]);
+  const result = await runStructuredIosCase({
+    device,
+    sleep: async () => {},
+    stepTimeoutMs: 40,
+    pollMs: 1,
+    actions: [{ stepIndex: 0, action: "tap", target: { kind: "resource-id", value: "go" } }]
+  });
+  assert.equal(result.status, "failed", JSON.stringify(result));
+  assert.match(result.error, /loading-state:still-loading/);
+  assert.equal(result.hardFailures, 1);
+  assert.equal(result.steps[0].status, "failed");
+  assert.equal(result.steps[0].severity, "hard");
+});
+
+test("ios structured runner: 加载清除后才算稳定（静态 spinner 不作稳定证据）", async () => {
+  const ready = [node("home_title", "首页", "首页", 20, 40)];
+  const device = fakeDevice(
+    [node("home_title", "首页", "首页", 20, 40), spinner()],
+    () => ready
+  );
+  const result = await runStructuredIosCase({
+    device,
+    sleep: async () => {},
+    stepTimeoutMs: 200,
+    pollMs: 1,
+    actions: [{ stepIndex: 0, action: "tap", target: { kind: "resource-id", value: "home_title" } }]
+  });
+  assert.equal(result.status, "passed", JSON.stringify(result));
+});
+
+test("ios structured runner: 无 expect 时前台应用不符 → foreground-lost；不可读不制造失败", async () => {
+  const staticNodes = [node("go", "去首页", "", 20, 200)];
+  const device = fakeDevice(staticNodes);
+  const actions = [{ stepIndex: 0, action: "tap", target: { kind: "resource-id", value: "go" } }];
+
+  device.foregroundApp = async () => "com.other.app";
+  const lost = await runStructuredIosCase({
+    device,
+    sleep: async () => {},
+    stepTimeoutMs: 60,
+    pollMs: 1,
+    appPackage: "com.demo.app",
+    actions
+  });
+  assert.equal(lost.status, "failed", JSON.stringify(lost));
+  assert.match(lost.error, /foreground-lost:com\.other\.app/);
+
+  device.foregroundApp = async () => "com.demo.app";
+  const ok = await runStructuredIosCase({
+    device,
+    sleep: async () => {},
+    stepTimeoutMs: 60,
+    pollMs: 1,
+    appPackage: "com.demo.app",
+    actions
+  });
+  assert.equal(ok.status, "passed", JSON.stringify(ok));
+
+  device.foregroundApp = async () => {
+    throw new Error("wda unavailable");
+  };
+  const degraded = await runStructuredIosCase({
+    device,
+    sleep: async () => {},
+    stepTimeoutMs: 60,
+    pollMs: 1,
+    appPackage: "com.demo.app",
+    actions
+  });
+  assert.equal(degraded.status, "passed", "前台读取失败按不可用跳过，不制造失败");
+});
+
+test("ios structured runner: expect 在场时不叠加最低断言；minCheck=false 关闭", async () => {
+  const device = fakeDevice([node("go", "去首页", "", 20, 200), spinner()]);
+  const withExpect = await runStructuredIosCase({
+    device,
+    sleep: async () => {},
+    stepTimeoutMs: 30,
+    pollMs: 1,
+    actions: [
+      {
+        stepIndex: 0,
+        action: "tap",
+        target: { kind: "resource-id", value: "go" },
+        expect: { hints: ["去首页"] }
+      }
+    ]
+  });
+  assert.equal(withExpect.status, "passed", JSON.stringify(withExpect));
+
+  const disabled = await runStructuredIosCase({
+    device,
+    sleep: async () => {},
+    stepTimeoutMs: 30,
+    pollMs: 1,
+    minCheck: false,
+    actions: [{ stepIndex: 0, action: "tap", target: { kind: "resource-id", value: "go" } }]
+  });
+  assert.equal(disabled.status, "passed", JSON.stringify(disabled));
+});

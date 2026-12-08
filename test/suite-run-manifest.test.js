@@ -149,7 +149,7 @@ test("buildRunManifest：字段映射、汇总、gate 与 failureDomains", () =>
   });
 
   assert.equal(manifest.schemaVersion, 1);
-  assert.equal(manifest.taxonomyVersion, 1);
+  assert.equal(manifest.taxonomyVersion, 2);
   assert.match(manifest.runId, /^run-20261013T081500-[0-9a-f]{6}$/);
   assert.equal(manifest.startedAt, new Date(STARTED).toISOString());
   assert.equal(manifest.finishedAt, new Date(STARTED + 61_000).toISOString());
@@ -214,6 +214,76 @@ test("buildRunManifest：字段映射、汇总、gate 与 failureDomains", () =>
   assert.equal(manifest.cases[2].error, "轮询超时");
   assert.equal("testSummary" in manifest.cases[0], false);
   assert.equal("reset" in manifest.cases[0], false);
+});
+
+test("buildRunManifest：级联隔离写入 isolation 与 gate 原因", () => {
+  const report = makeReport([makeCase(1, { status: "failed" })], {
+    total: 3,
+    executed: 1,
+    skipped: 2,
+    failed: 1,
+    isolation: {
+      caseId: "case-1",
+      ruleId: "android-permission",
+      kind: "permission",
+      summary: "允许获取位置信息",
+      deviceSerial: "emulator-5554",
+      skippedCaseIds: ["case-2", "case-3"]
+    }
+  });
+  const manifest = buildRunManifest({
+    report,
+    source: "suite-run",
+    startedAtMs: STARTED,
+    finishedAtMs: STARTED + 1000,
+    exitCode: 1,
+    coverageIssue: null,
+    testsPath: "/x/design/tests.json",
+    testsSha256: null,
+    testsGeneratedAt: null,
+    options: BASE_OPTIONS
+  });
+  assert.equal(manifest.isolation?.ruleId, "android-permission");
+  assert.deepEqual(manifest.isolation?.skippedCaseIds, ["case-2", "case-3"]);
+  assert.deepEqual(manifest.gate.reasons, ["failed:1", "cascade-isolation:2"]);
+
+  const clean = makeManifest("2026-10-13T09:15:00.000Z");
+  assert.equal("isolation" in clean, false, "未触发隔离时不得写入该字段");
+});
+
+test("buildRunManifest：阻塞页度量写入 summary.blockedMetrics", () => {
+  const report = makeReport([makeCase(1, { status: "failed" })], {
+    blockedMetrics: {
+      executed: 2,
+      blockedCases: 1,
+      failed: 1,
+      blockedFailures: 1,
+      recoveryAttempts: 2,
+      recoverySucceeded: 1
+    }
+  });
+  const manifest = buildRunManifest({
+    report,
+    source: "suite-run",
+    startedAtMs: STARTED,
+    finishedAtMs: STARTED + 1000,
+    exitCode: 1,
+    coverageIssue: null,
+    testsPath: "/x/design/tests.json",
+    testsSha256: null,
+    testsGeneratedAt: null,
+    options: BASE_OPTIONS
+  });
+  assert.deepEqual(manifest.summary.blockedMetrics, {
+    executed: 2,
+    blockedCases: 1,
+    failed: 1,
+    blockedFailures: 1,
+    recoveryAttempts: 2,
+    recoverySucceeded: 1
+  });
+  const clean = makeManifest("2026-10-13T09:15:00.000Z");
+  assert.equal("blockedMetrics" in clean.summary, false, "无阻塞证据时不得写入该字段");
 });
 
 test("run manifest: designWarnings 快照写入，历史批次不随 flows 变化", () => {

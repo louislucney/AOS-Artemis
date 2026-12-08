@@ -198,6 +198,17 @@ export function makeWdaDevice(options: WdaDeviceOptions): IosDevice {
         await sleep(800);
       }
       return result;
+    },
+
+    async foregroundApp() {
+      return await withLease(async (sessionId) => {
+        const info = await client.execute(sessionId, "mobile: activeAppInfo");
+        const bundleId =
+          info !== null && typeof info === "object"
+            ? (info as { bundleId?: unknown }).bundleId
+            : null;
+        return typeof bundleId === "string" && bundleId.trim() !== "" ? bundleId.trim() : null;
+      });
     }
   };
 

@@ -14,6 +14,7 @@
 - `type`：点击目标后 `inputText`（模拟器非 ASCII 走 `idb set-value --api ax`）；`input.kind=secretRef` 时执行期按 ref 解析项目 secret（`suite run` 与独立脚本同源：项目 secret materials + `AOS_WEB_SECRET_*`；alias 大小写不敏感，缺失显式失败 `secret-unresolved:<ref>`，证据文本以 `***` 脱敏，含 iOS 逐字分隔回显）
 - `wait`：等待后观测
 - 每步动作后读取 AX 树，过滤屏外/零尺寸节点，校验 `expect.screen/hints/absent`
+- **无 expect 步骤的最低断言**（`AOS_STRUCTURED_MIN_CHECK`，默认开）：观测含加载指示器（ActivityIndicator/ProgressBar 或 Loading/加载中/请稍候文本）时不把"两次 AX 签名相同"当作稳定——静态 spinner 继续轮询到超时，仍加载则硬失败 `loading-state:still-loading`；case 带被测应用包名时比较 `foregroundApp()`（iOS Appium/WDA `mobile: activeAppInfo`、Android `dumpsys activity`），不符硬失败 `foreground-lost:<包名>`（idb 模拟器路径与读取失败按不可用跳过）。两类错误归 `environment`/medium，不按行为缺陷计。
 
 明确不支持（Phase 2 原型）：
 
@@ -51,8 +52,8 @@ node dist/cli.js suite run \
 - 原生失败不回退 Artemis。
 - 逐例输出「引擎 native-ios」；trace 的 `native-ios.json` 纳入 `suite evidence`。
 - `environment` 类失败（idb/HID、设备、WDA）计入 `failure.domain=environment`。
-- 断言失败/目标问题计入 `behavior-or-design` 或 `case-defect`。
-- Android 的 `engine:"native"` 仍按 Artemis 执行（Android Phase 2 未实现）。
+- 断言失败/目标问题计入 `behavior-or-design` 或 `case-defect`；`loading-state`/`foreground-lost`（最低断言命中）计入 `environment`（中置信，阻塞信号）。
+- Android 的 `engine:"native"` 由 adb 适配器复用同一 structured runner（`native-android`，真机 Phase 0 验收待设备）。
 
 ## 已验证
 

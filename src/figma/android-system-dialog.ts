@@ -13,7 +13,7 @@ export type AndroidSystemDialogResult =
   | { status: "dialog"; dialog: AndroidSystemDialog; reason: null }
   | { status: "unavailable"; dialog: null; reason: string };
 
-interface UiNode {
+export interface AndroidUiNode {
   package: string;
   className: string;
   text: string;
@@ -22,7 +22,13 @@ interface UiNode {
   bounds: string;
 }
 
-const SYSTEM_PACKAGES = new Set([
+type UiNode = AndroidUiNode;
+
+export type AndroidUiDumpResult =
+  | { status: "ok"; nodes: AndroidUiNode[] }
+  | { status: "unavailable"; reason: string };
+
+export const SYSTEM_PACKAGES = new Set([
   "com.android.systemui",
   "com.google.android.permissioncontroller",
   "com.android.permissioncontroller",
@@ -62,22 +68,16 @@ function textOf(node: UiNode): string {
   return node.text || node.desc;
 }
 
-/** 只读识别当前 Android 系统弹窗：系统 package 下的 Dialog/Alert 或 text-bearing 系统节点。
- * 不做点击、不阻塞；调用方决定 block/warn。 */
-export async function readAndroidSystemDialog(input: {
+/** 只读 dump 当前窗口的 UI 节点；失败一律降级 unavailable，不抛错、不触碰设备状态。 */
+export async function dumpAndroidUiHierarchy(input: {
   serial: string;
   env?: NodeJS.ProcessEnv;
   exec?: ExecFn;
-}): Promise<AndroidSystemDialogResult> {
+}): Promise<AndroidUiDumpResult> {
   const env = input.env ?? process.env;
   const exec = input.exec ?? defaultExec;
-  if ((env.AOS_RUNNER_SYSTEM_DIALOG_CHECK ?? "1").trim() === "0") {
-    return { status: "unavailable", dialog: null, reason: "disabled" };
-  }
   const adb = resolveAdbPath(env, process.platform);
-  if (adb.path === null) {
-    return { status: "unavailable", dialog: null, reason: "adb-not-found" };
-  }
+  if (adb.path === null) return { status: "unavailable", reason: "adb-not-found" };
   const dump = "/sdcard/mobile-testing-window.xml";
   try {
     const dumped = await exec(
@@ -86,16 +86,38 @@ export async function readAndroidSystemDialog(input: {
       { timeoutMs: 15_000, env }
     );
     if (dumped.error || dumped.code !== 0) {
-      return { status: "unavailable", dialog: null, reason: dumped.error ?? `uiautomator exit ${String(dumped.code)}` };
+      return { status: "unavailable", reason: dumped.error ?? `uiautomator exit ${String(dumped.code)}` };
     }
     const read = await exec(adb.path, ["-s", input.serial, "shell", "cat", dump], {
       timeoutMs: 10_000,
       env
     });
     if (read.error || read.code !== 0 || read.stdout.trim() === "") {
-      return { status: "unavailable", dialog: null, reason: read.error ?? `cat exit ${String(read.code)}` };
+      return { status: "unavailable", reason: read.error ?? `cat exit ${String(read.code)}` };
     }
-    const nodes = parseNodes(read.stdout);
+    return { status: "ok", nodes: parseNodes(read.stdout) };
+  } catch (error) {
+    return { status: "unavailable", reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** 只读识别当前 Android 系统弹窗：系统 package 下的 Dialog/Alert 或 text-bearing 系统节点。
+ * 不做点击、不阻塞；调用方决定 block/warn。 */
+export async function readAndroidSystemDialog(input: {
+  serial: string;
+  env?: NodeJS.ProcessEnv;
+  exec?: ExecFn;
+}): Promise<AndroidSystemDialogResult> {
+  const env = input.env ?? process.env;
+  if ((env.AOS_RUNNER_SYSTEM_DIALOG_CHECK ?? "1").trim() === "0") {
+    return { status: "unavailable", dialog: null, reason: "disabled" };
+  }
+  const dumped = await dumpAndroidUiHierarchy(input);
+  if (dumped.status === "unavailable") {
+    return { status: "unavailable", dialog: null, reason: dumped.reason };
+  }
+  {
+    const nodes = dumped.nodes;
     const system = nodes.filter((node) => SYSTEM_PACKAGES.has(node.package));
     if (system.length === 0) return { status: "none", dialog: null, reason: null };
     const dialogish = system.find((node) => /dialog|alert|modal|popup/i.test(node.className)) ?? null;
@@ -117,12 +139,6 @@ export async function readAndroidSystemDialog(input: {
         buttons
       },
       reason: null
-    };
-  } catch (error) {
-    return {
-      status: "unavailable",
-      dialog: null,
-      reason: error instanceof Error ? error.message : String(error)
     };
   }
 }

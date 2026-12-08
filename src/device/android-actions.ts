@@ -192,6 +192,12 @@ export function createAdbAndroidDevice(
     },
     async handleAlerts(_policy?: IosAlertPolicy): Promise<IosAlertResult> {
       return { handled: 0, tapped: [] };
+    },
+    async foregroundApp(): Promise<string | null> {
+      const output = await shell(["dumpsys", "activity", "activities"]);
+      const match =
+        /(?:mResumedActivity|topResumedActivity)[^\n]*?\s([A-Za-z][\w.]*)\/[\w.$]+/.exec(output);
+      return match?.[1] ?? null;
     }
   };
 }

@@ -1604,6 +1604,7 @@ test("suite flake: repeated sampling detects a flaky case and saves the report",
   assert.deepEqual(payload.cases[0].statuses, ["passed", "failed"]);
   assert.equal(payload.cases[0].flaky, true);
   assert.equal(payload.summary.flakyCases, 1);
+  assert.equal(payload.blocked, null, "无阻塞证据时 flake 报告如实为 null");
   assert.ok(fs.existsSync(payload.savedTo.json));
   assert.ok(fs.existsSync(payload.savedTo.markdown));
 });
@@ -1737,7 +1738,7 @@ test("suite run: 批次清单自动落盘（gate/failureDomains/指纹）", asyn
   const manifest = JSON.parse(fs.readFileSync(path.join(runsDir, files[0]), "utf-8"));
   assert.equal(manifest.schemaVersion, 1);
   assert.equal(manifest.source, "suite-run");
-  assert.equal(manifest.taxonomyVersion, 1);
+  assert.equal(manifest.taxonomyVersion, 2);
   assert.equal(manifest.summary.total, 2);
   assert.equal(manifest.summary.passed, 1);
   assert.equal(manifest.summary.failed, 1);

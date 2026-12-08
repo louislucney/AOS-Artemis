@@ -1,6 +1,9 @@
 import { statfs } from "node:fs/promises";
 
 import { defaultExec, resolveAdbPath, type ExecFn } from "../device/adb.js";
+import type { IosDevice } from "../device/ios-actions.js";
+import type { IosSerialKind } from "../device/ios.js";
+import { readIosSystemDialog, type IosSystemDialogResult } from "./ios-system-dialog.js";
 
 export interface HostPreflightResult {
   ok: boolean;
@@ -293,10 +296,68 @@ export async function checkAndroidBootState(input: {
 
 export type GuidedHostWarningCode = "insufficient-disk" | "unavailable";
 
+/** Guided Session 启动前 iOS 系统弹窗预检的启用条件（与 suite/runner 预检一致）：
+ * `AOS_RUNNER_IOS_SYSTEM_DIALOG_CHECK=1` 强制启用、`=0` 关闭；其余情况仅在
+ * 真机已配置 AOS_APPIUM_URL 或模拟器已配置 AOS_IDB_PATH 时启用，
+ * 避免预检为设备额外拉起 Appium 会话。 */
+export function iosSystemDialogCheckEnabled(
+  env: NodeJS.ProcessEnv,
+  kind: IosSerialKind | null
+): boolean {
+  const setting = (env.AOS_RUNNER_IOS_SYSTEM_DIALOG_CHECK ?? "").trim();
+  if (setting === "0") return false;
+  if (setting === "1") return true;
+  if (kind === "device") return (env.AOS_APPIUM_URL ?? "").trim() !== "";
+  if (kind === "simulator") return (env.AOS_IDB_PATH ?? "").trim() !== "";
+  return false;
+}
+
+/** 条件式 iOS 系统弹窗预检：只在启用条件满足且读到 Alert 时给出检查项。
+ * 弹窗缺省阻断（`AOS_RUNNER_SYSTEM_DIALOG_POLICY=warn` 降级为不阻断警告）；
+ * 设备解析失败/不可读一律返回 null（交给后续 Appium 预检，不重复报错）。 */
+export async function checkIosSystemDialog(input: {
+  serial: string;
+  kind: IosSerialKind | null;
+  env: NodeJS.ProcessEnv;
+  resolveDevice: () => Promise<IosDevice | null>;
+  reader?: (input: { device: IosDevice; env?: NodeJS.ProcessEnv }) => Promise<IosSystemDialogResult>;
+}): Promise<GuidedHostCheck | null> {
+  if (input.kind === null || !iosSystemDialogCheckEnabled(input.env, input.kind)) return null;
+  let device: IosDevice | null;
+  try {
+    device = await input.resolveDevice();
+  } catch {
+    return null;
+  }
+  if (device === null) return null;
+  const reader = input.reader ?? readIosSystemDialog;
+  let dialog: IosSystemDialogResult;
+  try {
+    dialog = await reader({ device, env: input.env });
+  } catch {
+    return null;
+  }
+  if (dialog.status !== "dialog") return null;
+  const detail = `iOS 系统弹窗：${dialog.dialog.title ?? "未命名"}${
+    dialog.dialog.buttons.length > 0 ? `（按钮：${dialog.dialog.buttons.join(" / ")}）` : ""
+  }`;
+  const policy = (input.env.AOS_RUNNER_SYSTEM_DIALOG_POLICY ?? "block").trim();
+  if (policy === "warn") {
+    return { ok: true, reason: null, message: `警告（不阻断）：${detail}`, serial: input.serial };
+  }
+  return {
+    ok: false,
+    reason: "system-dialog",
+    message: `${detail}；请先在设备上关闭该弹窗后重试启动`,
+    serial: input.serial
+  };
+}
+
 export type GuidedHostCheckReason =
   | HostPreflightResult["reason"]
   | DeviceStorageResult["reason"]
-  | DeviceBootResult["reason"];
+  | DeviceBootResult["reason"]
+  | "system-dialog";
 
 export interface GuidedHostCheck {
   ok: boolean;

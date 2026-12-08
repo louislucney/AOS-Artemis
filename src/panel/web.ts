@@ -1832,6 +1832,20 @@ function uiBadge(
   return `${status}${weight}${coverageChip}`;
 }
 
+/** 阻塞页度量 chip：命中率/恢复成功率/阻塞失败占比；无阻塞证据 → 空。 */
+function blockedBadge(metrics: PanelBatchSummary["blockedMetrics"]): string {
+  if (metrics === undefined || metrics === null) return "";
+  const rate = (numerator: number, denominator: number): string =>
+    denominator > 0 ? `${Math.round((numerator / denominator) * 100)}%` : "—";
+  const recovery = `恢复 ${metrics.recoverySucceeded}/${metrics.recoveryAttempts}`;
+  const title =
+    `阻塞页命中 ${metrics.blockedCases}/${metrics.executed} 例（${rate(metrics.blockedCases, metrics.executed)}）` +
+    ` · 阻塞失败 ${metrics.blockedFailures}/${metrics.failed}（${rate(metrics.blockedFailures, metrics.failed)}）` +
+    ` · 自动恢复成功 ${metrics.recoverySucceeded}/${metrics.recoveryAttempts}（${rate(metrics.recoverySucceeded, metrics.recoveryAttempts)}）`;
+  const cls = metrics.blockedFailures > 0 ? "chip gate-fail" : "chip";
+  return `<span class="${cls}" title="${escapeHtml(title)}">阻塞 ${metrics.blockedCases}/${metrics.executed} · ${recovery}</span>`;
+}
+
 /** 批次 API 说明状态（台账优先；旧记录无该字段 → 未记录）。 */
 function apiReviewBadge(review: PanelBatchDetail["apiReview"]): string {
   if (review === null) return '<span class="muted">API 说明：未记录</span>';
@@ -1926,7 +1940,7 @@ function renderLatestBatchCell(row: PanelProjectRow): string {
   const runId = batch.runId ?? "（不可读）";
   return [
     '<div class="c-batch-cell">',
-    `<div class="c-batch-head">${batchGateCell(batch.gate, batch.summary)}${uiBadge(batch.ui, batch.uiCoverage)}<span class="c-batch-time">· ${relativeTime(batch.finishedAt)}${summary}${note}</span></div>`,
+    `<div class="c-batch-head">${batchGateCell(batch.gate, batch.summary)}${uiBadge(batch.ui, batch.uiCoverage)}${blockedBadge(batch.blockedMetrics)}<span class="c-batch-time">· ${relativeTime(batch.finishedAt)}${summary}${note}</span></div>`,
     `<code class="c-run-id" title="${escapeHtml(runId)}">${escapeHtml(runId)}</code>`,
     "</div>"
   ].join("");
@@ -2346,7 +2360,7 @@ function renderBatches(detail: PanelProjectDetail, rootPath: string, hostId: str
     batch.summary === null
       ? "—"
       : `${batch.summary.passed ?? "—"}/${batch.summary.total ?? "—"}`,
-    uiBadge(batch.ui, batch.uiCoverage) || "—",
+    (uiBadge(batch.ui, batch.uiCoverage) + blockedBadge(batch.blockedMetrics)) || "—",
     batch.failureDomains === null
       ? "—"
       : escapeHtml(
@@ -4379,7 +4393,9 @@ function renderBatchPage(view: { rootPath: string; hostId: string | null; detail
       "<main>",
       '<section id="summary">',
       "<h2>结果概览</h2>",
-      uiBadge(detail.ui, detail.uiCoverage) === "" ? "" : `<p>${uiBadge(detail.ui, detail.uiCoverage)}</p>`,
+      uiBadge(detail.ui, detail.uiCoverage) === "" && blockedBadge(detail.blockedMetrics) === ""
+        ? ""
+        : `<p>${uiBadge(detail.ui, detail.uiCoverage)}${blockedBadge(detail.blockedMetrics)}</p>`,
       summary === null
         ? ""
         : [

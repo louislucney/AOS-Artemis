@@ -429,3 +429,74 @@ test("case-runner: session native finish 截图/AX 证据安全，截图失败�
     if (degradedRoot !== null) fs.rmSync(degradedRoot, { recursive: true, force: true });
   }
 });
+
+test("case-runner: 无 expect 步骤最低断言命中加载态/前台丢失 → environment 阻塞域", async () => {
+  const spinnerNode = {
+    id: "spinner",
+    label: "",
+    value: "",
+    type: "ActivityIndicator",
+    rect: { x: 10, y: 10, width: 32, height: 32 }
+  };
+  const loadingDevice = fakeDevice([node("go", "去首页", "", 20, 200), spinnerNode]);
+  const loadingStub = runtimeStub(loadingDevice);
+  try {
+    const outcome = await executeCase(
+      nativeCase({
+        actions: [{ stepIndex: 0, action: "tap", target: { kind: "resource-id", value: "go" } }]
+      }),
+      contextStub(loadingStub.runtime, { pollTimeoutMs: 40 })
+    );
+    assert.equal(outcome.result.status, "failed", JSON.stringify(outcome.result));
+    assert.match(outcome.result.error, /loading-state:still-loading/);
+    assert.equal(outcome.result.failure.domain, "environment");
+    assert.equal(outcome.result.failure.confidence, "medium");
+    assert.deepEqual(outcome.result.assertionFailures, { hard: 1, soft: 0 });
+  } finally {
+    fs.rmSync(loadingStub.root, { recursive: true, force: true });
+  }
+
+  const staticDevice = fakeDevice([node("go", "去首页", "", 20, 200)]);
+  staticDevice.foregroundApp = async () => "com.other.app";
+  const { runtime, root } = runtimeStub(staticDevice);
+  try {
+    const outcome = await executeCase(
+      nativeCase({
+        actions: [{ stepIndex: 0, action: "tap", target: { kind: "resource-id", value: "go" } }]
+      }),
+      contextStub(runtime, { lockedAppPackage: "com.demo.app" })
+    );
+    assert.equal(outcome.result.status, "failed", JSON.stringify(outcome.result));
+    assert.match(outcome.result.error, /foreground-lost:com\.other\.app/);
+    assert.equal(outcome.result.failure.domain, "environment");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("case-runner: AOS_STRUCTURED_MIN_CHECK=0 关闭无 expect 最低断言", async () => {
+  const spinnerNode = {
+    id: "spinner",
+    label: "",
+    value: "",
+    type: "ActivityIndicator",
+    rect: { x: 10, y: 10, width: 32, height: 32 }
+  };
+  const device = fakeDevice([node("go", "去首页", "", 20, 200), spinnerNode]);
+  const { runtime, root } = runtimeStub(device);
+  const previous = process.env.AOS_STRUCTURED_MIN_CHECK;
+  process.env.AOS_STRUCTURED_MIN_CHECK = "0";
+  try {
+    const outcome = await executeCase(
+      nativeCase({
+        actions: [{ stepIndex: 0, action: "tap", target: { kind: "resource-id", value: "go" } }]
+      }),
+      contextStub(runtime, { pollTimeoutMs: 40 })
+    );
+    assert.equal(outcome.result.status, "passed", JSON.stringify(outcome.result));
+  } finally {
+    if (previous === undefined) delete process.env.AOS_STRUCTURED_MIN_CHECK;
+    else process.env.AOS_STRUCTURED_MIN_CHECK = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

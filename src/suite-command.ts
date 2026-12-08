@@ -140,6 +140,7 @@ import { recordAuditSafe } from "./db/audit-event.js";
 import {
   countSoftFailures,
   runGeneratedTests,
+  type SuiteBlockedMetrics,
   type SuiteCaseResult,
   type SuiteRunOptions,
   type SuiteRunReport
@@ -628,6 +629,20 @@ function writeFileAtomicBuffer(target: string, buffer: Buffer): void {
 
 function taskCaseIdsForProgress(task: { caseIds: string[] }): boolean {
   return task.caseIds.length > 0;
+}
+
+function blockedMetricsLine(metrics: SuiteBlockedMetrics): string {
+  const percent = (numerator: number, denominator: number): string =>
+    denominator > 0 ? `${Math.round((numerator / denominator) * 100)}%` : "—";
+  const recovery =
+    metrics.recoveryAttempts > 0
+      ? `${metrics.recoverySucceeded}/${metrics.recoveryAttempts}（${percent(metrics.recoverySucceeded, metrics.recoveryAttempts)}）`
+      : "未尝试";
+  return (
+    `阻塞页: 命中 ${metrics.blockedCases}/${metrics.executed} 例（${percent(metrics.blockedCases, metrics.executed)}）` +
+    ` · 阻塞失败 ${metrics.blockedFailures}/${metrics.failed}（${percent(metrics.blockedFailures, metrics.failed)}）` +
+    ` · 自动恢复 ${recovery}`
+  );
 }
 
 function validateAppAssetPlatform(
@@ -2207,6 +2222,9 @@ async function suiteRun(
           ` · 请求 ${coverage.requested}/匹配 ${coverage.matched}/跳过 ${coverage.skipped}/未匹配 ${coverage.unmatched}`
       );
     }
+    if (report.blockedMetrics) {
+      io.log(blockedMetricsLine(report.blockedMetrics));
+    }
     if (flags.bool("fail-on-ui")) {
       const uiFailures = report.cases.filter(
         (entry) => entry.quarantined !== true && entry.ui?.status === "failed"
@@ -2776,6 +2794,9 @@ async function suiteLoop(
         } · 已比对 ${coverage.comparedScreens.length} · 契约未覆盖 ${coverage.contractNotCompared.length} · 请求 ${coverage.requested}/匹配 ${coverage.matched}/跳过 ${coverage.skipped}/未匹配 ${coverage.unmatched}`
       );
     }
+    if (report?.blockedMetrics) {
+      io.log(blockedMetricsLine(report.blockedMetrics));
+    }
     if (report && flags.bool("fail-on-ui-weight")) {
       const weightFailures = report.cases.filter(
         (entry) =>
@@ -2906,6 +2927,15 @@ async function suiteFlake(
   }
 
   const rounds: SuiteRunReport["cases"][] = [];
+  const blockedTotals: SuiteBlockedMetrics = {
+    executed: 0,
+    blockedCases: 0,
+    failed: 0,
+    blockedFailures: 0,
+    recoveryAttempts: 0,
+    recoverySucceeded: 0
+  };
+  let blockedRounds = 0;
   for (let round = 0; round < runs; round += 1) {
     const report = await runGeneratedTests(runtime, { ...runOptions, caseIds: selectedIds });
     if (report.cases.length === 0) {
@@ -2913,6 +2943,15 @@ async function suiteFlake(
       return 2;
     }
     rounds.push(report.cases);
+    if (report.blockedMetrics) {
+      blockedRounds += 1;
+      blockedTotals.executed += report.blockedMetrics.executed;
+      blockedTotals.blockedCases += report.blockedMetrics.blockedCases;
+      blockedTotals.failed += report.blockedMetrics.failed;
+      blockedTotals.blockedFailures += report.blockedMetrics.blockedFailures;
+      blockedTotals.recoveryAttempts += report.blockedMetrics.recoveryAttempts;
+      blockedTotals.recoverySucceeded += report.blockedMetrics.recoverySucceeded;
+    }
   }
 
   const flake = buildFlakeReport({
@@ -2922,6 +2961,7 @@ async function suiteFlake(
     rounds
   });
   const payload: Record<string, unknown> = { ...flake };
+  payload.blocked = blockedRounds > 0 ? { ...blockedTotals, rounds: blockedRounds } : null;
   if (!flags.bool("no-save")) {
     const outDir = flags.get("out")
       ? path.resolve(runtime.project.rootDir, flags.get("out")!)
@@ -2952,6 +2992,9 @@ async function suiteFlake(
     io.log(
       `汇总: flaky ${flake.summary.flakyCases} · stable-pass ${flake.summary.stablePass} · stable-fail ${flake.summary.stableFail} · 未执行 ${flake.summary.untestedCases}`
     );
+    if (blockedRounds > 0) {
+      io.log(`${blockedMetricsLine(blockedTotals)}（${blockedRounds}/${runs} 轮采样）`);
+    }
     if (payload.savedTo) io.log(`已保存: ${(payload.savedTo as { json: string }).json}`);
   }
   if (flags.bool("fail-on-flaky") && flake.summary.flakyCases > 0) return 2;

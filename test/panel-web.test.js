@@ -74,7 +74,8 @@ function makeBatch(
     designWarningSummary = null,
     ui = null,
     uiSummary = null,
-    uiCoverage = null
+    uiCoverage = null,
+    blockedMetrics = null
   }
 ) {
   const report = {
@@ -87,6 +88,7 @@ function makeBatch(
     failed: exitCode === 0 ? 0 : 1,
     ...(uiSummary === null ? {} : { ui: uiSummary }),
     ...(uiCoverage === null ? {} : { uiCoverage }),
+    ...(blockedMetrics === null ? {} : { blockedMetrics }),
     preflight:
       designWarningSummary === null
         ? null
@@ -543,6 +545,14 @@ test("panel web: 批次详情（证据缺失占位/失败域）与非法文件�
       unmatchedScreens: [],
       contractScreens: 3,
       contractNotCompared: [{ id: "s3", name: "设置" }]
+    },
+    blockedMetrics: {
+      executed: 1,
+      blockedCases: 1,
+      failed: 1,
+      blockedFailures: 1,
+      recoveryAttempts: 2,
+      recoverySucceeded: 1
     }
   });
   const runsDir = path.join(projectDir, ".artemis", "design", "runs");
@@ -577,6 +587,14 @@ test("panel web: 批次详情（证据缺失占位/失败域）与非法文件�
   assert.deepEqual(payload.failureDomains, { "app-defect": 1 });
   assert.equal(payload.uiCoverage.contractScreens, 3);
   assert.equal(payload.uiCoverage.contractNotCompared[0].name, "设置");
+  assert.deepEqual(payload.blockedMetrics, {
+    executed: 1,
+    blockedCases: 1,
+    failed: 1,
+    blockedFailures: 1,
+    recoveryAttempts: 2,
+    recoverySucceeded: 1
+  });
   assert.equal(payload.readiness.needed, true);
   assert.deepEqual(payload.readiness.checks.map((check) => check.code), ["app-defect"]);
   assert.deepEqual(payload.readiness.checks[0].caseIds, ["case-x"]);
@@ -593,6 +611,8 @@ test("panel web: 批次详情（证据缺失占位/失败域）与非法文件�
   assert.match(htmlBody, /<th scope="col">UI<\/th>/, "批次用例结果含 UI 列");
   assert.match(htmlBody, /UI 失败 1/, "批次摘要回显 UI 失败计数");
   assert.match(htmlBody, /UI 覆盖 2\/3 · 未覆盖 1/, "批次摘要回显 UI 覆盖账本");
+  assert.match(htmlBody, /阻塞 1\/1 · 恢复 1\/2/, "批次摘要回显阻塞度量 chip");
+  assert.match(htmlBody, /阻塞页命中 1\/1 例（100%）/, "阻塞 chip title 携带命中率");
   assert.match(htmlBody, /设置/, "覆盖 chip 的 title 带未覆盖屏名");
   assert.match(htmlBody, /字重 heavier 1\/2/, "字重提示 report-only chip");
   assert.match(htmlBody, /不参与 UI 门禁/, "字重 chip 标明不参与门禁");

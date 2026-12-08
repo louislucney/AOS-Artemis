@@ -15,6 +15,19 @@ import {
 } from "../artemis/failure-taxonomy.js";
 import { computeAndroidScriptAdherence } from "../artemis/android-adherence.js";
 import {
+  blockedPageAutoRecoverEnabled,
+  blockedPageAutoRecoverMax,
+  blockedPageForegroundStallThreshold,
+  blockedPageProbeEnabled,
+  blockedPageProbeIntervalMs,
+  blockedPageStallThreshold,
+  createAndroidBlockedPageProbe,
+  recordBlockedPageObservation,
+  type BlockedPageObservation,
+  type BlockedPageProbe,
+  type BlockedPageRecovery
+} from "./blocked-page.js";
+import {
   resultPayload,
   taskStatusOf,
   traceIdOf,
@@ -44,7 +57,7 @@ import type { LogcatWindowResult } from "../device/logcat.js";
 import type { AppResetOutcome } from "../device/reset.js";
 import type { ResetPolicy } from "../device/reset-policy.js";
 import type { Runtime } from "../runtime.js";
-import { logWarn } from "../log.js";
+import { log, logWarn } from "../log.js";
 import { errorMessage, writeFileAtomic } from "../util.js";
 import { redactSecretValues } from "../redaction.js";
 import type { GeneratedCase } from "./design-store.js";
@@ -241,6 +254,8 @@ export interface CaseRunContext {
   onStepEvent?: (event: SuiteStepEvent) => void | Promise<void>;
   /** proxy/iOS LLM 轮询快照；回调异常只记日志。 */
   onTracePoll?: (event: { traceId: string; status: string | null }) => void | Promise<void>;
+  /** 只读阻塞页探针（Android proxy 轮询）；缺省按项目规则创建，`null` 显式关闭。 */
+  blockedPageProbe?: BlockedPageProbe | null;
   /** Session 证据上下文（截图/AX/stepId/planRevision）。 */
   session?: SuiteSessionContext;
   collectLogcat: (request: {
@@ -314,6 +329,8 @@ interface ExecutionEvidenceInput {
   assertionFailures?: { hard: number; soft: number };
   observationErrors?: string[];
   session?: SuiteSessionContext | null;
+  /** 只读阻塞页观察（Android proxy 轮询）；无观察时缺省。 */
+  blockedPages?: BlockedPageObservation[];
 }
 
 /** Android proxy 的 data_engine.db 有完整 ui_tree 时，把最后失败屏落成同构 AX。 */
@@ -505,6 +522,17 @@ function writeExecutionEvidence(input: ExecutionEvidenceInput): void {
           ...(input.observationErrors !== undefined && input.observationErrors.length > 0
             ? { observationErrors: input.observationErrors }
             : {}),
+          ...(input.blockedPages !== undefined && input.blockedPages.length > 0
+            ? {
+                blockedPages: input.blockedPages.map((entry) => ({
+                  ruleId: entry.ruleId,
+                  kind: entry.kind,
+                  count: entry.count,
+                  firstSeenMs: entry.firstSeenMs,
+                  lastSeenMs: entry.lastSeenMs
+                }))
+              }
+            : {}),
           data: { aliases: input.aliases },
           plan: input.plan,
           stepsAvailable: steps !== null,
@@ -635,6 +663,16 @@ function nativeFailure(
       domain: "case-defect",
       confidence: "medium",
       reason: `结构化动作无法执行：${error}`,
+      evidence: [error]
+    };
+  }
+  if (/(?:^|:\s)(loading-state|foreground-lost):/.test(error)) {
+    // 无 expect 步骤的最低断言命中：页面停在加载态或前台已离开被测应用，
+    // 属于阻塞/环境信号，不按行为缺陷计。
+    return {
+      domain: "environment",
+      confidence: "medium",
+      reason: `原生步骤检出阻塞态：${error}`,
       evidence: [error]
     };
   }
@@ -814,6 +852,8 @@ async function executeNativeCase(
       resolveSecret,
       resolveSecretField,
       captureAx: (runEnv.AOS_RUNNER_EVIDENCE_AX ?? "1").trim() !== "0",
+      appPackage: context.lockedAppPackage,
+      minCheck: (runEnv.AOS_STRUCTURED_MIN_CHECK ?? "1").trim() !== "0",
       dependencies: testCase.dependencies,
       onStepEvent: emitStepEvent,
       ...(context.pollTimeoutMs > 0 ? { stepTimeoutMs: context.pollTimeoutMs } : {})
@@ -1165,6 +1205,101 @@ async function executeCaseInner(
   const traceDir = runtime.traceDir(traceId);
   let aborted = false;
   let status = await runtime.traceStatus(traceId);
+  const probeSerial = context.deviceSerial ?? status?.deviceSerial ?? null;
+  const probeEnv = runtimeEnv(runtime);
+  const probeIsIos = probeSerial !== null && classifyIosSerial(probeSerial) !== null;
+  const blockedPageProbe =
+    context.blockedPageProbe !== undefined
+      ? context.blockedPageProbe
+      : probeSerial !== null && !probeIsIos && blockedPageProbeEnabled(probeEnv)
+        ? createAndroidBlockedPageProbe({
+            rootDir: runtime.project.rootDir,
+            appPackage: context.lockedAppPackage,
+            env: probeEnv,
+            onWarning: (message) => logWarn(`阻塞页规则：${message}`)
+          })
+        : null;
+  const probeIntervalMs = blockedPageProbeIntervalMs(probeEnv);
+  const stallThreshold = blockedPageStallThreshold(probeEnv);
+  const foregroundStallThreshold = blockedPageForegroundStallThreshold(probeEnv);
+  const autoRecoverEnabled = blockedPageAutoRecoverEnabled(probeEnv);
+  const autoRecoverMax = blockedPageAutoRecoverMax(probeEnv);
+  let blockedPages: BlockedPageObservation[] = [];
+  let recoveries: BlockedPageRecovery[] = [];
+  let lastBlockedProbeMs = Number.NEGATIVE_INFINITY;
+  let blockedProbeDegraded: string | null = null;
+  let lastProbeSignature: string | null = null;
+  let sameSignatureCount = 0;
+  let foregroundLostCount = 0;
+  let stalled: { kind: "screen-unchanged" | "foreground-lost"; probes: number } | null = null;
+  let fusedReason: string | null = null;
+  const probeBlockedPage = async (): Promise<void> => {
+    if (blockedPageProbe === null || probeSerial === null) return;
+    const atMs = now();
+    if (atMs - lastBlockedProbeMs < probeIntervalMs) return;
+    lastBlockedProbeMs = atMs;
+    try {
+      const probed = await blockedPageProbe({
+        serial: probeSerial,
+        nowMs: atMs,
+        autoRecover:
+          autoRecoverEnabled && autoRecoverMax > 0 && recoveries.length < autoRecoverMax
+      });
+      if (probed.status === "unavailable") {
+        blockedProbeDegraded = probed.reason;
+        return;
+      }
+      if (probed.observation !== null) {
+        blockedPages = recordBlockedPageObservation(blockedPages, probed.observation);
+        if (probed.observation.ruleId === "app-foreground-lost") foregroundLostCount += 1;
+        else foregroundLostCount = 0;
+      } else {
+        foregroundLostCount = 0;
+      }
+      if (probed.signature !== null) {
+        if (probed.signature === lastProbeSignature) sameSignatureCount += 1;
+        else {
+          lastProbeSignature = probed.signature;
+          sameSignatureCount = 1;
+        }
+      }
+      let recoveryAttempted = false;
+      if (probed.recovery !== undefined && probed.recovery !== null) {
+        recoveryAttempted = true;
+        recoveries = [...recoveries, probed.recovery];
+        if (probed.recovery.ok) {
+          log(`阻塞页自动恢复：点击「${probed.recovery.targetText}」（${probed.recovery.ruleId}）`);
+        } else {
+          logWarn(
+            `阻塞页自动恢复失败：${probed.recovery.ruleId} · ${probed.recovery.error ?? "unknown"}`
+          );
+        }
+        // 给恢复动作一个生效窗口：本轮不计入停滞，下一轮按新屏幕重新累计。
+        sameSignatureCount = 0;
+        lastProbeSignature = probed.signature;
+      }
+      if (fusedReason !== null) return;
+      if (!recoveryAttempted) {
+        if (foregroundStallThreshold > 0 && foregroundLostCount >= foregroundStallThreshold) {
+          stalled = { kind: "foreground-lost", probes: foregroundLostCount };
+          fusedReason = `阻塞页熔断：前台连续 ${foregroundLostCount} 次离开被测应用`;
+        } else if (stallThreshold > 0 && sameSignatureCount >= stallThreshold) {
+          stalled = { kind: "screen-unchanged", probes: sameSignatureCount };
+          fusedReason = `阻塞页熔断：屏幕结构连续 ${sameSignatureCount} 次探测无变化`;
+        }
+      }
+      if (fusedReason !== null) {
+        logWarn(`${fusedReason}（trace=${traceId}），停止当前任务`);
+        await context.runtime.proxy
+          .callTool("mobile_manage_task", { action: "stop", trace_id: traceId })
+          .catch((error) => {
+            logWarn(`熔断停止任务失败：trace=${traceId} · ${errorMessage(error)}`);
+          });
+      }
+    } catch (error) {
+      blockedProbeDegraded = errorMessage(error);
+    }
+  };
   const pollTrace = async (): Promise<void> => {
     if (context.onTracePoll === undefined) return;
     try {
@@ -1174,10 +1309,12 @@ async function executeCaseInner(
     }
   };
   await pollTrace();
+  await probeBlockedPage();
   let terminalError =
-    isTerminal(status?.status) === true
+    fusedReason ??
+    (isTerminal(status?.status) === true
       ? null
-      : status?.error?.trim() || traceTerminalError(traceDir);
+      : status?.error?.trim() || traceTerminalError(traceDir));
   while (!isTerminal(status?.status) && terminalError === null && now() < deadline) {
     if (context.shouldAbort?.() === true) {
       terminalError = "任务已取消，停止等待 Artemis 终态";
@@ -1192,6 +1329,11 @@ async function executeCaseInner(
     await sleep(context.pollIntervalMs);
     status = await runtime.traceStatus(traceId);
     await pollTrace();
+    await probeBlockedPage();
+    if (fusedReason !== null && terminalError === null) {
+      terminalError = fusedReason;
+      break;
+    }
     if (!isTerminal(status?.status)) {
       terminalError = status?.error?.trim() || traceTerminalError(traceDir);
     }
@@ -1372,6 +1514,31 @@ async function executeCaseInner(
     }
   }
 
+  if (blockedPages.length > 0 || stalled !== null) {
+    try {
+      writeFileAtomic(
+        path.join(traceDir, "blocked-pages.json"),
+        `${JSON.stringify(
+          {
+            schemaVersion: 1,
+            traceId,
+            serial: probeSerial,
+            appPackage: context.lockedAppPackage,
+            degraded: blockedProbeDegraded,
+            fused: fusedReason !== null,
+            stall: stalled,
+            recoveries,
+            observations: blockedPages
+          },
+          null,
+          2
+        )}\n`
+      );
+    } catch (error) {
+      logWarn(`阻塞页证据落盘失败：${traceId} · ${errorMessage(error)}`);
+    }
+  }
+
   const unhandledApiErrors = apiErrors.filter((entry) => entry.handled === false);
   let caseStatus: SuiteCaseResult["status"] = !terminal
     ? "timeout"
@@ -1417,8 +1584,14 @@ async function executeCaseInner(
             scriptProvenance: scriptProvenanceSignal(
               testCase.scriptProvenance,
               status?.testSummary?.adherence ?? null
-            )
+            ),
+            blockedPages,
+            appPackage: context.lockedAppPackage,
+            stalled
           }),
+    ...(blockedPages.length > 0 ? { blockedPages } : {}),
+    ...(stalled !== null ? { stalled } : {}),
+    ...(recoveries.length > 0 ? { blockedPageRecoveries: recoveries } : {}),
     apiErrors,
     apiErrorsDegraded,
     evidence: {
@@ -1457,6 +1630,7 @@ async function executeCaseInner(
       env: runtimeEnv(context.runtime),
       screenshots: (runtimeEnv(context.runtime).AOS_RUNNER_EVIDENCE_SCREENSHOTS ?? "1").trim() !== "0"
     }),
+    ...(blockedPages.length > 0 ? { blockedPages } : {}),
     steps: readSafeTraceSteps(traceDir)
   });
   await uploadCaseEvidence(context, testCase.id, traceId, caseResult.status !== "passed");
