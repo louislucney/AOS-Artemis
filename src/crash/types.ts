@@ -1,4 +1,4 @@
-export type CrashKind = "java" | "native" | "anr" | "ios" | "unknown";
+export type CrashKind = "java" | "native" | "anr" | "ios" | "process-killed" | "unknown";
 
 export type CrashAttribution = "process-line" | "tombstone-header" | "anr-line" | "ips-header" | "unknown";
 

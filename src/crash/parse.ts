@@ -12,6 +12,9 @@ const TOMBSTONE_PACKAGE_RE = />>>\s*([^\s]+)\s*<</;
 const BACKTRACE_RE = /^\s*#\d{2}\s+pc\s+/;
 const FATAL_SIGNAL_RE = /^Fatal signal (\d+)\s*\(([^)]+)\)/;
 const ANR_RE = /^ANR in (\S+)/;
+const PROCESS_KILLED_TAG_RE = /^(lowmemorykiller|lmkd)$/i;
+const KILLING_QUOTED_RE = /\bKilling\s+'([A-Za-z0-9_.]+)'/;
+const KILLING_PID_PKG_RE = /\bKilling\s+\d+:([A-Za-z0-9_.]+)\//;
 
 // crash buffer 条目首尾相接（同 tag 连续行），块收集必须在下一个崩溃头处截断，避免多崩溃合并成一条
 const startsCrashHeader = (message: string): boolean =>
@@ -359,6 +362,41 @@ export function parseLogcatCrashes(text: string, options: ParseLogcatOptions): P
             excerpt: boundExcerpt(parsed.excerptLines)
           });
         }
+      }
+      index += 1;
+      continue;
+    }
+
+    const killPkg =
+      KILLING_QUOTED_RE.exec(line.message)?.[1] ?? KILLING_PID_PKG_RE.exec(line.message)?.[1] ?? "";
+    const isKillLine =
+      killPkg !== "" &&
+      (PROCESS_KILLED_TAG_RE.test(line.tag) ||
+        line.tag === "ActivityManager" ||
+        /am_kill|lowmemorykiller|lmkd/i.test(line.message));
+    if (isKillLine && allowed(killPkg, "process-line")) {
+      const occurredAtMs = line.tsHostMs;
+      if (inWindow(occurredAtMs)) {
+        const exceptionClass =
+          PROCESS_KILLED_TAG_RE.test(line.tag) || /lowmemorykiller|lmkd/i.test(line.message)
+            ? "LMK"
+            : "am_kill";
+        results.push({
+          kind: "process-killed",
+          package: killPkg,
+          attribution: "process-line",
+          exceptionClass,
+          message: truncate(line.message, MAX_MESSAGE_CHARS),
+          rootCauseClass: exceptionClass,
+          topFrame: "",
+          frames: [],
+          causedBy: [],
+          signature: signatureOf([killPkg, "process-killed", exceptionClass]),
+          signatureBasis: `kind=process-killed; class=${exceptionClass}`,
+          occurredAt: occurredAtMs !== null ? new Date(occurredAtMs).toISOString() : null,
+          occurredAtMs,
+          excerpt: boundExcerpt([line])
+        });
       }
       index += 1;
       continue;

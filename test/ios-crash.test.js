@@ -179,3 +179,17 @@ test("syncTaskStatuses: iOS 终态自动补扫（走 iOS 采集与重试路径�
   assert.equal(list.records.length, 1);
   assert.equal(list.records[0].kind, "ios");
 });
+
+test("parseIps: Jetsam 报告归为 process-killed 且不冒充 App 崩溃", () => {
+  const content = [
+    JSON.stringify({ app_name: "com.app", timestamp: "2026-12-26 10:00:00.00 +0800" }),
+    JSON.stringify({
+      termination: { namespace: "Jetsam", reason: "memorystatus" },
+      procName: "com.app"
+    })
+  ].join("\n");
+  const record = parseIps(content);
+  assert.ok(record);
+  assert.equal(record.kind, "process-killed");
+  assert.equal(record.exceptionClass, "Jetsam");
+});

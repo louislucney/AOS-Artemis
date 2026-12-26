@@ -232,3 +232,34 @@ test("parse: empty or non-crash logs yield nothing", () => {
     0
   );
 });
+
+test("parseLogcatCrashes: LMK/ActivityManager kill 行归为 process-killed", () => {
+  const lmk = line(
+    BASE,
+    "I",
+    "lowmemorykiller",
+    "Killing 'com.app' (4321), adj 1000, to free 51200kB"
+  );
+  const crashes = parseLogcatCrashes(lmk, {
+    ...windowAround(BASE),
+    packageFilter: "com.app"
+  });
+  assert.equal(crashes.length, 1);
+  assert.equal(crashes[0].kind, "process-killed");
+  assert.equal(crashes[0].package, "com.app");
+  assert.equal(crashes[0].exceptionClass, "LMK");
+
+  const am = line(
+    BASE,
+    "I",
+    "ActivityManager",
+    "Killing 1234:com.app/u0a1 (adj 900): empty #17"
+  );
+  const amCrashes = parseLogcatCrashes(am, {
+    ...windowAround(BASE),
+    packageFilter: "com.app"
+  });
+  assert.equal(amCrashes.length, 1);
+  assert.equal(amCrashes[0].kind, "process-killed");
+  assert.equal(amCrashes[0].package, "com.app");
+});

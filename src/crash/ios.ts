@@ -59,10 +59,14 @@ export function parseIps(content: string): ParsedCrash | null {
   if (!header || typeof header !== "object" || !body || typeof body !== "object") return null;
 
   const packageName = asText(header.app_name) || asText(body.procName) || "unknown";
-  const exceptionClass =
-    asText(body.exception?.type) ||
-    (asText(body.termination?.namespace) ? `term:${asText(body.termination?.namespace)}` : "unknown");
-  const message = asText(body.termination?.reason) || asText(body.exception?.subtype) || "";
+  const rawExceptionType = asText(body.exception?.type);
+  const terminationNamespace = asText(body.termination?.namespace);
+  const terminationReason = asText(body.termination?.reason);
+  const jetsam = /jetsam/i.test(terminationNamespace) || /jetsam/i.test(rawExceptionType);
+  const exceptionClass = jetsam
+    ? "Jetsam"
+    : rawExceptionType || (terminationNamespace ? `term:${terminationNamespace}` : "unknown");
+  const message = terminationReason || asText(body.exception?.subtype) || "";
   const frames = (body.threads?.[0]?.frames ?? [])
     .map((frame) => {
       const symbol = asText(frame.symbol);
@@ -82,7 +86,7 @@ export function parseIps(content: string): ParsedCrash | null {
   const signature = `${packageName}|${exceptionClass}|${topFrame}`.toLowerCase();
 
   return {
-    kind: "ios",
+    kind: jetsam ? "process-killed" : "ios",
     package: packageName,
     attribution: "ips-header",
     exceptionClass,
