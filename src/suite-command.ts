@@ -53,6 +53,8 @@ import {
   resolveCaseSelector
 } from "./figma/design-store.js";
 import { designFlowsPath } from "./figma/design-source.js";
+import { observeScreenFromTraceDir } from "./figma/screen-observer.js";
+import { resolveJourneyForRun } from "./figma/task-journey.js";
 import { flowGraphFingerprint } from "./figma/test-gen.js";
 import { buildCalibration, parseTestResults, type CalibrationReport } from "./figma/calibration.js";
 import { buildFlakeReport, renderFlakeMarkdown } from "./figma/flake.js";
@@ -167,6 +169,8 @@ import {
 import { runBackfill } from "./tasks/backfill.js";
 import { compareRuns, crossPlatformDeltas, type CompareCaseInput } from "./tasks/run-compare.js";
 import { resolveAppInstallPlan } from "./tasks/app-install.js";
+import { buildTargetedRerunInput, TargetedRerunError } from "./tasks/rerun.js";
+import { firstCauseGuidance } from "./figma/first-cause.js";
 
 type LogcatCollector = (request: {
   serial: string | null;
@@ -359,6 +363,35 @@ function suiteRunOptions(
   };
 }
 
+function attachJourneyToRunOptions(
+  runtime: Runtime,
+  flags: ParsedFlags,
+  taskId: string | null,
+  options: SuiteRunOptions,
+  io: SuiteIo
+): string | null {
+  const resolution = resolveJourneyForRun(runtime, {
+    journeyId: flags.get("journey"),
+    taskId
+  });
+  if (resolution === null) return null;
+  if ("error" in resolution) return resolution.error;
+  options.journey = resolution.plan;
+  options.uiDiff = true;
+  if (resolution.visualUpdated) {
+    io.log("警告: 设计基准已更新（视觉变化），旅程计划仍按原结构执行");
+  }
+  options.observeJourneyScreen = ({ previousTraceId }) => {
+    if (previousTraceId === null) return null;
+    const graph = loadDesignFlowGraph(runtime.configDirAbs, {
+      flowsPath: designFlowsPath(runtime)
+    });
+    if (graph === null) return null;
+    return observeScreenFromTraceDir(runtime.traceDir(previousTraceId), graph).screenId;
+  };
+  return null;
+}
+
 function apiReviewPendingInTests(testsPath: string): boolean {
   try {
     const parsed = JSON.parse(fs.readFileSync(testsPath, "utf-8")) as { apiReview?: unknown };
@@ -449,11 +482,12 @@ Usage:
   mobile-testing-mcp suite feedback [options]   生成改进建议与出口清单（只读）
   mobile-testing-mcp suite reconcile list|confirm|reject [options]
                                      对账资产审阅：列举差异并人工确认（human-confirmed）或驳回（rejected）
-  mobile-testing-mcp suite task create|list|show|release|cancel [options]
+  mobile-testing-mcp suite task create|list|show|release|cancel|rerun [options]
                                      回归任务：create --ref <featureKey>… [--platform ios|android]… [--baseline latest|none] [--app-asset <id>] [--skip-ios-install --expect-version <v>] [--reset-policy fresh|app-internal-reset|reuse|none]（引用取该功能最新用例集；--app-asset 执行前安装；--skip-ios-install 使用设备已安装应用）
                                      中心模式：create|list|cancel --host <id|hostname> [--project <rootPath>]（只连 PG，不构建本机 Runtime）
                                      release <taskId> [--force]：管理侧救济，claimed/running → 待执行（默认要求执行机离线）
                                      cancel <taskId> [--note <text>]：取消任务（pending → 已取消；执行中 → 停止中，待执行机确认）
+                                     rerun <taskId> --run-id <批次id> --scope first-cause|affected [--dry-run]：原批次范围内定向重跑（首因 1 条或首因+隔离跳过；新建任务，原结果保留）
   mobile-testing-mcp suite runner [options]     项目机常驻 runner：心跳/自动领取执行/产物只读服务（--once 单轮冒烟）
   mobile-testing-mcp suite queue status|pause|resume [options]
                                      主机队列：status 显示暂停状态与待执行数；pause/resume 暂停/恢复自动领取（[--note <text>] 写入审计）
@@ -634,14 +668,14 @@ function taskCaseIdsForProgress(task: { caseIds: string[] }): boolean {
 function blockedMetricsLine(metrics: SuiteBlockedMetrics): string {
   const percent = (numerator: number, denominator: number): string =>
     denominator > 0 ? `${Math.round((numerator / denominator) * 100)}%` : "—";
-  const recovery =
-    metrics.recoveryAttempts > 0
-      ? `${metrics.recoverySucceeded}/${metrics.recoveryAttempts}（${percent(metrics.recoverySucceeded, metrics.recoveryAttempts)}）`
-      : "未尝试";
+  const confirmed = metrics.recoveryConfirmed ?? 0;
+  const blocked = metrics.recoveryBlocked ?? 0;
+  const unverified = metrics.recoveryUnverified ?? Math.max(0, metrics.recoverySucceeded - confirmed - blocked);
   return (
     `阻塞页: 命中 ${metrics.blockedCases}/${metrics.executed} 例（${percent(metrics.blockedCases, metrics.executed)}）` +
     ` · 阻塞失败 ${metrics.blockedFailures}/${metrics.failed}（${percent(metrics.blockedFailures, metrics.failed)}）` +
-    ` · 自动恢复 ${recovery}`
+    ` · 恢复尝试 ${metrics.recoveryAttempts} · 点击已执行 ${metrics.recoverySucceeded}` +
+    ` · 已确认清除 ${confirmed} · 仍阻塞 ${blocked} · 未验证 ${unverified}`
   );
 }
 
@@ -922,6 +956,21 @@ async function suiteRunTask(
   if (devices.length === 0) {
     io.errorLog("用法: suite run --task <id> --device <serial>（可重复传多个设备）");
     return 2;
+  }
+  const pinnedSerial = (task.deviceSerial ?? "").trim();
+  if (pinnedSerial !== "") {
+    if (devices.length !== 1 || devices[0] !== pinnedSerial) {
+      io.errorLog(
+        `任务 ${taskId} 已绑定设备 ${pinnedSerial}：只允许 --device ${pinnedSerial}（收到：${devices.join("、")}）`
+      );
+      return 2;
+    }
+    if (!task.platforms.includes(platformOf(pinnedSerial))) {
+      io.errorLog(
+        `任务 ${taskId} 绑定设备 ${pinnedSerial}（${platformOf(pinnedSerial)}）不在任务平台（${task.platforms.join("、")}）内，拒绝执行`
+      );
+      return 2;
+    }
   }
   let iosAutomationClosed = false;
   const closeIosAutomation = async (): Promise<void> => {
@@ -1311,6 +1360,12 @@ async function suiteRunTask(
   const baseOptions = suiteRunOptions(flags, logcatCollector, iosLogCollector);
   baseOptions.regressionTaskId = task.id;
   baseOptions.resetPolicy = task.resetPolicy ?? null;
+  const journeyError = attachJourneyToRunOptions(runtime, flags, task.id, baseOptions, io);
+  if (journeyError !== null) {
+    io.errorLog(journeyError);
+    await closeIosAutomation();
+    return 2;
+  }
   if (taskMaterials.secrets.length > 0) {
     baseOptions.secrets = taskMaterials.secrets;
     say(`测试资料：${taskMaterials.filename}（secret，${taskMaterials.secrets.length} 个字段）`);
@@ -2052,6 +2107,11 @@ async function suiteRun(
     return await suiteRunTask(runtime, flags, io, taskId, logcatCollector, iosLogCollector, io.shouldAbort);
   }
   const runOptions = suiteRunOptions(flags, logcatCollector, iosLogCollector);
+  const journeyError = attachJourneyToRunOptions(runtime, flags, null, runOptions, io);
+  if (journeyError !== null) {
+    io.errorLog(journeyError);
+    return 2;
+  }
   const configuredTests = flags.get("tests");
   const pendingPath = configuredTests
     ? path.resolve(runtime.project.rootDir, configuredTests)
@@ -2172,6 +2232,11 @@ async function suiteRun(
     io.log(
       `结果: pass ${report.passed} / fail ${report.failed} / skipped ${report.skipped}（executed ${report.executed}）`
     );
+    if (report.journey) {
+      io.log(
+        `旅程: ${report.journey.id} · 启动 ${report.journey.launches} · stay ${report.journey.stay} · deep-link ${report.journey.deepLink} · walk ${report.journey.walk} · reset ${report.journey.reset} · 回退 ${report.journey.fallbackResets} · 疑似状态依赖 ${report.journey.suspectedStateDependencies}`
+      );
+    }
     if ((report.warned ?? 0) > 0) {
       io.log(
         `软断言警告: ${report.warned} 例 passed-with-warnings（默认不计门禁；--fail-on-soft-assertions 可升级）`
@@ -2927,13 +2992,16 @@ async function suiteFlake(
   }
 
   const rounds: SuiteRunReport["cases"][] = [];
-  const blockedTotals: SuiteBlockedMetrics = {
+  const blockedTotals: Required<SuiteBlockedMetrics> = {
     executed: 0,
     blockedCases: 0,
     failed: 0,
     blockedFailures: 0,
     recoveryAttempts: 0,
-    recoverySucceeded: 0
+    recoverySucceeded: 0,
+    recoveryConfirmed: 0,
+    recoveryBlocked: 0,
+    recoveryUnverified: 0
   };
   let blockedRounds = 0;
   for (let round = 0; round < runs; round += 1) {
@@ -2951,6 +3019,12 @@ async function suiteFlake(
       blockedTotals.blockedFailures += report.blockedMetrics.blockedFailures;
       blockedTotals.recoveryAttempts += report.blockedMetrics.recoveryAttempts;
       blockedTotals.recoverySucceeded += report.blockedMetrics.recoverySucceeded;
+      const confirmed = report.blockedMetrics.recoveryConfirmed ?? 0;
+      const blocked = report.blockedMetrics.recoveryBlocked ?? 0;
+      blockedTotals.recoveryConfirmed += confirmed;
+      blockedTotals.recoveryBlocked += blocked;
+      blockedTotals.recoveryUnverified += report.blockedMetrics.recoveryUnverified ??
+        Math.max(0, report.blockedMetrics.recoverySucceeded - confirmed - blocked);
     }
   }
 
@@ -3323,6 +3397,32 @@ async function suiteReport(runtime: Runtime, flags: ParsedFlags, io: { log: (lin
       io.log(
         `任务报告: 共 ${report.total} · 通过 ${report.passed} · 失败 ${report.failed} · 待定 ${report.pending}`
       );
+      const firstCauses = report.firstCauses ?? [];
+      if (firstCauses.length > 0) {
+        io.log("首因线索（观察值，非根因定论；其他失败仍须独立复核）：");
+        for (const entry of firstCauses) {
+          const cause = entry.cause;
+          io.log(
+            `- 批次 ${entry.runId} · ${entry.platform} · 设备 ${entry.device ?? "未记录"} · ${entry.feature ?? "未记录功能"}：` +
+              `${cause.caseId}（${cause.name}）· ${cause.status} · ${cause.reason}`
+          );
+          if (cause.blockedPage !== null) {
+            io.log(
+              `  阻塞页 ${cause.blockedPage.ruleId}（${cause.blockedPage.kind}）：${cause.blockedPage.summary}`
+            );
+          }
+          if (cause.kind === "isolation" && cause.skippedCaseIds.length > 0) {
+            io.log(
+              `  隔离跳过（未执行）${cause.skippedCaseIds.length} 条：${cause.skippedCaseIds.join("、")}`
+            );
+          }
+          io.log(`  建议：${firstCauseGuidance(cause)}`);
+          io.log(`  验证首因：suite task rerun ${taskId} --run-id ${entry.runId} --scope first-cause`);
+          if (cause.kind === "isolation" && cause.skippedCaseIds.length > 0) {
+            io.log(`  重跑受影响：suite task rerun ${taskId} --run-id ${entry.runId} --scope affected`);
+          }
+        }
+      }
       io.log(renderReportDesignWarnings(report.designWarnings));
       if (report.saved) {
         io.log(`xlsx: ${report.saved.xlsx}`);
@@ -3621,7 +3721,8 @@ async function suiteTask(
   if (action === "show") return await suiteTaskShow(runtime, flags, io);
   if (action === "release") return await suiteTaskRelease(runtime, flags, io);
   if (action === "cancel") return await suiteTaskCancel(runtime, flags, io, env);
-  io.errorLog("用法: suite task create|list|show|release|cancel …（见 suite help）");
+  if (action === "rerun") return await suiteTaskRerun(runtime, flags, io, env);
+  io.errorLog("用法: suite task create|list|show|release|cancel|rerun …（见 suite help）");
   return 2;
 }
 
@@ -4474,6 +4575,90 @@ async function suiteTaskCancelOnHost(
     return 0;
   }
   io.log(`回归任务 ${taskId}（host=${hostId}）：${cancelStatusNote(task.status)}（status=${task.status}）`);
+  return 0;
+}
+
+async function suiteTaskRerun(
+  runtime: Runtime,
+  flags: ParsedFlags,
+  io: { log: (line: string) => void; errorLog: (line: string) => void },
+  env: NodeJS.ProcessEnv
+): Promise<number> {
+  const taskId = flags.positional[2];
+  const runId = (flags.get("run-id") ?? "").trim();
+  const scope = (flags.get("scope") ?? "").trim();
+  if (!taskId || runId === "" || (scope !== "first-cause" && scope !== "affected")) {
+    io.errorLog(
+      "用法: suite task rerun <taskId> --run-id <批次id> --scope first-cause|affected [--dry-run] [--json]"
+    );
+    return 2;
+  }
+  const rootPath = runtime.project.rootDir;
+  const task = await runtime.store.getRegressionTask(rootPath, taskId);
+  if (!task) {
+    io.errorLog(`未找到回归任务 ${taskId}`);
+    return 2;
+  }
+  const run = await runtime.store.getSuiteRun(rootPath, runId);
+  if (run === null) {
+    io.errorLog(`未找到批次 ${runId}（批次 id 见 suite report --task ${taskId} 或面板任务详情）`);
+    return 2;
+  }
+  let input: ReturnType<typeof buildTargetedRerunInput>;
+  try {
+    input = buildTargetedRerunInput(rootPath, task, run, scope, "cli");
+  } catch (error) {
+    if (error instanceof TargetedRerunError) {
+      io.errorLog(error.message);
+      return 2;
+    }
+    throw error;
+  }
+  if (flags.bool("dry-run")) {
+    if (flags.bool("json")) {
+      io.log(
+        JSON.stringify(
+          { ok: true, dryRun: true, sourceTaskId: task.id, runId, scope, wouldCreate: input },
+          null,
+          2
+        )
+      );
+    } else {
+      io.log(`将创建定向重跑任务（源 ${task.id} · 批次 ${runId} · scope=${scope}）`);
+      io.log(
+        `- 引用 ${input.refs.map((ref) => ref.featureKey).join("、")} · 平台 ${input.platforms.join(",")} · 设备 ${input.deviceSerial ?? "未绑定"}`
+      );
+      io.log(`- 用例 ${(input.caseIds ?? []).join("、")}`);
+      io.log("未写入（--dry-run）。");
+    }
+    return 0;
+  }
+  const created = await runtime.store.createRegressionTask(input);
+  const localHostId = runtime.hostIdentity?.id ?? null;
+  const actor = actorFromEnv(env);
+  await recordAuditSafe(runtime.store, rootPath, {
+    domain: "suite",
+    action: "action.tasks.rerun",
+    result: "ok",
+    summary: `定向重跑回归任务 ${taskId}（scope=${scope} · 批次 ${runId}）→ ${created.id}`,
+    refs: {
+      taskId,
+      runId,
+      rerunScope: scope,
+      resultTaskId: created.id,
+      ...(localHostId === null ? {} : { hostId: localHostId })
+    },
+    actor,
+    actorHostId: localHostId,
+    channel: "cli"
+  });
+  if (flags.bool("json")) {
+    io.log(JSON.stringify({ ok: true, task: created, sourceTaskId: task.id, runId, scope }, null, 2));
+    return 0;
+  }
+  io.log(
+    `定向重跑任务 ${created.id}（源 ${task.id} · 批次 ${runId} · scope=${scope} · 设备 ${input.deviceSerial ?? "未绑定"} · 用例 ${(input.caseIds ?? []).length}）`
+  );
   return 0;
 }
 
