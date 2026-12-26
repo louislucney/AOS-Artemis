@@ -80,13 +80,11 @@ function tryRunJson(traceDir: string, graph: FlowGraph): ObservedScreen | null {
       steps?: Array<{ screen?: unknown; thought?: unknown }>;
     };
     if (!Array.isArray(parsed.steps)) return null;
-    const tail = parsed.steps.slice(-3);
+    const last = parsed.steps[parsed.steps.length - 1];
+    if (last === null || typeof last !== "object" || Array.isArray(last)) return null;
     const parts: string[] = [];
-    for (const step of tail) {
-      if (step === null || typeof step !== "object" || Array.isArray(step)) continue;
-      if (typeof step.screen === "string") parts.push(step.screen);
-      if (typeof step.thought === "string") parts.push(step.thought);
-    }
+    if (typeof last.screen === "string") parts.push(last.screen);
+    if (typeof last.thought === "string") parts.push(last.thought);
     if (parts.length === 0) return null;
     const observed = observeScreenInText(graph, parts.join(" "));
     return observed.matchedBy === "none" ? null : observed;

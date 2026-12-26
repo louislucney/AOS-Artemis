@@ -366,3 +366,26 @@ test("panel journeys: preview → confirm 门禁、stale、overrides/deepLinks �
   assert.equal(stale.status, 409, stale.body);
   assert.match(JSON.parse(stale.body).error, /结构|stale|过期/);
 });
+
+test("panel journeys: designOverrides 人工确认未匹配行后可进旅程（无需 allowUnmapped）", async () => {
+  const { runtime, rootPath, asset, call } = await setupPanel();
+  const preview = await call("/panel/api/journeys/preview", {
+    project: rootPath,
+    assetId: asset.id
+  });
+  assert.equal(preview.status, 200, preview.body);
+  const previewBody = JSON.parse(preview.body);
+  const confirmed = await call("/panel/api/journeys/confirm", {
+    project: rootPath,
+    assetId: asset.id,
+    plan: previewBody.plan,
+    designOverrides: [{ rowNumber: 4, screenId: "s2" }]
+  });
+  assert.equal(confirmed.status, 200, confirmed.body);
+  const body = JSON.parse(confirmed.body);
+  assert.equal(body.summary.cases, 3);
+  assert.equal(body.summary.excluded, 0);
+  const saved = loadJourneyPlan(runtime.configDirAbs, previewBody.plan.id);
+  assert.equal(saved.cases.length, 3);
+  assert.ok(saved.cases.some((entry) => entry.caseRef === "TC_03"));
+});

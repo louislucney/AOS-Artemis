@@ -452,7 +452,37 @@ export async function autoCheckUi(
       unverifiedUi(skippedScreens.length > 0 ? "no-comparable-screen" : "no-screen-match")
     );
   }
-  if (structureFailed > 0 || failed > 0) {
+  if (structureFailed > 0) {
+    return finish({
+      status: "failed",
+      reason: "auto-diff",
+      sourceFormat,
+      lossless,
+      regions,
+      evidence
+    });
+  }
+  if (sourceFormat !== "png" || !lossless) {
+    if (structurePassed > 0 && failed === 0) {
+      return finish({
+        status: "passed",
+        reason: "figma-structure",
+        sourceFormat,
+        lossless,
+        regions,
+        evidence
+      });
+    }
+    return finish({
+      status: "unverified",
+      reason: "lossy-source",
+      sourceFormat,
+      lossless,
+      regions,
+      ...(evidence.length > 0 ? { evidence } : {})
+    });
+  }
+  if (failed > 0) {
     return finish({
       status: "failed",
       reason: "auto-diff",
@@ -470,26 +500,6 @@ export async function autoCheckUi(
       lossless,
       regions,
       evidence
-    });
-  }
-  if (sourceFormat !== "png" || !lossless) {
-    if (structurePassed > 0) {
-      return finish({
-        status: "passed",
-        reason: "figma-structure",
-        sourceFormat,
-        lossless,
-        regions,
-        evidence
-      });
-    }
-    return finish({
-      status: "unverified",
-      reason: "lossy-source",
-      sourceFormat,
-      lossless,
-      regions,
-      ...(evidence.length > 0 ? { evidence } : {})
     });
   }
   return finish({

@@ -87,3 +87,19 @@ test("observeScreenFromTraceDir: 读取 run.json 末步并可用 native 产物�
     score: 0
   });
 });
+
+test("observeScreenFromTraceDir: 只用最后一步，不被早先步骤屏名误导", () => {
+  const dir = makeTempDir("aos-screen-last-");
+  fs.writeFileSync(
+    path.join(dir, "run.json"),
+    JSON.stringify({
+      steps: [
+        { step: 1, screen: "当前页面 Homepage" },
+        { step: 2, screen: "请核对 确认订单 信息" }
+      ]
+    })
+  );
+  const observed = observeScreenFromTraceDir(dir, graph);
+  assert.equal(observed.screenId, "s2");
+  assert.equal(observed.matchedBy, "text-hint");
+});

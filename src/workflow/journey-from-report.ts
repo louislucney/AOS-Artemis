@@ -66,6 +66,7 @@ export function planJourneyFromReport(input: {
   feature?: string | null;
   id: string;
   rowMeta?: Record<number, JourneyRowMeta>;
+  rowScreenOverrides?: Record<number, string>;
   deepLinks?: DeepLinkConfig;
   overrides?: JourneyOverrides;
 }): JourneyFromReportResult {
@@ -81,12 +82,29 @@ export function planJourneyFromReport(input: {
   const excluded: JourneyFromReportResult["excluded"] = [];
   let prevMeta: JourneyRowMeta | null = null;
   for (const row of selected) {
-    const exactMatches = row.screens.filter(
+    const overrideScreenId = input.rowScreenOverrides?.[row.rowNumber];
+    const overrideScreen =
+      overrideScreenId === undefined
+        ? undefined
+        : input.graph.screens.find((screen) => screen.id === overrideScreenId);
+    let exactMatches = row.screens.filter(
       (match) =>
         match.design !== null &&
         (match.status === "exact" || match.matchedBy === "human")
     );
+    if (overrideScreen !== undefined) {
+      exactMatches = [
+        {
+          screen: overrideScreen.name,
+          status: "exact",
+          design: { id: overrideScreen.id, name: overrideScreen.name },
+          candidates: [],
+          matchedBy: "human"
+        }
+      ];
+    }
     const matched =
+      overrideScreen !== undefined ||
       row.status === "matched" ||
       (row.screens.length > 0 && exactMatches.length === row.screens.length);
     if (!matched || exactMatches.length === 0) {

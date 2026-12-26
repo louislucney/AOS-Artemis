@@ -323,6 +323,11 @@ test("journey: 连续 3 次启动崩溃熔断，余下用例 blocked 不记 fail
     traceIds: [`trace-case-${n}-1`]
   }));
   runtime.crashStore.list = () => ({ records });
+  for (const n of [1, 2, 3]) {
+    const dir = runtime.traceDir(`trace-case-${n}-1`);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "run.json"), JSON.stringify({ steps: [] }));
+  }
   const calls = [];
   const run = makeRun(runtime, calls);
   const res = await run({
@@ -353,4 +358,122 @@ test("journey: 无 journey 保持逐条复位旧行为", async () => {
   assert.equal(calls.filter((entry) => !entry.skipReset).length, 2);
   assert.equal(res.cases[0].journey, undefined);
   assert.equal(res.journey, undefined);
+});
+
+test("journey: 按 displayId 匹配导入用例，并按计划顺序执行（Related TC 排序生效）", async () => {
+  const { runtime } = await setup(2);
+  fs.writeFileSync(
+    path.join(runtime.configDirAbs, "design", "tests.json"),
+    JSON.stringify({
+      flows: [
+        { ...caseEntry(1), id: "imp-1", displayId: "TC-01" },
+        { ...caseEntry(2), id: "imp-2", displayId: "TC-02" }
+      ]
+    })
+  );
+  const basePlan = makePlan(2, [resetT, stayT]);
+  basePlan.cases = [
+    { ...basePlan.cases[0], caseRef: "TC-02", displayId: "TC-02" },
+    { ...basePlan.cases[1], caseRef: "TC-01", displayId: "TC-01" }
+  ];
+  const calls = [];
+  const run = makeRun(runtime, calls);
+  const res = await run({
+    journey: basePlan,
+    observeJourneyScreen: async () => "s-home"
+  });
+  assert.deepEqual(
+    res.cases.map((entry) => entry.caseId),
+    ["imp-2", "imp-1"]
+  );
+  assert.equal(calls.filter((entry) => !entry.skipReset).length, 1);
+  assert.equal(res.cases[0].journey.enteredFrom, "start");
+  assert.equal(res.cases[1].journey.enteredFrom, "stay");
+});
+
+test("journey: 续跑用例失败并触发独立复跑后，后续用例降级逐条复位", async () => {
+  const { runtime } = await setup(3);
+  const calls = [];
+  const run = (impl) =>
+    runGeneratedTests(runtime, {
+      sleep: async () => {},
+      pollIntervalMs: 0,
+      journey: makePlan(3, [resetT, stayT, stayT]),
+      observeJourneyScreen: async () => "s-home",
+      executeCaseImpl: impl
+    });
+  let case2Calls = 0;
+  const res = await run(async (testCase, context) => {
+    calls.push({ caseId: testCase.id, skipReset: context.skipReset === true });
+    if (testCase.id === "case-2") {
+      case2Calls += 1;
+      if (case2Calls === 1) {
+        return outcomeFor(resultFor(testCase.id, { status: "failed", traceId: "trace-cont" }));
+      }
+      return outcomeFor(resultFor(testCase.id, { status: "passed", traceId: "trace-ind" }));
+    }
+    return outcomeFor(resultFor(testCase.id));
+  });
+  assert.equal(res.cases[1].status, "passed");
+  assert.equal(res.cases[2].journey.enteredFrom, "reset");
+  assert.equal(res.cases[2].journey.resetReason, "degraded-after-unplanned-reset");
+  assert.equal(case2Calls, 2);
+});
+
+test("journey: 默认 deep-link 与 walk 执行器走 structuredDevice", async () => {
+  const { runtime } = await setup(3);
+  const opened = [];
+  const taps = [];
+  const device = {
+    serial: "S",
+    platform: "ios",
+    capabilities: { back: "none" },
+    async size() {
+      return null;
+    },
+    async nodes() {
+      return [
+        {
+          id: "n1",
+          label: "Go",
+          value: "",
+          type: "Button",
+          rect: { x: 10, y: 20, width: 40, height: 20 }
+        }
+      ];
+    },
+    async tap(x, y) {
+      taps.push({ x, y });
+    },
+    async inputText() {
+      return { ok: true };
+    },
+    async swipe() {},
+    async launch() {},
+    async terminate() {
+      return true;
+    },
+    async openUrl(url) {
+      opened.push(url);
+    },
+    async screenshot() {
+      return Buffer.from([]);
+    },
+    async handleAlerts() {
+      return { handled: 0, tapped: [] };
+    }
+  };
+  const calls = [];
+  const run = makeRun(runtime, calls);
+  const plan = makePlan(3, [resetT, deepLinkT, walkT]);
+  const res = await run({
+    journey: plan,
+    deviceSerial: "S",
+    structuredDevice: device,
+    observeJourneyScreen: async () => "s-home"
+  });
+  assert.deepEqual(opened, ["demo://home"]);
+  assert.deepEqual(taps, [{ x: 30, y: 30 }]);
+  assert.equal(res.cases[1].journey.enteredFrom, "deep-link");
+  assert.equal(res.cases[2].journey.enteredFrom, "walk");
 });

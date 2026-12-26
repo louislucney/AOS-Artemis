@@ -38,6 +38,7 @@ import {
   type UiVerification
 } from "../ui/verification.js";
 import { executeCase } from "./case-runner.js";
+import { createAdbAndroidDevice } from "../device/android-actions.js";
 import { crashesForTrace } from "../crash/query.js";
 import { classifyProcessLoss, listTransitionCrashes } from "./journey-crash.js";
 import type {
@@ -135,6 +136,7 @@ export interface SuiteJourneySummary {
   caseCrashes: number;
   transitionCrashes: number;
   blockedByBootCrashLoop: string[];
+  bootCrashLoopTripped?: boolean;
 }
 
 export interface SuiteCaseResult {
@@ -815,6 +817,82 @@ async function probeAfterBlockedFailure(input: {
   };
 }
 
+function traceHasNoSuccessfulSteps(runtime: Runtime, traceId: string | null): boolean {
+  if (traceId === null) return false;
+  const dir = runtime.traceDir(traceId);
+  for (const name of ["run.json", "native-ios.json", "native-android.json"]) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(dir, name), "utf-8")) as {
+        steps?: unknown;
+      };
+      if (!Array.isArray(parsed.steps)) continue;
+      const successful = parsed.steps.filter((raw) => {
+        if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return false;
+        const status = (raw as { status?: unknown }).status;
+        return (
+          status === undefined ||
+          status === "passed" ||
+          status === "completed" ||
+          status === "warning"
+        );
+      }).length;
+      return successful === 0;
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
+
+async function defaultJourneyWalk(
+  device: StructuredDevice,
+  steps: JourneyWalkStep[]
+): Promise<{ ok: boolean; error?: string }> {
+  for (const step of steps) {
+    if (step.action === "wait") continue;
+    if (step.action === "back") return { ok: false, error: "back-unsupported" };
+    const target = (step.targetText ?? "").trim().toLowerCase().replace(/\s+/g, "");
+    if (target === "") return { ok: false, error: "target-missing" };
+    const nodes = await device.nodes();
+    const match = nodes.find((node) => {
+      const values = [node.label ?? "", node.value ?? ""].map((value) =>
+        value.trim().toLowerCase().replace(/\s+/g, "")
+      );
+      return values.some((value) => value !== "" && (value === target || value.includes(target)));
+    });
+    if (match === undefined) {
+      return { ok: false, error: `target-not-found:${step.targetText ?? ""}` };
+    }
+    const rect = match.rect;
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      return { ok: false, error: "target-bounds-invalid" };
+    }
+    await device.tap(rect.x + rect.width / 2, rect.y + rect.height / 2);
+  }
+  return { ok: true };
+}
+
+function journeyCaseMatches(
+  planCase: { caseRef: string; displayId: string | null },
+  testCase: { id: string; displayId?: string | null; semanticId?: string | null }
+): boolean {
+  const keys = new Set(
+    [testCase.id, testCase.displayId ?? "", testCase.semanticId ?? ""]
+      .map((value) => value.trim().toLowerCase())
+      .filter((value) => value !== "")
+  );
+  return [planCase.caseRef, planCase.displayId ?? ""]
+    .map((value) => value.trim().toLowerCase())
+    .some((value) => value !== "" && keys.has(value));
+}
+
+function findJourneyCaseIndex(
+  plan: JourneyPlan,
+  testCase: { id: string; displayId?: string | null; semanticId?: string | null }
+): number {
+  return plan.cases.findIndex((entry) => journeyCaseMatches(entry, testCase));
+}
+
 export async function runGeneratedTests(
   runtime: Runtime,
   options: SuiteRunOptions = {}
@@ -833,6 +911,22 @@ export async function runGeneratedTests(
   if (options.caseIds && options.caseIds.length > 0) {
     const wanted = new Set(options.caseIds);
     cases = cases.filter((testCase) => wanted.has(testCase.id));
+  }
+  if (options.journey !== undefined && options.journey !== null) {
+    const remaining = [...cases];
+    const ordered: typeof cases = [];
+    for (const planCase of options.journey.cases) {
+      const index = remaining.findIndex((testCase) =>
+        journeyCaseMatches(planCase, testCase as unknown as {
+          id: string;
+          displayId?: string | null;
+          semanticId?: string | null;
+        })
+      );
+      if (index >= 0) ordered.push(...remaining.splice(index, 1));
+    }
+    ordered.push(...remaining);
+    cases = ordered;
   }
 
   const preflight = preflightGeneratedTests(runtime.configDirAbs, {
@@ -864,6 +958,49 @@ export async function runGeneratedTests(
       iosDeviceWda = null;
     }
   }
+  let journeyDevicePromise: Promise<StructuredDevice | null> | null = null;
+  const journeyDevice = (): Promise<StructuredDevice | null> => {
+    if (journeyDevicePromise !== null) return journeyDevicePromise;
+    journeyDevicePromise = (async () => {
+      if (options.structuredDevice !== undefined && options.structuredDevice !== null) {
+        return options.structuredDevice;
+      }
+      if (serial === null) return null;
+      if (serialKind !== null) {
+        if (iosDeviceWda !== null) return iosDeviceWda as unknown as StructuredDevice;
+        try {
+          return (await runtime.iosDevice(serial)) as unknown as StructuredDevice;
+        } catch {
+          return null;
+        }
+      }
+      try {
+        return createAdbAndroidDevice(serial, { env: runEnv });
+      } catch {
+        return null;
+      }
+    })();
+    return journeyDevicePromise;
+  };
+  const defaultOpenJourneyUrl = async (
+    url: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const device = await journeyDevice();
+    if (device === null) return { ok: false, error: "journey-device-unavailable" };
+    try {
+      await device.openUrl(url);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+  };
+  const defaultExecuteJourneyWalk = async (
+    steps: JourneyWalkStep[]
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const device = await journeyDevice();
+    if (device === null) return { ok: false, error: "journey-device-unavailable" };
+    return await defaultJourneyWalk(device, steps);
+  };
   const sleep =
     options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const now = options.now ?? Date.now;
@@ -956,7 +1093,11 @@ export async function runGeneratedTests(
     const jIndex =
       journey === null
         ? -1
-        : journey.cases.findIndex((entry) => entry.caseRef === testCase.id);
+        : findJourneyCaseIndex(journey, testCase as unknown as {
+            id: string;
+            displayId?: string | null;
+            semanticId?: string | null;
+          });
     const journeyActive = journey !== null && jIndex >= 0;
     const planCase = journeyActive ? journey!.cases[jIndex]! : null;
     const transition = journeyActive ? (journey!.transitions[jIndex] ?? null) : null;
@@ -1007,7 +1148,7 @@ export async function runGeneratedTests(
             step.action === "openUrl"
         );
         const windowStart = now();
-        if (urlStep === undefined || options.openJourneyUrl === undefined) {
+        if (urlStep === undefined) {
           enteredFrom = "reset";
           resetReason = "deep-link-failed";
           fallbackReason = "open-url-unavailable";
@@ -1015,7 +1156,7 @@ export async function runGeneratedTests(
         } else {
           let opened: { ok: boolean; error?: string };
           try {
-            opened = await options.openJourneyUrl(urlStep.url);
+            opened = await (options.openJourneyUrl ?? defaultOpenJourneyUrl)(urlStep.url);
           } catch (error) {
             opened = { ok: false, error: errorMessage(error) };
           }
@@ -1044,14 +1185,11 @@ export async function runGeneratedTests(
         }
       } else if (transition.kind === "walk") {
         const windowStart = now();
-        if (planCase?.engine !== "native") {
+        const actualEngine =
+          (testCase as unknown as { engine?: string | null }).engine ?? planCase?.engine ?? null;
+        if (planCase?.engine !== "native" || (actualEngine !== undefined && actualEngine !== null && actualEngine !== "native")) {
           enteredFrom = "reset";
           resetReason = "walk-unsupported";
-          degraded = true;
-        } else if (options.executeJourneyWalk === undefined) {
-          enteredFrom = "reset";
-          resetReason = "walk-failed";
-          fallbackReason = "walk-executor-unavailable";
           degraded = true;
         } else {
           const walkSteps = transition.steps.flatMap((step): JourneyWalkStep[] => {
@@ -1067,7 +1205,7 @@ export async function runGeneratedTests(
           });
           let walked: { ok: boolean; error?: string };
           try {
-            walked = await options.executeJourneyWalk(walkSteps);
+            walked = await (options.executeJourneyWalk ?? defaultExecuteJourneyWalk)(walkSteps);
           } catch (error) {
             walked = { ok: false, error: errorMessage(error) };
           }
@@ -1203,21 +1341,36 @@ export async function runGeneratedTests(
         ...(processLoss === null ? {} : { processLoss })
       };
       outcome.result.journey = journeyResult;
+      const unexpectedLoss =
+        caseCrashes.length > 0 ||
+        transitionCrashes.length > 0 ||
+        (outcome.result.blockedPages?.length ?? 0) > 0 ||
+        outcome.result.stalled !== undefined ||
+        processLoss !== null;
+      if (
+        (enteredFrom === "stay" || enteredFrom === "deep-link" || enteredFrom === "walk") &&
+        (unexpectedLoss || independentRerun !== undefined)
+      ) {
+        degraded = true;
+      }
       if (
         (enteredFrom === "reset" || enteredFrom === "start") &&
         outcome.result.status !== "passed" &&
         caseCrashes.length > 0 &&
         (outcome.result.assertionFailures?.hard ?? 0) === 0 &&
         (outcome.result.assertionFailures?.soft ?? 0) === 0 &&
-        (transition?.steps.length ?? 0) === 0
+        (transition?.steps.length ?? 0) === 0 &&
+        traceHasNoSuccessfulSteps(runtime, outcome.result.traceId ?? null)
       ) {
         consecutiveBootCrashes += 1;
       } else {
         consecutiveBootCrashes = 0;
       }
-      if (consecutiveBootCrashes >= 3 && index + 1 < cases.length) {
-        blockedByBootCrashLoop.push(...cases.slice(index + 1).map((entry) => entry.id));
+      if (consecutiveBootCrashes >= 3) {
         bootCrashLoopTripped = true;
+        if (index + 1 < cases.length) {
+          blockedByBootCrashLoop.push(...cases.slice(index + 1).map((entry) => entry.id));
+        }
       }
     }
 
@@ -1312,7 +1465,8 @@ export async function runGeneratedTests(
             suspectedStateDependencies: 0,
             caseCrashes: 0,
             transitionCrashes: 0,
-            blockedByBootCrashLoop: [...blockedByBootCrashLoop]
+            blockedByBootCrashLoop: [...blockedByBootCrashLoop],
+            ...(bootCrashLoopTripped ? { bootCrashLoopTripped: true } : {})
           };
           const fallbackReasons = new Set([
             "screen-drift",

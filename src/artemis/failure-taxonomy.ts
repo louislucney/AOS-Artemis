@@ -164,15 +164,28 @@ export function classifyFailure(input: FailureInput): FailureClassification {
           }`
         ];
 
-  if (crashes.length > 0) {
-    const details = crashes.map(
+  const appCrashSignals = crashes.filter((crash) => crash.kind !== "process-killed");
+  const processKilledSignals = crashes.filter((crash) => crash.kind === "process-killed");
+  if (appCrashSignals.length > 0) {
+    const details = appCrashSignals.map(
       (crash) => `${crash.kind}:${crash.exceptionClass}@${crash.package}`
     );
     return {
       domain: "app-defect",
       confidence: "high",
       reason: `检测到与 trace 关联的崩溃签名（${details.join("；")}）`,
-      evidence: crashes.map((crash) => crash.id)
+      evidence: appCrashSignals.map((crash) => crash.id)
+    };
+  }
+  if (processKilledSignals.length > 0) {
+    const details = processKilledSignals.map(
+      (crash) => `${crash.kind}:${crash.exceptionClass}@${crash.package}`
+    );
+    return {
+      domain: "environment",
+      confidence: "high",
+      reason: `进程被系统回收/杀死（非应用崩溃）：${details.join("；")}`,
+      evidence: processKilledSignals.map((crash) => crash.id)
     };
   }
 

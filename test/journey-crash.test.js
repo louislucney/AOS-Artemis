@@ -69,3 +69,18 @@ test("classifyProcessLoss: 区分 App 崩溃 / 进程被杀 / 无日志消失", 
   );
   assert.equal(classifyProcessLoss({ crashSignals: [], foregroundLost: false }), null);
 });
+
+test("classifyFailure: process-killed 归环境域而非 app-defect", async () => {
+  const { classifyFailure } = await import("../dist/artemis/failure-taxonomy.js");
+  const killed = classifyFailure({
+    status: null,
+    crashes: [{ id: "k1", kind: "process-killed", package: "com.app", exceptionClass: "LMK" }]
+  });
+  assert.equal(killed.domain, "environment");
+  assert.notEqual(killed.domain, "app-defect");
+  const appCrash = classifyFailure({
+    status: null,
+    crashes: [{ id: "c1", kind: "java", package: "com.app", exceptionClass: "Boom" }]
+  });
+  assert.equal(appCrash.domain, "app-defect");
+});

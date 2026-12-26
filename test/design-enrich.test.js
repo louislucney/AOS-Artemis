@@ -625,3 +625,38 @@ test("design_assisted_import: LLM 映射永不成为 matched", async () => {
   assert.equal(row.screens[0].matchedBy, "llm");
   assert.equal(row.screens[0].status, "near");
 });
+
+test("design_assisted_import: 结构匹配标注样本（40 行）准确率 ≥95%", async () => {
+  const { dir, runtime } = await project();
+  const rows = [["TC", "Modules", "Section", "Test Case", "Test Step", "Expected Result"]];
+  for (let i = 0; i < 40; i += 1) {
+    rows.push([`TC_${i}`, "M", "Sec", `case-${i}`, `1.点击【动作${i % 10}】`, "1.继续"]);
+  }
+  const excel = await writeExcel(path.join(dir, "labeled.xlsx"), rows);
+  const flows = path.join(dir, "flows-labeled.json");
+  fs.writeFileSync(
+    flows,
+    JSON.stringify({
+      schemaVersion: 3,
+      screens: Array.from({ length: 10 }, (_, i) => ({
+        id: `s${i}`,
+        name: `Page-${i}`,
+        suggestedRoute: `/p${i}`,
+        childNames: [],
+        textHints: [{ text: `动作${i}`, textClass: "runtime-text" }],
+        elements: []
+      })),
+      edges: [],
+      entryScreens: ["s0"],
+      unresolvedDestinations: []
+    })
+  );
+  const result = await designAssistedImport(runtime, { excelPath: excel, flowsPath: flows });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  let correct = 0;
+  for (let i = 0; i < 40; i += 1) {
+    const row = result.report.rows.find((entry) => entry.caseId === `TC_${i}`);
+    if (row?.structural?.matches?.[0]?.id === `s${i % 10}`) correct += 1;
+  }
+  assert.ok(correct / 40 >= 0.95, `matched accuracy ${correct}/40`);
+});

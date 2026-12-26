@@ -604,7 +604,7 @@ async function readJourneyRowMeta(excelPath: string): Promise<Record<number, Jou
           : relatedRaw
               .split(/[\n,，、;；]+/)
               .map((entry) => entry.trim())
-              .filter((entry) => entry !== "" && !/^[A-Z][A-Z0-9]+-\d+$/.test(entry));
+              .filter((entry) => entry !== "");
       meta[rowNumber] = {
         ...(preconditions === "" ? {} : { preconditions }),
         ...(testData === "" ? {} : { testData }),
@@ -615,6 +615,28 @@ async function readJourneyRowMeta(excelPath: string): Promise<Record<number, Jou
     return meta;
   }
   return meta;
+}
+
+function journeyRowScreenOverridesFromPayload(
+  payload: Record<string, unknown>
+): Record<number, string> | undefined {
+  const raw = payload.designOverrides;
+  if (!Array.isArray(raw)) return undefined;
+  const out: Record<number, string> = {};
+  for (const item of raw) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item as { rowNumber?: unknown; screenId?: unknown };
+    if (
+      typeof record.rowNumber === "number" &&
+      Number.isInteger(record.rowNumber) &&
+      record.rowNumber >= 2 &&
+      typeof record.screenId === "string" &&
+      record.screenId.trim() !== ""
+    ) {
+      out[record.rowNumber] = record.screenId.trim();
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function journeyPlanIdFor(report: { source: { excelSha8: string } }, feature: string): string {
@@ -650,12 +672,14 @@ async function previewJourneyAction(
   const feature = typeof payload.feature === "string" ? payload.feature.trim() : "";
   const deepLinks = loadDeepLinks(runtime.configDirAbs);
   const rowMeta = await readJourneyRowMeta(resolved.excelPath);
+  const rowScreenOverrides = journeyRowScreenOverridesFromPayload(payload);
   const built = planJourneyFromReport({
     report: preview.report,
     graph,
     ...(feature === "" ? {} : { feature }),
     id: journeyPlanIdFor(preview.report, feature),
     rowMeta,
+    ...(rowScreenOverrides === undefined ? {} : { rowScreenOverrides }),
     deepLinks
   });
   return json(200, {
@@ -697,6 +721,7 @@ async function confirmJourneyAction(
   const parsedDeepLinks = journeyDeepLinksFromPayload(payload);
   const deepLinks = parsedDeepLinks ?? loadDeepLinks(runtime.configDirAbs);
   const overrides = journeyOverridesFromPayload(payload);
+  const rowScreenOverrides = journeyRowScreenOverridesFromPayload(payload);
   const rowMeta = await readJourneyRowMeta(resolved.excelPath);
   const fresh = planJourneyFromReport({
     report: preview.report,
@@ -704,13 +729,15 @@ async function confirmJourneyAction(
     ...(feature === "" ? {} : { feature }),
     id: providedPlan?.id ?? journeyPlanIdFor(preview.report, feature),
     rowMeta,
+    ...(rowScreenOverrides === undefined ? {} : { rowScreenOverrides }),
     deepLinks,
     ...(overrides === undefined ? {} : { overrides })
   });
   const plan =
     providedPlan !== null &&
     overrides === undefined &&
-    parsedDeepLinks === undefined
+    parsedDeepLinks === undefined &&
+    rowScreenOverrides === undefined
       ? providedPlan
       : fresh.plan;
   if (isStructureStale(plan, currentStructure)) {

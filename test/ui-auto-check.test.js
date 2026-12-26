@@ -535,3 +535,31 @@ test("ui auto-check: native 产物文本作为结构比对来源", async () => {
   );
   assert.equal(ui.status, "passed");
 });
+
+test("ui auto-check: 有损 JPEG 源即使像素差异大也只标 unverified/lossy-source", async () => {
+  const dir = makeTempProject({ config: baseConfig() });
+  writeDesign(dir);
+  const { runtime } = await loadTestRuntime(dir);
+  writeTrace(runtime, "ios-lossy");
+  const ui = await autoCheckUi(
+    runtime,
+    { traceId: "ios-lossy", screens: ["首頁"], deviceSerial: null, maxScreens: 3 },
+    {
+      designDeviceDiff: async () => ({
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              ok: true,
+              summary: { regions: 1, bySeverity: { blocker: 1 } },
+              unit: { device: { sourceFormat: "jpeg", lossless: false } },
+              saved: { dir: "/tmp/ui-lossy" }
+            })
+          }
+        ]
+      })
+    }
+  );
+  assert.equal(ui.status, "unverified");
+  assert.equal(ui.reason, "lossy-source");
+});
