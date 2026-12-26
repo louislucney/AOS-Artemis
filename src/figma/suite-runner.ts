@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { loadApiErrorCatalog, type ApiErrorObservation } from "../artemis/api-errors.js";
-import { type FailureClassification } from "../artemis/failure-taxonomy.js";
+import { type CrashSignal, type FailureClassification } from "../artemis/failure-taxonomy.js";
 import {
   blockedPageProbeEnabled,
   createAndroidBlockedPageProbe,
@@ -38,6 +38,13 @@ import {
   type UiVerification
 } from "../ui/verification.js";
 import { executeCase } from "./case-runner.js";
+import { crashesForTrace } from "../crash/query.js";
+import { classifyProcessLoss, listTransitionCrashes } from "./journey-crash.js";
+import type {
+  JourneyPlan,
+  JourneyTransitionStep,
+  JourneyWalkStep
+} from "./journey.js";
 import type { StructuredDevice } from "../structured/device.js";
 import { designFlowsPath } from "./design-source.js";
 import { designDir, loadDesignFlowGraph, loadGeneratedCases, type GeneratedCase } from "./design-store.js";
@@ -100,10 +107,41 @@ export function suiteResetFor(serial: string | null): SuiteResetFn {
   return resetApp as unknown as SuiteResetFn;
 }
 
+export interface SuiteJourneyResult {
+  journeyId: string;
+  index: number;
+  enteredFrom: "start" | "stay" | "deep-link" | "walk" | "reset";
+  transitionSteps: number;
+  resetReason: string | null;
+  fallbackReason: string | null;
+  suspectedStateDependency?: boolean;
+  independentRerun?: { status: "passed" | "failed"; traceId: string | null };
+  continuation?: { status: string; traceId: string | null };
+  caseCrashes?: CrashSignal[];
+  transitionCrashes?: CrashSignal[];
+  processLoss?: "app-crash" | "process-killed" | "process-vanished-no-log";
+}
+
+export interface SuiteJourneySummary {
+  id: string;
+  feature: string;
+  launches: number;
+  stay: number;
+  deepLink: number;
+  walk: number;
+  reset: number;
+  fallbackResets: number;
+  suspectedStateDependencies: number;
+  caseCrashes: number;
+  transitionCrashes: number;
+  blockedByBootCrashLoop: string[];
+}
+
 export interface SuiteCaseResult {
   caseId: string;
   name: string;
   status: "passed" | "failed" | "timeout" | "submit-error";
+  journey?: SuiteJourneyResult;
   traceId: string | null;
   error: string | null;
   testSummary: TaskStatus["testSummary"];
@@ -199,6 +237,8 @@ export interface SuiteRunReport {
   isolation?: SuiteIsolationSummary;
   /** 阻塞页度量（命中/恢复/阻塞失败）；无阻塞证据时省略。 */
   blockedMetrics?: SuiteBlockedMetrics;
+  /** 连续旅程摘要；无 journey 时省略。 */
+  journey?: SuiteJourneySummary;
   preflight: PreflightReport | null;
   apiErrorCatalog: { file: string; rules: number; errors: string[] } | null;
   cases: SuiteCaseResult[];
@@ -272,6 +312,15 @@ export interface SuiteRunOptions {
   pollIntervalMs?: number;
   pollTimeoutMs?: number;
   scanTraceCrashes?: (input: { traceId: string; caseId: string }) => Promise<void>;
+  journey?: JourneyPlan | null;
+  observeJourneyScreen?: (input: {
+    previousTraceId: string | null;
+  }) => Promise<string | null> | string | null;
+  openJourneyUrl?: (url: string) => Promise<{ ok: boolean; error?: string }>;
+  executeJourneyWalk?: (
+    steps: JourneyWalkStep[]
+  ) => Promise<{ ok: boolean; error?: string }>;
+  executeCaseImpl?: typeof executeCase;
   reset?: SuiteResetFn;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
@@ -883,10 +932,17 @@ export async function runGeneratedTests(
   let submitted = 0;
   let firstSubmitError: string | null = null;
   let isolation: SuiteIsolationSummary | null = null;
+  const journey = options.journey ?? null;
+  const runCase = options.executeCaseImpl ?? executeCase;
+  let degraded = false;
+  let consecutiveBootCrashes = 0;
+  const blockedByBootCrashLoop: string[] = [];
+  let bootCrashLoopTripped = false;
 
   for (const [index, testCase] of cases.entries()) {
     if (options.shouldAbort?.() === true) break;
     if (isolation !== null) break;
+    if (bootCrashLoopTripped) break;
     const quarantined = options.quarantinedCaseIds?.has(testCase.id) === true;
     await options.onCaseEvent?.({
       phase: "start",
@@ -896,7 +952,152 @@ export async function runGeneratedTests(
       index: index + 1,
       total: cases.length
     });
-    const outcome = await executeCase(testCase, {
+
+    const jIndex =
+      journey === null
+        ? -1
+        : journey.cases.findIndex((entry) => entry.caseRef === testCase.id);
+    const journeyActive = journey !== null && jIndex >= 0;
+    const planCase = journeyActive ? journey!.cases[jIndex]! : null;
+    const transition = journeyActive ? (journey!.transitions[jIndex] ?? null) : null;
+    let enteredFrom: SuiteJourneyResult["enteredFrom"] = "reset";
+    let skipReset = false;
+    let resetReason: string | null = null;
+    let fallbackReason: string | null = null;
+    let transitionWindow: { startMs: number; endMs: number } | null = null;
+    if (journeyActive) {
+      const observe = async (): Promise<string | null> => {
+        if (options.observeJourneyScreen === undefined) return null;
+        try {
+          return await options.observeJourneyScreen({
+            previousTraceId: results.at(-1)?.traceId ?? null
+          });
+        } catch {
+          return null;
+        }
+      };
+      if (jIndex === 0) {
+        enteredFrom = "start";
+        resetReason = transition?.reason ?? "initial-launch";
+      } else if (degraded) {
+        enteredFrom = "reset";
+        resetReason = "degraded-after-unplanned-reset";
+      } else if (transition === null) {
+        enteredFrom = "reset";
+        resetReason = "missing-transition";
+      } else if (transition.kind === "reset") {
+        enteredFrom = "reset";
+        resetReason = transition.reason;
+      } else if (transition.kind === "stay") {
+        const windowStart = now();
+        const observed = await observe();
+        transitionWindow = { startMs: windowStart, endMs: now() };
+        if (observed !== null && transition.toScreenId !== null && observed === transition.toScreenId) {
+          enteredFrom = "stay";
+          skipReset = true;
+        } else {
+          enteredFrom = "reset";
+          resetReason = "screen-drift";
+          fallbackReason = observed === null ? "screen-unrecognized" : "screen-mismatch";
+          degraded = true;
+        }
+      } else if (transition.kind === "deep-link") {
+        const urlStep = transition.steps.find(
+          (step): step is Extract<JourneyTransitionStep, { action: "openUrl" }> =>
+            step.action === "openUrl"
+        );
+        const windowStart = now();
+        if (urlStep === undefined || options.openJourneyUrl === undefined) {
+          enteredFrom = "reset";
+          resetReason = "deep-link-failed";
+          fallbackReason = "open-url-unavailable";
+          degraded = true;
+        } else {
+          let opened: { ok: boolean; error?: string };
+          try {
+            opened = await options.openJourneyUrl(urlStep.url);
+          } catch (error) {
+            opened = { ok: false, error: errorMessage(error) };
+          }
+          transitionWindow = { startMs: windowStart, endMs: now() };
+          if (!opened.ok) {
+            enteredFrom = "reset";
+            resetReason = "deep-link-failed";
+            fallbackReason = opened.error ?? null;
+            degraded = true;
+          } else {
+            const observed = await observe();
+            if (
+              observed !== null &&
+              transition.toScreenId !== null &&
+              observed === transition.toScreenId
+            ) {
+              enteredFrom = "deep-link";
+              skipReset = true;
+            } else {
+              enteredFrom = "reset";
+              resetReason = "deep-link-unverified";
+              fallbackReason = observed === null ? "screen-unrecognized" : "screen-mismatch";
+              degraded = true;
+            }
+          }
+        }
+      } else if (transition.kind === "walk") {
+        const windowStart = now();
+        if (planCase?.engine !== "native") {
+          enteredFrom = "reset";
+          resetReason = "walk-unsupported";
+          degraded = true;
+        } else if (options.executeJourneyWalk === undefined) {
+          enteredFrom = "reset";
+          resetReason = "walk-failed";
+          fallbackReason = "walk-executor-unavailable";
+          degraded = true;
+        } else {
+          const walkSteps = transition.steps.flatMap((step): JourneyWalkStep[] => {
+            if (step.action === "openUrl") return [];
+            return [
+              {
+                action: step.action,
+                ...(step.edgeId === undefined ? {} : { edgeId: step.edgeId }),
+                ...(step.targetText === undefined ? {} : { targetText: step.targetText }),
+                ...(step.toScreenId === undefined ? {} : { toScreenId: step.toScreenId })
+              }
+            ];
+          });
+          let walked: { ok: boolean; error?: string };
+          try {
+            walked = await options.executeJourneyWalk(walkSteps);
+          } catch (error) {
+            walked = { ok: false, error: errorMessage(error) };
+          }
+          transitionWindow = { startMs: windowStart, endMs: now() };
+          if (!walked.ok) {
+            enteredFrom = "reset";
+            resetReason = "walk-failed";
+            fallbackReason = walked.error ?? null;
+            degraded = true;
+          } else {
+            const observed = await observe();
+            if (
+              observed !== null &&
+              transition.toScreenId !== null &&
+              observed === transition.toScreenId
+            ) {
+              enteredFrom = "walk";
+              skipReset = true;
+            } else {
+              enteredFrom = "reset";
+              resetReason = "walk-unverified";
+              fallbackReason = observed === null ? "screen-unrecognized" : "screen-mismatch";
+              degraded = true;
+            }
+          }
+        }
+      }
+    }
+
+    const caseContext = {
       runtime,
       model: options.model ?? null,
       deviceSerial: options.deviceSerial ?? null,
@@ -928,8 +1129,98 @@ export async function runGeneratedTests(
         : { structuredDevice: options.structuredDevice }),
       ...(options.scanTraceCrashes === undefined
         ? {}
-        : { scanTraceCrashes: options.scanTraceCrashes })
-    });
+        : { scanTraceCrashes: options.scanTraceCrashes }),
+      ...(journeyActive ? { skipReset } : {})
+    };
+
+    let outcome = await runCase(testCase, caseContext);
+    let independentRerun: SuiteJourneyResult["independentRerun"];
+    let suspectedStateDependency = false;
+    let continuation: SuiteJourneyResult["continuation"];
+    if (
+      journeyActive &&
+      (enteredFrom === "stay" || enteredFrom === "deep-link" || enteredFrom === "walk") &&
+      outcome.result.status !== "passed"
+    ) {
+      continuation = {
+        status: outcome.result.status,
+        traceId: outcome.result.traceId ?? null
+      };
+      let rerunOutcome: typeof outcome;
+      try {
+        rerunOutcome = await runCase(testCase, { ...caseContext, skipReset: false });
+      } catch (error) {
+        const message = errorMessage(error);
+        rerunOutcome = {
+          result: {
+            ...outcome.result,
+            status: "submit-error",
+            error: message,
+            traceId: null
+          },
+          submitted: false,
+          submitError: message,
+          terminal: true
+        };
+      }
+      const rerunPassed = rerunOutcome.result.status === "passed";
+      independentRerun = {
+        status: rerunPassed ? "passed" : "failed",
+        traceId: rerunOutcome.result.traceId ?? null
+      };
+      suspectedStateDependency = rerunPassed;
+      outcome = rerunOutcome;
+    }
+
+    if (journeyActive && journey !== null && planCase !== null) {
+      const traceId = outcome.result.traceId ?? null;
+      const caseCrashes = traceId === null ? [] : crashesForTrace(runtime, traceId);
+      const foregroundLost = outcome.result.stalled?.kind === "foreground-lost";
+      const processLoss = classifyProcessLoss({
+        crashSignals: caseCrashes,
+        foregroundLost
+      });
+      const transitionCrashes =
+        transitionWindow === null
+          ? []
+          : listTransitionCrashes(runtime, {
+              deviceSerial: options.deviceSerial ?? null,
+              startMs: transitionWindow.startMs,
+              endMs: transitionWindow.endMs
+            });
+      const journeyResult: SuiteJourneyResult = {
+        journeyId: journey.id,
+        index: jIndex,
+        enteredFrom,
+        transitionSteps: transition?.steps.length ?? 0,
+        resetReason,
+        fallbackReason,
+        ...(suspectedStateDependency ? { suspectedStateDependency: true } : {}),
+        ...(independentRerun === undefined ? {} : { independentRerun }),
+        ...(continuation === undefined ? {} : { continuation }),
+        ...(caseCrashes.length > 0 ? { caseCrashes } : {}),
+        ...(transitionCrashes.length > 0 ? { transitionCrashes } : {}),
+        ...(processLoss === null ? {} : { processLoss })
+      };
+      outcome.result.journey = journeyResult;
+      if (
+        (enteredFrom === "reset" || enteredFrom === "start") &&
+        outcome.result.status !== "passed" &&
+        caseCrashes.length > 0 &&
+        (outcome.result.assertionFailures?.hard ?? 0) === 0 &&
+        (outcome.result.assertionFailures?.soft ?? 0) === 0 &&
+        (transition?.steps.length ?? 0) === 0
+      ) {
+        consecutiveBootCrashes += 1;
+      } else {
+        consecutiveBootCrashes = 0;
+      }
+      if (consecutiveBootCrashes >= 3 && index + 1 < cases.length) {
+        blockedByBootCrashLoop.push(...cases.slice(index + 1).map((entry) => entry.id));
+        bootCrashLoopTripped = true;
+      }
+    }
+
     if (outcome.submitted) submitted += 1;
     if (outcome.submitError && !firstSubmitError) firstSubmitError = outcome.submitError;
     await options.onCaseEvent?.({
@@ -1001,8 +1292,56 @@ export async function runGeneratedTests(
       const at = new Date(now()).toISOString();
       await ingestTraceObservations(runtime, testCase, outcome.result.traceId, at);
     }
+    if (bootCrashLoopTripped) break;
     if (options.stopOnFailure && outcome.result.status !== "passed") break;
   }
+
+  const journeySummary =
+    journey === null
+      ? undefined
+      : (() => {
+          const summary: SuiteJourneySummary = {
+            id: journey.id,
+            feature: journey.feature,
+            launches: 0,
+            stay: 0,
+            deepLink: 0,
+            walk: 0,
+            reset: 0,
+            fallbackResets: 0,
+            suspectedStateDependencies: 0,
+            caseCrashes: 0,
+            transitionCrashes: 0,
+            blockedByBootCrashLoop: [...blockedByBootCrashLoop]
+          };
+          const fallbackReasons = new Set([
+            "screen-drift",
+            "deep-link-failed",
+            "deep-link-unverified",
+            "walk-failed",
+            "walk-unverified"
+          ]);
+          for (const entry of results) {
+            const value = entry.journey;
+            if (value === undefined) continue;
+            if (value.enteredFrom === "start" || value.enteredFrom === "reset") {
+              summary.launches += 1;
+            }
+            if (value.enteredFrom === "stay") summary.stay += 1;
+            else if (value.enteredFrom === "deep-link") summary.deepLink += 1;
+            else if (value.enteredFrom === "walk") summary.walk += 1;
+            else if (value.enteredFrom === "reset") summary.reset += 1;
+            if (value.resetReason !== null && fallbackReasons.has(value.resetReason)) {
+              summary.fallbackResets += 1;
+            }
+            if (value.suspectedStateDependency === true) {
+              summary.suspectedStateDependencies += 1;
+            }
+            summary.caseCrashes += value.caseCrashes?.length ?? 0;
+            summary.transitionCrashes += value.transitionCrashes?.length ?? 0;
+          }
+          return summary;
+        })();
 
   const passed = results.filter((entry) => entry.status === "passed").length;
   const failed = results.length - passed;
@@ -1027,6 +1366,7 @@ export async function runGeneratedTests(
     ...(uiCoverage === null ? {} : { uiCoverage }),
     ...(isolation === null ? {} : { isolation }),
     ...(blockedMetrics === null ? {} : { blockedMetrics }),
+    ...(journeySummary === undefined ? {} : { journey: journeySummary }),
     preflight,
     apiErrorCatalog: apiCatalog
       ? { file: apiCatalog.file, rules: apiCatalog.rules.size, errors: apiCatalog.errors }

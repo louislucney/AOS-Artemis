@@ -235,6 +235,8 @@ export interface CaseRunContext {
   regressionTaskId?: string | null;
   /** 任务级复位策略；缺省按项目 env / RESET_URL 推导。 */
   resetPolicy?: ResetPolicy | null;
+  /** 连续旅程续跑（stay/deep-link/walk）时跳过本用例前的复位。 */
+  skipReset?: boolean;
   quarantined: boolean;
   failOnApiErrors: boolean;
   apiCatalog: ApiCatalog;
@@ -1073,7 +1075,7 @@ async function executeCaseInner(
 ): Promise<CaseRunOutcome> {
   const { runtime, sleep, now } = context;
   let reset: AppResetOutcome | null = null;
-  if (context.lockedAppPackage) {
+  if (context.skipReset !== true && context.lockedAppPackage) {
     try {
       reset = await context.resetFn(
         { packageName: context.lockedAppPackage, serial: context.deviceSerial },
