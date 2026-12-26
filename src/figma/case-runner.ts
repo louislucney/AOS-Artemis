@@ -275,7 +275,7 @@ async function scanCaseCrashes(
   try {
     if (context.scanTraceCrashes !== undefined) {
       await context.scanTraceCrashes({ traceId, caseId });
-    } else {
+    } else if (typeof context.runtime.scanTraceForCrashes === "function") {
       await context.runtime.scanTraceForCrashes({ traceId, force: true });
     }
   } catch (error) {

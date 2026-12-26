@@ -63,6 +63,10 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
+export function buildAndroidViewIntentArgs(url: string): string[] {
+  return ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", url];
+}
+
 export function createAdbAndroidDevice(
   serial: string,
   options: AndroidDeviceOptions = {}
@@ -178,8 +182,10 @@ export function createAdbAndroidDevice(
         return false;
       }
     },
-    async openUrl() {
-      /* deterministic runner does not open URLs */
+    async openUrl(url) {
+      const target = url.trim();
+      if (target === "") throw new Error("openUrl 需要非空 URL");
+      await shell(buildAndroidViewIntentArgs(target).slice(1));
     },
     async screenshot() {
       const result = await execBuffer(adb, ["-s", serial, "exec-out", "screencap", "-p"], {
