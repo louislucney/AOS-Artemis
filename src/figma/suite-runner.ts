@@ -159,7 +159,7 @@ export interface SuiteIsolationSummary {
   skippedCaseIds: string[];
 }
 
-/** 阻塞页度量：命中率、自动恢复成功率与阻塞导致的失败占比；无阻塞证据时省略。 */
+/** 阻塞页度量：命中率、恢复点击及验证结果与阻塞导致的失败占比；无阻塞证据时省略。 */
 export interface SuiteBlockedMetrics {
   /** 执行用例数（命中率/失败占比分母）。 */
   executed: number;
@@ -171,8 +171,12 @@ export interface SuiteBlockedMetrics {
   blockedFailures: number;
   /** 自动恢复尝试次数。 */
   recoveryAttempts: number;
-  /** 自动恢复成功次数（tap 已执行）。 */
+  /** 保留旧含义：tap 执行成功次数，不代表阻塞已清除。 */
   recoverySucceeded: number;
+  /** 成功点击的验证结果计数；仅旧持久化清单可缺失。 */
+  recoveryConfirmed?: number;
+  recoveryBlocked?: number;
+  recoveryUnverified?: number;
 }
 
 export interface SuiteRunReport {
@@ -267,6 +271,7 @@ export interface SuiteRunOptions {
   structuredDevice?: StructuredDevice;
   pollIntervalMs?: number;
   pollTimeoutMs?: number;
+  scanTraceCrashes?: (input: { traceId: string; caseId: string }) => Promise<void>;
   reset?: SuiteResetFn;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
@@ -334,6 +339,9 @@ export function summarizeBlockedMetrics(
   let blockedFailures = 0;
   let recoveryAttempts = 0;
   let recoverySucceeded = 0;
+  let recoveryConfirmed = 0;
+  let recoveryBlocked = 0;
+  let recoveryUnverified = 0;
   for (const entry of cases) {
     const blocked = hasBlockedEvidence(entry);
     if (blocked) blockedCases += 1;
@@ -344,7 +352,11 @@ export function summarizeBlockedMetrics(
     if (Array.isArray(entry.blockedPageRecoveries)) {
       for (const recovery of entry.blockedPageRecoveries) {
         recoveryAttempts += 1;
-        if (recovery.ok) recoverySucceeded += 1;
+        if (recovery.ok !== true) continue;
+        recoverySucceeded += 1;
+        if (recovery.verification === "confirmed") recoveryConfirmed += 1;
+        else if (recovery.verification === "blocked") recoveryBlocked += 1;
+        else recoveryUnverified += 1;
       }
     }
   }
@@ -355,7 +367,10 @@ export function summarizeBlockedMetrics(
     failed,
     blockedFailures,
     recoveryAttempts,
-    recoverySucceeded
+    recoverySucceeded,
+    recoveryConfirmed,
+    recoveryBlocked,
+    recoveryUnverified
   };
 }
 
@@ -910,7 +925,10 @@ export async function runGeneratedTests(
       ...(options.session === undefined ? {} : { session: options.session }),
       ...(options.structuredDevice === undefined
         ? {}
-        : { structuredDevice: options.structuredDevice })
+        : { structuredDevice: options.structuredDevice }),
+      ...(options.scanTraceCrashes === undefined
+        ? {}
+        : { scanTraceCrashes: options.scanTraceCrashes })
     });
     if (outcome.submitted) submitted += 1;
     if (outcome.submitError && !firstSubmitError) firstSubmitError = outcome.submitError;

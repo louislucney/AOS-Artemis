@@ -264,6 +264,23 @@ export interface CaseRunContext {
     windowEndMs: number | null;
   }) => Promise<LogcatWindowResult>;
   collectIosLogs: (request: IosLogWindowRequest) => Promise<LogcatWindowResult>;
+  scanTraceCrashes?: (input: { traceId: string; caseId: string }) => Promise<void>;
+}
+
+async function scanCaseCrashes(
+  context: CaseRunContext,
+  traceId: string,
+  caseId: string
+): Promise<void> {
+  try {
+    if (context.scanTraceCrashes !== undefined) {
+      await context.scanTraceCrashes({ traceId, caseId });
+    } else {
+      await context.runtime.scanTraceForCrashes({ traceId, force: true });
+    }
+  } catch (error) {
+    logWarn(`按用例 Crash 扫描失败（${caseId} / ${traceId}）: ${errorMessage(error)}`);
+  }
 }
 
 export interface CaseRunOutcome {
@@ -641,6 +658,14 @@ function nativeFailure(
 ): FailureClassification {
   const label = platform === "ios" ? "iOS" : "Android";
   const error = result.error ?? `native-${platform}-failed`;
+  if (result.status === "unverified") {
+    return {
+      domain: "environment",
+      confidence: "medium",
+      reason: `${label} 最低校验不可用，结果未验证：${error}`,
+      evidence: [error]
+    };
+  }
   if (
     result.status === "error" &&
     /(idb|adb|appium|wda|device|timeout|socket|connect|simulator|offline|unauthorized)/i.test(
@@ -889,10 +914,12 @@ async function executeNativeCase(
     message: `engine=${engine}`,
     test_summary: {
       task_status: passed ? "completed" : "failed",
-      passed: passed ? passedSteps : 0,
-      failed: passed ? 0 : Math.max(1, failedSteps.length),
+      passed: passedSteps,
+      failed: passed || run.status === "unverified" ? 0 : Math.max(1, failedSteps.length),
       inconclusive: inconclusiveSteps,
-      unchecked: 0,
+      unchecked:
+        run.steps.filter((step) => step.status === "unverified").length +
+        Math.max(0, testCase.actions.length - run.steps.length),
       synthesized: false,
       failed_items: failedSteps.map((step) => ({
         item_text: step.error ?? `step ${step.index}`,
@@ -932,9 +959,10 @@ async function executeNativeCase(
     ? run.softFailures > 0
       ? "passed-with-warnings"
       : "passed"
-    : run.status === "error"
+    : run.status === "error" || run.status === "unverified"
       ? "unverified"
       : "failed";
+  await scanCaseCrashes(context, traceId, testCase.id);
   const result: SuiteCaseResult = {
     caseId: testCase.id,
     name: testCase.name,
@@ -1268,7 +1296,10 @@ async function executeCaseInner(
         recoveryAttempted = true;
         recoveries = [...recoveries, probed.recovery];
         if (probed.recovery.ok) {
-          log(`阻塞页自动恢复：点击「${probed.recovery.targetText}」（${probed.recovery.ruleId}）`);
+          const verification = probed.recovery.verification === "confirmed"
+            ? "已确认清除已知阻塞"
+            : probed.recovery.verification === "blocked" ? "仍有阻塞" : "恢复未验证";
+          log(`阻塞页恢复点击已执行：「${probed.recovery.targetText}」（${probed.recovery.ruleId}）· ${verification}`);
         } else {
           logWarn(
             `阻塞页自动恢复失败：${probed.recovery.ruleId} · ${probed.recovery.error ?? "unknown"}`
@@ -1539,6 +1570,9 @@ async function executeCaseInner(
     }
   }
 
+  if (typeof traceId === "string" && traceId !== "") {
+    await scanCaseCrashes(context, traceId, testCase.id);
+  }
   const unhandledApiErrors = apiErrors.filter((entry) => entry.handled === false);
   let caseStatus: SuiteCaseResult["status"] = !terminal
     ? "timeout"
