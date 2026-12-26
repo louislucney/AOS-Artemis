@@ -448,3 +448,180 @@ test("design_assisted_import: save:false 不落盘；缺设计索引显式失败
   assert.equal(missing.ok, false);
   assert.match(missing.error, /设计屏索引不存在/);
 });
+
+test("design_assisted_import: 无 Wireframe 行按步骤动作与流转边做结构候选", async () => {
+  const { dir, runtime } = await project();
+  const excel = await writeExcel(path.join(dir, "struct.xlsx"), [
+    ["TC", "Modules", "Section", "Test Case", "Test Step", "Expected Result"],
+    ["TC_11", "Checkout", "Order", "提交订单", "1.点击【下一步】", "1.继续"]
+  ]);
+  const flows = path.join(dir, "flows.json");
+  fs.writeFileSync(
+    flows,
+    JSON.stringify({
+      schemaVersion: 3,
+      screens: [
+        {
+          id: "s1",
+          name: "0.1_Welcome",
+          suggestedRoute: "/w",
+          childNames: [],
+          textHints: [{ text: "Welcome", textClass: "runtime-text" }],
+          elements: []
+        },
+        {
+          id: "s2",
+          name: "0.2_Order",
+          suggestedRoute: "/order",
+          childNames: [],
+          textHints: [{ text: "Order", textClass: "runtime-text" }],
+          elements: []
+        }
+      ],
+      edges: [
+        {
+          from: { id: "s1", name: "0.1_Welcome" },
+          to: { id: "s2", name: "0.2_Order" },
+          element: { id: "n1", name: "下一步", type: "INSTANCE" },
+          textHints: [],
+          trigger: "ON_CLICK",
+          actionType: "navigate",
+          provenance: "explicit",
+          confidence: "high"
+        }
+      ],
+      entryScreens: ["s1"],
+      unresolvedDestinations: []
+    })
+  );
+  const result = await designAssistedImport(runtime, { excelPath: excel, flowsPath: flows });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const row = result.report.rows.find((entry) => entry.caseId === "TC_11");
+  assert.equal(row.status, "review");
+  assert.ok(row.structural.matches.some((match) => match.id === "s2"));
+});
+
+test("design_assisted_import: 结构候选多屏同分不猜屏", async () => {
+  const { dir, runtime } = await project();
+  const excel = await writeExcel(path.join(dir, "struct-amb.xlsx"), [
+    ["TC", "Modules", "Section", "Test Case", "Test Step", "Expected Result"],
+    ["TC_12", "Checkout", "Order", "提交订单", "1.点击【下一步】", "1.继续"]
+  ]);
+  const flows = path.join(dir, "flows-amb.json");
+  fs.writeFileSync(
+    flows,
+    JSON.stringify({
+      schemaVersion: 3,
+      screens: [
+        {
+          id: "s1",
+          name: "0.1_A",
+          suggestedRoute: "/a",
+          childNames: [],
+          textHints: [{ text: "Alpha", textClass: "runtime-text" }],
+          elements: []
+        },
+        {
+          id: "s2",
+          name: "0.2_B",
+          suggestedRoute: "/b",
+          childNames: [],
+          textHints: [{ text: "Beta", textClass: "runtime-text" }],
+          elements: []
+        }
+      ],
+      edges: [
+        {
+          from: { id: "s1", name: "0.1_A" },
+          to: { id: "s2", name: "0.2_B" },
+          element: { id: "n1", name: "下一步", type: "BUTTON" },
+          textHints: [],
+          trigger: "ON_CLICK",
+          actionType: "navigate",
+          provenance: "explicit",
+          confidence: "high"
+        },
+        {
+          from: { id: "s2", name: "0.2_B" },
+          to: { id: "s1", name: "0.1_A" },
+          element: { id: "n2", name: "下一步", type: "BUTTON" },
+          textHints: [],
+          trigger: "ON_CLICK",
+          actionType: "navigate",
+          provenance: "explicit",
+          confidence: "high"
+        }
+      ],
+      entryScreens: ["s1"],
+      unresolvedDestinations: []
+    })
+  );
+  const result = await designAssistedImport(runtime, { excelPath: excel, flowsPath: flows });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const row = result.report.rows.find((entry) => entry.caseId === "TC_12");
+  assert.equal(row.status, "review");
+  assert.equal(row.screens.length, 0);
+  assert.ok(row.structural.matches.length >= 2);
+});
+
+test("design_assisted_import: 显式 Wireframe 屏与步骤动作冲突记 warning 不改步骤", async () => {
+  const { dir, runtime } = await project();
+  const excel = await writeExcel(path.join(dir, "conflict.xlsx"), [
+    ["TC", "Modules", "Section", "Test Case", "Test Step", "Expected Result", "Wireframe"],
+    ["TC_13", "Checkout", "Order", "提交订单", "1.点击【不存在的按钮】", "1.看到【确认】", "0.2_Order"]
+  ]);
+  const flows = path.join(dir, "flows-conflict.json");
+  fs.writeFileSync(
+    flows,
+    JSON.stringify({
+      schemaVersion: 3,
+      screens: [
+        {
+          id: "s2",
+          name: "0.2_Order",
+          suggestedRoute: "/order",
+          childNames: [],
+          textHints: [{ text: "确认", textClass: "runtime-text" }],
+          elements: []
+        }
+      ],
+      edges: [],
+      entryScreens: ["s2"],
+      unresolvedDestinations: []
+    })
+  );
+  const result = await designAssistedImport(runtime, { excelPath: excel, flowsPath: flows });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.ok(result.report.warnings.some((warning) => warning.includes("design-step-conflict")));
+});
+
+test("design_assisted_import: LLM 映射永不成为 matched", async () => {
+  const { dir, runtime } = await project();
+  const excel = await writeExcel(path.join(dir, "llm.xlsx"), [
+    ["TC", "Modules", "Section", "Test Case", "Test Step", "Expected Result", "Wireframe"],
+    ["TC_14", "Home", "Home", "Home", "1.Open home", "1.See home", "Homepage"]
+  ]);
+  const index = path.join(dir, "screen-index.json");
+  fs.writeFileSync(
+    index,
+    JSON.stringify({
+      screens: [
+        { id: "s2", name: "Homepage", textHints: ["Home"], elements: [] },
+        { id: "s3", name: "Homepage", textHints: ["Home"], elements: [] }
+      ]
+    })
+  );
+  const result = await designAssistedImport(runtime, {
+    excelPath: excel,
+    screenIndexPath: index,
+    threshold: 0.5,
+    llmMapping: "auto",
+    chat: async () =>
+      JSON.stringify([{ screen: "Homepage", screenId: "s2", confidence: 0.99, reason: "same" }])
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const row = result.report.rows.find((entry) => entry.caseId === "TC_14");
+  assert.notEqual(row.status, "matched");
+  assert.equal(row.screens[0].matchedBy, "llm");
+  assert.equal(row.screens[0].status, "near");
+});

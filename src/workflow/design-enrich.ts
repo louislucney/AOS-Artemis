@@ -76,6 +76,7 @@ export interface DesignScreenIndexEntry {
   name: string;
   textHints: string[];
   elements: string[];
+  edgeTargets?: string[];
 }
 
 export interface DesignMappingCandidate {
@@ -89,7 +90,7 @@ export interface DesignMappingMatch {
   status: "exact" | "near" | "ambiguous" | "unmapped";
   design: { id: string; name: string } | null;
   candidates: DesignMappingCandidate[];
-  matchedBy?: "exact" | "near" | "human" | "llm";
+  matchedBy?: "exact" | "near" | "human" | "llm" | "structure";
 }
 
 export interface DesignNeedsInfo {
@@ -465,7 +466,7 @@ function textOfElement(value: unknown): string {
 
 export function parseScreenIndex(raw: unknown): DesignScreenIndexEntry[] {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return [];
-  const record = raw as { screens?: unknown; nodes?: unknown };
+  const record = raw as { screens?: unknown; nodes?: unknown; edges?: unknown };
   const isNodes = Array.isArray(record.nodes);
   const list: unknown[] = isNodes
     ? (record.nodes as unknown[])
@@ -494,6 +495,47 @@ export function parseScreenIndex(raw: unknown): DesignScreenIndexEntry[] {
       ? screen.elements.map(textOfElement).filter((entry) => entry !== "")
       : [];
     screens.push({ id, name, textHints, elements });
+  }
+  if (Array.isArray(record.edges) && screens.length > 0) {
+    const byId = new Map(screens.map((screen) => [screen.id, screen]));
+    for (const item of record.edges) {
+      if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+      const edge = item as {
+        to?: unknown;
+        element?: unknown;
+        trigger?: unknown;
+        textHints?: unknown;
+      };
+      const to = edge.to;
+      const toId =
+        to !== null && typeof to === "object" && !Array.isArray(to)
+          ? (to as { id?: unknown }).id
+          : undefined;
+      if (typeof toId !== "string") continue;
+      const screen = byId.get(toId.trim());
+      if (screen === undefined) continue;
+      const terms: string[] = [];
+      const element = edge.element;
+      if (element !== null && typeof element === "object" && !Array.isArray(element)) {
+        const name = (element as { name?: unknown }).name;
+        if (typeof name === "string" && name.trim() !== "") terms.push(name.trim());
+      }
+      if (typeof edge.trigger === "string" && edge.trigger.trim() !== "") {
+        terms.push(edge.trigger.trim());
+      }
+      if (Array.isArray(edge.textHints)) {
+        for (const hint of edge.textHints) {
+          const text = textOfHint(hint);
+          if (text !== "") terms.push(text);
+        }
+      }
+      if (terms.length === 0) continue;
+      const existing = screen.edgeTargets ?? [];
+      for (const term of terms) {
+        if (!existing.includes(term)) existing.push(term);
+      }
+      screen.edgeTargets = existing;
+    }
   }
   return screens;
 }
@@ -597,6 +639,76 @@ export function matchScreen(
     };
   }
   return { screen: name, status: "unmapped", design: null, candidates: scored };
+}
+
+const STEP_TARGET_VERB_RE =
+  /(?:点击|选择|输入|勾选|验证|看到|进入|tap|click|select|enter|verify|see)\s*([^\s，。,.；;:：!?！？、【】『』「」"“”\n]{1,40})/gi;
+const STEP_TARGET_BRACKET_RE =
+  /【([^】\n]{1,40})】|『([^』\n]{1,40})』|「([^」\n]{1,40})」|"([^"\n]{1,40})"|“([^”\n]{1,40})”/g;
+
+export function extractStepTargets(text: string): string[] {
+  const found = new Set<string>();
+  const add = (raw: string): void => {
+    const normalized = normalizeName(raw);
+    if (normalized.length < 1 || normalized.length > 40) return;
+    found.add(normalized);
+  };
+  for (const match of text.matchAll(STEP_TARGET_BRACKET_RE)) {
+    const raw = match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5] ?? "";
+    add(raw);
+  }
+  for (const match of text.matchAll(STEP_TARGET_VERB_RE)) {
+    add(match[1] ?? "");
+  }
+  return [...found];
+}
+
+export function matchStructuralRow(
+  input: { name: string; steps: string; expected: string },
+  screens: DesignScreenIndexEntry[],
+  threshold: number,
+  maxCandidates: number
+): DesignMappingMatch {
+  const combined = `${input.name} ${input.steps} ${input.expected}`;
+  const targets = extractStepTargets(combined);
+  if (targets.length === 0) {
+    return matchScreen(combined, screens, threshold, maxCandidates);
+  }
+  const allScored = screens
+    .map((screen) => {
+      const values = [
+        screen.name,
+        ...screen.textHints,
+        ...screen.elements,
+        ...(screen.edgeTargets ?? [])
+      ].map(normalizeName);
+      let score = 0;
+      for (const target of targets) {
+        const wanted = normalizeName(target);
+        for (const value of values) {
+          score = Math.max(score, scoreName(wanted, value));
+        }
+      }
+      return { id: screen.id, name: screen.name, score };
+    })
+    .filter((entry) => entry.score >= Math.min(threshold, 0.55))
+    .sort((left, right) => right.score - left.score);
+  const scored = allScored.slice(0, maxCandidates);
+  const top = scored[0];
+  if (top === undefined || top.score < threshold) {
+    return matchScreen(combined, screens, threshold, maxCandidates);
+  }
+  const second = allScored[1];
+  if (second !== undefined && top.score - second.score < 0.1) {
+    return { screen: input.name, status: "ambiguous", design: null, candidates: scored };
+  }
+  return {
+    screen: input.name,
+    status: "near",
+    design: { id: top.id, name: top.name },
+    matchedBy: "structure",
+    candidates: scored
+  };
 }
 
 function parseLlmMappings(raw: string): Array<{
@@ -853,13 +965,39 @@ export async function designAssistedImport(
     });
     const structuralMatch =
       screens.length === 0
-        ? matchScreen(
-            `${name} ${stepsText} ${expectedText}`,
+        ? matchStructuralRow(
+            { name, steps: stepsText, expected: expectedText },
             index.screens,
             threshold,
             maxCandidates
           )
         : null;
+    if (
+      screens.length > 0 &&
+      effectiveMatches.some((match) => match.status === "exact" && match.design !== null)
+    ) {
+      const targets = extractStepTargets(`${stepsText}\n${expectedText}`);
+      if (targets.length > 0) {
+        const matchedScreens = effectiveMatches
+          .filter((match) => match.status === "exact" && match.design !== null)
+          .map((match) => currentById.get(match.design!.id))
+          .filter((screen): screen is DesignScreenIndexEntry => screen !== undefined);
+        const matchedValues = matchedScreens.flatMap((screen) => [
+          screen.name,
+          ...screen.textHints,
+          ...screen.elements,
+          ...(screen.edgeTargets ?? [])
+        ]).map(normalizeName);
+        const missing = targets.filter(
+          (target) => !matchedValues.some((value) => scoreName(target, value) > 0)
+        );
+        if (missing.length > 0) {
+          warnings.push(
+            `第 ${rowNumber} 行（${caseId}）步骤/预期标签未在设计屏中找到匹配（design-step-conflict）：${missing.join("、")}；未改写 Excel 步骤`
+          );
+        }
+      }
+    }
     const structural =
       structuralMatch !== null && structuralMatch.status !== "unmapped"
         ? {
