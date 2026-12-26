@@ -778,6 +778,31 @@ async function captureAndStoreFigmaScreens(
   };
 }
 
+export async function renderFigmaScreenImages(
+  runtime: DesignRuntimeLike,
+  fileKey: string,
+  screenIds: readonly string[],
+  deps: FigmaFlowsDeps = {}
+): Promise<{
+  imagePaths: Map<string, string>;
+  warnings: FlowWarning[];
+  rendered: number;
+  skipped: string[];
+}> {
+  const wanted = [...new Set(screenIds.filter((id) => id.trim() !== ""))];
+  if (wanted.length === 0) {
+    return { imagePaths: new Map(), warnings: [], rendered: 0, skipped: [] };
+  }
+  const screens = wanted.map((id) => ({ id }) as FlowScreen);
+  const result = await captureAndStoreFigmaScreens(runtime, fileKey, screens, deps);
+  return {
+    imagePaths: result.imagePaths,
+    warnings: result.warnings,
+    rendered: result.imagePaths.size,
+    skipped: result.summary.skippedScreens
+  };
+}
+
 /** Figma 交互地图 md（design-screenshots T3）：屏幕（含缩略图）/跳转/入口/未决/警告/统计。 */
 export function renderFigmaFlowMap(input: {
   fileKey: string;

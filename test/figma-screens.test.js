@@ -3,7 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
-import { figmaExtractFlows, renderFigmaFlowMap } from "../dist/figma/flows.js";
+import {
+  figmaExtractFlows,
+  renderFigmaFlowMap,
+  renderFigmaScreenImages
+} from "../dist/figma/flows.js";
 import { baseConfig, loadTestRuntime, makeTempProject, parseToolResult, StubProxy } from "./helpers.js";
 import { syntheticFlowDocument } from "./fixtures/figma-flow-doc.mjs";
 
@@ -233,4 +237,33 @@ test("renderFigmaFlowMap: 无图与未决目的地照常渲染", () => {
   assert.match(markdown, /- 9:9/);
   assert.doesNotMatch(markdown, /<img/);
   assert.match(markdown, /屏幕 1 · 跳转 1 · 入口 1 · 交互节点 1/);
+});
+
+test("renderFigmaScreenImages: 仅渲染指定屏并落盘 PNG", async () => {
+  const { runtime } = await makeProject();
+  const stub = stubFigma();
+  try {
+    const first = await renderFigmaScreenImages(runtime, "TestKey123", ["10:1"], {
+      sleep: noSleep
+    });
+    assert.deepEqual([...first.imagePaths.keys()], ["10:1"]);
+    assert.equal(first.rendered, 1);
+    assert.equal(
+      fs.existsSync(
+        path.join(runtime.configDirAbs, "design", "screens", "figma-TestKey123", "10-1.png")
+      ),
+      true
+    );
+
+    const second = await renderFigmaScreenImages(runtime, "TestKey123", ["10:1", "11:1"], {
+      sleep: noSleep
+    });
+    assert.deepEqual([...second.imagePaths.keys()].sort(), ["10:1", "11:1"]);
+
+    const empty = await renderFigmaScreenImages(runtime, "TestKey123", [], { sleep: noSleep });
+    assert.equal(empty.rendered, 0);
+    assert.equal(empty.imagePaths.size, 0);
+  } finally {
+    stub.restore();
+  }
 });
