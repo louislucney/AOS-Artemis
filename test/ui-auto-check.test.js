@@ -390,3 +390,148 @@ test("ui auto-check: 弹层/瞬时屏 post 差异大时回看 pre 取更优", as
   assert.equal(ui.status, "passed");
   assert.deepEqual(ui.evidence, ["/tmp/ui-report-pre"]);
 });
+
+function writeFigmaDesign(dir, { hints = ["首頁", "鄰近門市"], fileKey = "fileKEY", screenId = "s1", name = "首頁" } = {}) {
+  const design = path.join(dir, ".artemis", "design");
+  fs.mkdirSync(path.join(design, "screens", `figma-${fileKey}`), { recursive: true });
+  fs.writeFileSync(path.join(design, "ui-contract.json"), JSON.stringify({ schemaVersion: 1, screens: [] }), "utf-8");
+  fs.writeFileSync(
+    path.join(design, "flows.json"),
+    JSON.stringify({
+      schemaVersion: 3,
+      fileKey,
+      screens: [
+        {
+          id: screenId,
+          name,
+          suggestedRoute: "/",
+          childNames: [],
+          textHints: hints.map((text) => ({ text, textClass: "runtime-text" }))
+        }
+      ],
+      edges: [],
+      entryScreens: [screenId],
+      unresolvedDestinations: []
+    }),
+    "utf-8"
+  );
+  fs.writeFileSync(
+    path.join(design, "screens", `figma-${fileKey}`, `${screenId}.png`),
+    Buffer.from([0x89, 0x50, 0x4e, 0x47])
+  );
+}
+
+function writeTraceText(runtime, traceId, screenText) {
+  const dir = runtime.traceDir(traceId);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "run.json"),
+    JSON.stringify({ trace_id: traceId, status: "completed", steps: [{ step: 1, screen: screenText }] }),
+    "utf-8"
+  );
+}
+
+test("ui auto-check: Figma 屏结构一致即 passed，不调用像素 diff", async () => {
+  const dir = makeTempProject({ config: baseConfig() });
+  writeFigmaDesign(dir);
+  const { runtime } = await loadTestRuntime(dir);
+  writeTrace(runtime, "ios-figma");
+  let pixelCalls = 0;
+  const ui = await autoCheckUi(
+    runtime,
+    { traceId: "ios-figma", screens: ["首頁"], maxScreens: 3 },
+    {
+      designDeviceDiff: async () => {
+        pixelCalls += 1;
+        throw new Error("不应调用像素 diff");
+      }
+    }
+  );
+  assert.equal(ui.status, "passed");
+  assert.equal(pixelCalls, 0);
+});
+
+test("ui auto-check: Figma 结构缺失 → failed", async () => {
+  const dir = makeTempProject({ config: baseConfig() });
+  writeFigmaDesign(dir);
+  const { runtime } = await loadTestRuntime(dir);
+  writeTraceText(runtime, "ios-figma-fail", "首頁 只有部分");
+  const ui = await autoCheckUi(
+    runtime,
+    { traceId: "ios-figma-fail", screens: ["首頁"], maxScreens: 3 },
+    { designDeviceDiff: async () => { throw new Error("不应调用像素 diff"); } }
+  );
+  assert.equal(ui.status, "failed");
+});
+
+test("ui auto-check: Figma 未校准 inconclusive → unverified 且不调像素 diff", async () => {
+  const dir = makeTempProject({ config: baseConfig() });
+  writeFigmaDesign(dir, { hints: ["不存在的文案"] });
+  const { runtime } = await loadTestRuntime(dir);
+  writeTraceText(runtime, "ios-figma-inconclusive", "首頁");
+  let pixelCalls = 0;
+  const ui = await autoCheckUi(
+    runtime,
+    { traceId: "ios-figma-inconclusive", screens: ["首頁"], maxScreens: 3 },
+    {
+      designDeviceDiff: async () => {
+        pixelCalls += 1;
+        return fakeDiff({ minor: 1 })();
+      }
+    }
+  );
+  assert.equal(ui.status, "unverified");
+  assert.equal(pixelCalls, 0);
+});
+
+test("ui auto-check: 校准门禁开启时 inconclusive 才允许像素 diff 且带 alignment", async () => {
+  const dir = makeTempProject({ config: baseConfig() });
+  writeFigmaDesign(dir, { hints: ["不存在的文案"] });
+  const design = path.join(dir, ".artemis", "design");
+  fs.writeFileSync(
+    path.join(design, "ui-calibration.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      figmaPixelGate: "gate",
+      alignment: { insets: { top: 44 }, ignoreRegions: [] }
+    }),
+    "utf-8"
+  );
+  const { runtime } = await loadTestRuntime(dir);
+  writeTraceText(runtime, "ios-figma-gate", "首頁");
+  const calls = [];
+  const ui = await autoCheckUi(
+    runtime,
+    { traceId: "ios-figma-gate", screens: ["首頁"], maxScreens: 3 },
+    {
+      designDeviceDiff: async (_runtime, args) => {
+        calls.push(args);
+        return fakeDiff({ minor: 1 })();
+      }
+    }
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].design.source, "image");
+  assert.equal(path.basename(calls[0].design.imagePath), "s1.png");
+  assert.equal(calls[0].alignment.insets.top, 44);
+  assert.equal(ui.status, "passed");
+});
+
+test("ui auto-check: native 产物文本作为结构比对来源", async () => {
+  const dir = makeTempProject({ config: baseConfig() });
+  writeFigmaDesign(dir, { hints: ["首頁", "鄰近門市"] });
+  const { runtime } = await loadTestRuntime(dir);
+  const traceDir = runtime.traceDir("ios-figma-native");
+  fs.mkdirSync(traceDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(traceDir, "native-ios.json"),
+    JSON.stringify({ steps: [{ index: 0, actual: { texts: ["首頁", "鄰近門市"] } }] }),
+    "utf-8"
+  );
+  const ui = await autoCheckUi(
+    runtime,
+    { traceId: "ios-figma-native", screens: ["首頁"], maxScreens: 3 },
+    { designDeviceDiff: async () => { throw new Error("不应调用像素 diff"); } }
+  );
+  assert.equal(ui.status, "passed");
+});

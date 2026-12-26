@@ -1,12 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { figmaScreensDir, screenFileName } from "../design/screens.js";
 import { designDeviceDiff } from "../diff/tool.js";
 import { classifyIosSerial } from "../device/ios.js";
-import { designDir, loadDesignFlowGraph } from "../figma/design-store.js";
+import {
+  designDir,
+  loadDesignFlowGraph,
+  readFlowDocumentMeta
+} from "../figma/design-store.js";
 import { designFlowsPath } from "../figma/design-source.js";
 import type { Runtime } from "../runtime.js";
 import { errorMessage, logWarn } from "../util.js";
+import { compareFigmaStructure } from "./figma-structure.js";
 import {
   addUiTextStyles,
   normalizeUiTextStyles,
@@ -34,12 +40,48 @@ interface ScreenMatch {
   transient: boolean;
 }
 
+function readNativeTraceSteps(traceDir: string): TraceStep[] {
+  for (const name of ["native-ios.json", "native-android.json"]) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(traceDir, name), "utf-8")) as {
+        steps?: unknown;
+      };
+      if (!Array.isArray(parsed.steps)) continue;
+      const out: TraceStep[] = [];
+      parsed.steps.forEach((raw, index) => {
+        if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return;
+        const step = raw as {
+          index?: unknown;
+          actual?: { texts?: unknown };
+          expected?: { hints?: unknown };
+        };
+        const texts = Array.isArray(step.actual?.texts)
+          ? (step.actual.texts as unknown[]).filter((entry): entry is string => typeof entry === "string")
+          : [];
+        if (texts.length === 0) return;
+        const hints = Array.isArray(step.expected?.hints)
+          ? (step.expected.hints as unknown[]).filter((entry): entry is string => typeof entry === "string")
+          : [];
+        out.push({
+          step: typeof step.index === "number" ? step.index + 1 : index + 1,
+          screen: texts.join(" "),
+          ...(hints.length > 0 ? { thought: hints.join(" ") } : {})
+        });
+      });
+      if (out.length > 0) return out;
+    } catch {
+      /* try next native artifact */
+    }
+  }
+  return [];
+}
+
 function readTraceSteps(traceDir: string): TraceStep[] {
   try {
     const parsed = JSON.parse(fs.readFileSync(path.join(traceDir, "run.json"), "utf-8")) as {
       steps?: Array<{ step?: unknown; screen?: unknown; thought?: unknown }>;
     };
-    return (parsed.steps ?? [])
+    const steps = (parsed.steps ?? [])
       .filter(
         (step): step is { step: number; screen: string; thought?: string } =>
           typeof step?.step === "number" && typeof step?.screen === "string"
@@ -49,8 +91,79 @@ function readTraceSteps(traceDir: string): TraceStep[] {
         screen: step.screen,
         ...(typeof step.thought === "string" ? { thought: step.thought } : {})
       }));
+    if (steps.length > 0) return steps;
   } catch {
-    return [];
+    /* fall back to native artifacts */
+  }
+  return readNativeTraceSteps(traceDir);
+}
+
+interface CalibrationAlignment {
+  insets?: { top?: number; bottom?: number; left?: number; right?: number };
+  ignoreRegions?: Array<{ x: number; y: number; width: number; height: number }>;
+}
+
+interface FigmaUiCalibration {
+  figmaPixelGate: "off" | "gate";
+  alignment?: CalibrationAlignment;
+}
+
+function readFigmaUiCalibration(configDirAbs: string): FigmaUiCalibration {
+  const fallback: FigmaUiCalibration = { figmaPixelGate: "off" };
+  try {
+    const parsed = JSON.parse(
+      fs.readFileSync(path.join(designDir(configDirAbs), "ui-calibration.json"), "utf-8")
+    ) as unknown;
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return fallback;
+    const record = parsed as { figmaPixelGate?: unknown; alignment?: unknown };
+    const figmaPixelGate = record.figmaPixelGate === "gate" ? "gate" : "off";
+    let alignment: CalibrationAlignment | undefined;
+    if (
+      record.alignment !== null &&
+      typeof record.alignment === "object" &&
+      !Array.isArray(record.alignment)
+    ) {
+      const raw = record.alignment as { insets?: unknown; ignoreRegions?: unknown };
+      const insets: { top?: number; bottom?: number; left?: number; right?: number } = {};
+      if (raw.insets !== null && typeof raw.insets === "object" && !Array.isArray(raw.insets)) {
+        for (const key of ["top", "bottom", "left", "right"] as const) {
+          const value = (raw.insets as Record<string, unknown>)[key];
+          if (typeof value === "number" && Number.isFinite(value)) insets[key] = value;
+        }
+      }
+      const ignoreRegions: Array<{ x: number; y: number; width: number; height: number }> = [];
+      if (Array.isArray(raw.ignoreRegions)) {
+        for (const entry of raw.ignoreRegions) {
+          if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+          const box = entry as Record<string, unknown>;
+          const x = box.x;
+          const y = box.y;
+          const width = box.width;
+          const height = box.height;
+          if (
+            typeof x === "number" &&
+            typeof y === "number" &&
+            typeof width === "number" &&
+            typeof height === "number" &&
+            [x, y, width, height].every((value) => Number.isFinite(value))
+          ) {
+            ignoreRegions.push({ x, y, width, height });
+          }
+        }
+      }
+      if (Object.keys(insets).length > 0 || ignoreRegions.length > 0) {
+        alignment = {
+          ...(Object.keys(insets).length > 0 ? { insets } : {}),
+          ...(ignoreRegions.length > 0 ? { ignoreRegions } : {})
+        };
+      }
+    }
+    return {
+      figmaPixelGate,
+      ...(alignment === undefined ? {} : { alignment })
+    };
+  } catch {
+    return fallback;
   }
 }
 
@@ -186,6 +299,10 @@ export async function autoCheckUi(
     flowsPath: designFlowsPath(runtime)
   });
   if (flows === null) return attachCoverage(unverifiedUi("no-flows"), noMatchCoverage());
+  const flowMeta = readFlowDocumentMeta(runtime.configDirAbs, {
+    flowsPath: designFlowsPath(runtime)
+  });
+  const calibration = readFigmaUiCalibration(runtime.configDirAbs);
 
   const steps = readTraceSteps(runtime.traceDir(input.traceId));
   if (steps.length === 0) {
@@ -202,6 +319,8 @@ export async function autoCheckUi(
   const platform = classifyIosSerial(input.deviceSerial ?? "") === null ? "android" : "ios";
   const evidence: string[] = [];
   let failed = 0;
+  let structureFailed = 0;
+  let structurePassed = 0;
   let regions = 0;
   let sourceFormat: UiSourceFormat = "unknown";
   let lossless = false;
@@ -228,7 +347,37 @@ export async function autoCheckUi(
       "screens",
       `${match.screen.id}.pen`
     );
-    if (!fs.existsSync(penPath)) {
+    const hasPen = fs.existsSync(penPath);
+    const figmaPngPath =
+      flowMeta?.fileKey !== null && flowMeta?.fileKey !== undefined
+        ? path.join(figmaScreensDir(runtime.configDirAbs, flowMeta.fileKey), screenFileName(match.screen.id))
+        : null;
+    let designSource:
+      | { source: "pen"; penPath: string }
+      | { source: "image"; imagePath: string };
+    if (hasPen) {
+      designSource = { source: "pen", penPath };
+    } else if (figmaPngPath !== null && fs.existsSync(figmaPngPath)) {
+      const structure = compareFigmaStructure(match.screen, [
+        match.step.screen,
+        match.step.thought ?? ""
+      ]);
+      if (structure.status === "consistent") {
+        structurePassed += 1;
+        comparedScreens.push({ id: match.screen.id, name: match.screen.name });
+        continue;
+      }
+      if (structure.status === "divergent") {
+        structureFailed += 1;
+        comparedScreens.push({ id: match.screen.id, name: match.screen.name });
+        continue;
+      }
+      if (calibration.figmaPixelGate !== "gate") {
+        skippedScreens.push({ id: match.screen.id, name: match.screen.name });
+        continue;
+      }
+      designSource = { source: "image", imagePath: figmaPngPath };
+    } else {
       skippedScreens.push({ id: match.screen.id, name: match.screen.name });
       continue;
     }
@@ -237,7 +386,7 @@ export async function autoCheckUi(
         image: "post" | "pre"
       ): Promise<{ payload: Record<string, unknown>; major: number; regions: number } | null> => {
         const result = await diff(runtime, {
-          design: { source: "pen", penPath },
+          design: designSource,
           device: {
             mode: "step",
             platform,
@@ -248,7 +397,10 @@ export async function autoCheckUi(
           },
           regions: "auto",
           zoom: 2,
-          returnCrops: 0
+          returnCrops: 0,
+          ...(designSource.source === "image" && calibration.alignment !== undefined
+            ? { alignment: calibration.alignment }
+            : {})
         });
         if (result.isError === true) return null;
         const payload = parseResult(result);
@@ -300,17 +452,7 @@ export async function autoCheckUi(
       unverifiedUi(skippedScreens.length > 0 ? "no-comparable-screen" : "no-screen-match")
     );
   }
-  if (sourceFormat !== "png" || !lossless) {
-    return finish({
-      status: "unverified",
-      reason: "lossy-source",
-      sourceFormat,
-      lossless,
-      regions,
-      ...(evidence.length > 0 ? { evidence } : {})
-    });
-  }
-  if (failed > 0) {
+  if (structureFailed > 0 || failed > 0) {
     return finish({
       status: "failed",
       reason: "auto-diff",
@@ -328,6 +470,26 @@ export async function autoCheckUi(
       lossless,
       regions,
       evidence
+    });
+  }
+  if (sourceFormat !== "png" || !lossless) {
+    if (structurePassed > 0) {
+      return finish({
+        status: "passed",
+        reason: "figma-structure",
+        sourceFormat,
+        lossless,
+        regions,
+        evidence
+      });
+    }
+    return finish({
+      status: "unverified",
+      reason: "lossy-source",
+      sourceFormat,
+      lossless,
+      regions,
+      ...(evidence.length > 0 ? { evidence } : {})
     });
   }
   return finish({
