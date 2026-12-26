@@ -1381,6 +1381,203 @@ test("console actions: 只重跑失败用例创建带 caseIds 的新任务", asy
   assert.deepEqual(JSON.parse(noFailures.body).task.caseIds, ["case-failed"]);
 });
 
+test("console actions: 定向重跑严格限定原批次（首因/受影响/拒绝混合与越权）", async () => {
+  const { deps, rootPath, store } = await setup();
+  const task = await store.createRegressionTask({
+    rootPath,
+    refs: [{ caseSetId: "cs-1", featureKey: "f-1" }],
+    platforms: ["android"],
+    baseline: "latest",
+    createdBy: "cli",
+    targetHostId: "h-1",
+    priority: 3,
+    appAssetId: "asset-9",
+    appPackage: "com.demo",
+    resetPolicy: "fresh",
+    materialsAssetId: "mats-1"
+  });
+  await store.updateRegressionTask(rootPath, task.id, { status: "completed" });
+  const recordRun = async (runPatch, cases) =>
+    await store.recordSuiteRun({
+      rootPath,
+      createdAt: "2026-10-18T00:00:00.000Z",
+      run: {
+        trigger: "cli",
+        regressionTaskId: task.id,
+        caseSetId: "cs-1",
+        featureKey: "f-1",
+        featureName: "登录",
+        platform: "android",
+        device: "emulator-5554",
+        appVersion: null,
+        status: "failed",
+        startedAt: "2026-10-18T00:00:00.000Z",
+        finishedAt: "2026-10-18T00:01:00.000Z",
+        total: cases.length,
+        passed: 0,
+        failed: cases.filter((entry) => entry.status === "failed").length,
+        flaky: 0,
+        quarantined: 0,
+        failureDomains: {},
+        gateResult: "fail",
+        exitCode: 1,
+        manifestPath: null,
+        comparison: null,
+        ...runPatch
+      },
+      cases: cases.map((entry) => ({
+        traceId: null,
+        failureDomain: null,
+        failureConfidence: null,
+        failureReason: null,
+        durationMs: 100,
+        quarantined: false,
+        flaky: false,
+        verdict: null,
+        verdictBy: null,
+        verdictAt: null,
+        verdictNote: null,
+        featureKey: "f-1",
+        platform: "android",
+        ...entry
+      }))
+    });
+  const failedCase = (caseId) => ({ caseId, name: caseId, status: "failed" });
+  const firstFailure = {
+    kind: "first-failure",
+    caseId: "case-a",
+    name: "失败A",
+    status: "failed",
+    traceId: "trace-a",
+    reason: "断言未命中",
+    failureDomain: "用例缺陷",
+    failureConfidence: "medium",
+    blockedPage: null,
+    stalled: null,
+    skippedCaseIds: []
+  };
+  const runA = await recordRun({ firstCause: firstFailure }, [
+    failedCase("case-a"),
+    failedCase("case-b")
+  ]);
+
+  const rerunFirst = await handlePanelActionRequest(
+    request("/panel/api/tasks/rerun", {
+      project: rootPath,
+      taskId: task.id,
+      runId: runA.id,
+      rerunScope: "first-cause"
+    }),
+    deps
+  );
+  assert.equal(rerunFirst.status, 200, rerunFirst.body);
+  const rerunFirstPayload = JSON.parse(rerunFirst.body);
+  assert.equal(rerunFirstPayload.sourceTaskId, task.id);
+  assert.equal(rerunFirstPayload.runId, runA.id);
+  assert.equal(rerunFirstPayload.rerunScope, "first-cause");
+  const createdFirst = rerunFirstPayload.task;
+  assert.deepEqual(createdFirst.caseIds, ["case-a"], "只重跑首因用例，不把其它失败算作同源");
+  assert.deepEqual(createdFirst.refs, [{ caseSetId: "cs-1", featureKey: "f-1" }]);
+  assert.deepEqual(createdFirst.platforms, ["android"]);
+  assert.equal(createdFirst.deviceSerial, "emulator-5554");
+  assert.equal(createdFirst.targetHostId, "h-1");
+  assert.equal(createdFirst.baseline, "latest");
+  assert.equal(createdFirst.priority, 3);
+  assert.equal(createdFirst.appAssetId, "asset-9");
+  assert.equal(createdFirst.appPackage, "com.demo");
+  assert.equal(createdFirst.resetPolicy, "fresh");
+  assert.equal(createdFirst.materialsAssetId, "mats-1");
+  assert.equal(createdFirst.status, "pending");
+  assert.equal((await store.getRegressionTask(rootPath, task.id)).status, "completed", "原任务保留不动");
+
+  const isolationRun = await recordRun(
+    {
+      firstCause: {
+        kind: "isolation",
+        caseId: "case-iso",
+        name: "阻塞",
+        status: "failed",
+        traceId: "trace-iso",
+        reason: "系统弹窗未清除",
+        failureDomain: "环境",
+        failureConfidence: "high",
+        blockedPage: { ruleId: "perm-dialog", kind: "permission", summary: "权限弹窗" },
+        stalled: null,
+        skippedCaseIds: ["case-s1", "case-s2", "case-s1"]
+      }
+    },
+    [failedCase("case-iso")]
+  );
+  const rerunAffected = await handlePanelActionRequest(
+    request("/panel/api/tasks/rerun", {
+      project: rootPath,
+      taskId: task.id,
+      runId: isolationRun.id,
+      rerunScope: "affected"
+    }),
+    deps
+  );
+  assert.equal(rerunAffected.status, 200, rerunAffected.body);
+  const createdAffected = JSON.parse(rerunAffected.body).task;
+  assert.deepEqual(
+    [...createdAffected.caseIds].sort(),
+    ["case-iso", "case-s1", "case-s2"],
+    "受影响 = 首因 + 隔离跳过，去重"
+  );
+
+  const reject = async (payload, status, pattern) => {
+    const response = await handlePanelActionRequest(
+      request("/panel/api/tasks/rerun", { project: rootPath, taskId: task.id, ...payload }),
+      deps
+    );
+    assert.equal(response.status, status, `${JSON.stringify(payload)} → ${response.body}`);
+    if (pattern) assert.match(JSON.parse(response.body).error, pattern);
+    return response;
+  };
+  await reject({ runId: runA.id, rerunScope: "first-cause", failedOnly: true }, 400, /failedOnly/);
+  await reject({ runId: "missing-run", rerunScope: "first-cause" }, 404, /批次/);
+  await reject({ runId: runA.id, rerunScope: "affected" }, 400, /级联隔离/);
+
+  const foreignRun = await recordRun({ regressionTaskId: "other-task", firstCause: firstFailure }, [
+    failedCase("case-a")
+  ]);
+  await reject({ runId: foreignRun.id, rerunScope: "first-cause" }, 400, /不属于该任务/);
+
+  const noCause = await recordRun({}, [failedCase("case-a")]);
+  await reject({ runId: noCause.id, rerunScope: "first-cause" }, 400, /首因/);
+
+  const mismatchRun = await recordRun(
+    { caseSetId: "cs-other", firstCause: firstFailure },
+    [failedCase("case-a")]
+  );
+  await reject({ runId: mismatchRun.id, rerunScope: "first-cause" }, 400, /用例集/);
+
+  const noDeviceRun = await recordRun({ device: null, firstCause: firstFailure }, [
+    failedCase("case-a")
+  ]);
+  await reject({ runId: noDeviceRun.id, rerunScope: "first-cause" }, 400, /设备/);
+
+  const platformRun = await recordRun({ platform: "ios", firstCause: { ...firstFailure } }, [
+    failedCase("case-a")
+  ]);
+  await reject({ runId: platformRun.id, rerunScope: "first-cause" }, 400, /平台/);
+
+  await store.updateRegressionTask(rootPath, task.id, { status: "running" });
+  await reject({ runId: runA.id, rerunScope: "first-cause" }, 409, /执行/);
+
+  const audit = await store.listAudit(rootPath, { domain: "panel" });
+  const rerunAudit = audit.filter((event) => event.action === "action.rerun" && event.result === "ok");
+  assert.ok(
+    rerunAudit.some(
+      (event) =>
+        event.refs.runId === runA.id &&
+        event.refs.rerunScope === "first-cause" &&
+        typeof event.refs.resultTaskId === "string"
+    ),
+    "审计记录 runId/rerunScope/resultTaskId"
+  );
+});
+
 test("console actions: 项目配置写入 Figma token，缺 key/半组 Jira 拒绝", async () => {
   const { deps, rootPath, runtime } = await setup();
   const withRuntime = { ...deps, runtimeFor: async () => runtime };
@@ -1412,4 +1609,52 @@ test("console actions: 项目配置写入 Figma token，缺 key/半组 Jira 拒�
   );
   assert.equal(jira.status, 400);
   assert.match(JSON.parse(jira.body).error, /Jira/);
+});
+
+test("console actions: 无 Wireframe 列仍给结构候选预览", async () => {
+  const { deps, rootPath, store, runtime } = await setup();
+  const designDir = join(runtime.configDirAbs, "design");
+  await mkdir(designDir, { recursive: true });
+  await writeFile(
+    join(designDir, "flows.json"),
+    JSON.stringify({
+      schemaVersion: 3,
+      screens: [
+        {
+          id: "h1",
+          name: "Homepage",
+          suggestedRoute: "/",
+          childNames: [],
+          textHints: [{ text: "首页", textClass: "runtime-text" }],
+          elements: []
+        }
+      ],
+      edges: [],
+      entryScreens: ["h1"],
+      unresolvedDestinations: []
+    })
+  );
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("Sheet1");
+  sheet.addRow(["用例编号", "用例名称", "步骤", "期望结果"]);
+  sheet.addRow(["TC-1", "首页", "打开首页", "看到首页"]);
+  const asset = await storeWebAsset({
+    store,
+    rootPath,
+    kind: "excel",
+    filename: "no-wireframe.xlsx",
+    buffer: Buffer.from(await workbook.xlsx.writeBuffer())
+  });
+  const response = await handlePanelActionRequest(
+    request("/panel/api/import", { project: rootPath, assetId: asset.id, mode: "design-preview" }),
+    { ...deps, runtimeFor: async () => runtime }
+  );
+  assert.equal(response.status, 200, response.body);
+  const body = JSON.parse(response.body);
+  assert.equal(body.ok, true);
+  assert.equal(body.design.available, true);
+  assert.equal(body.design.hasWireframe, false);
+  assert.equal(body.design.report.summary.withoutWireframe, 1);
+  assert.equal(body.design.report.rows[0].status, "review");
+  assert.equal(body.design.report.rows[0].structural.matches[0].id, "h1");
 });

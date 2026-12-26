@@ -84,6 +84,7 @@ import { auditActionLabel } from "../console/vocab.js";
 import { writeTaskExecutionPlanForTask } from "../figma/task-execution-plan.js";
 import { parseResetPolicy } from "../device/reset-policy.js";
 import { resolveAppInstallPlan } from "../tasks/app-install.js";
+import { buildTargetedRerunInput, TargetedRerunError } from "../tasks/rerun.js";
 import { resolveProjectKey, type PanelWebDeps, type PanelWebResponse } from "./web.js";
 import {
   panelRequiredRoleForPath,
@@ -807,7 +808,12 @@ export async function handlePanelActionRequest(
     if (request.url.pathname === "/panel/api/tasks/rerun") {
       const response = await rerunTask(scopedDeps, resolved.rootPath, payload);
       await auditPanel(scopedDeps, resolved.rootPath, "action.rerun", response, {
-        taskId: String(payload.taskId ?? "")
+        taskId: String(payload.taskId ?? ""),
+        runId: typeof payload.runId === "string" ? payload.runId : undefined,
+        rerunScope: typeof payload.rerunScope === "string" ? payload.rerunScope : undefined,
+        resultTaskId: response.status === 200
+          ? (JSON.parse(response.body.toString()) as { task: { id: string } }).task.id
+          : undefined
       });
       return response;
     }
@@ -3024,8 +3030,23 @@ async function rerunTask(
   if (taskId === "") return json(400, { error: "缺少 taskId" });
   const task = await deps.store.getRegressionTask(rootPath, taskId);
   if (!task) return json(404, { error: `未知任务 "${taskId}"` });
-  if (task.status === "claimed" || task.status === "running") {
-    return json(409, { error: "任务正在执行：请先「停止执行」，再重新派发" });
+  if (task.status === "claimed" || task.status === "running" || task.status === "stopping") {
+    return json(409, { error: "任务正在执行：请先「停止执行」并等待终态，再重新派发" });
+  }
+  let targeted: ReturnType<typeof buildTargetedRerunInput> | null = null;
+  if (payload.rerunScope !== undefined || payload.runId !== undefined) {
+    if ((payload.rerunScope !== "first-cause" && payload.rerunScope !== "affected") ||
+        typeof payload.runId !== "string" || payload.runId.trim() === "" || payload.failedOnly === true) {
+      return json(400, { error: "定向重跑需要 runId 和 rerunScope（first-cause/affected），不得同时指定 failedOnly。" });
+    }
+    const run = await deps.store.getSuiteRun(rootPath, payload.runId.trim());
+    if (run === null) return json(404, { error: "未找到所选批次，请重新选择。" });
+    try {
+      targeted = buildTargetedRerunInput(rootPath, task, run, payload.rerunScope, "panel");
+    } catch (error) {
+      if (error instanceof TargetedRerunError) return json(error.status, { error: error.message });
+      throw error;
+    }
   }
   let caseIds: string[] = [];
   if (payload.failedOnly === true) {
@@ -3035,7 +3056,7 @@ async function rerunTask(
     const seen = new Set<string>();
     for (const run of runs) {
       for (const entry of run.cases) {
-        if (entry.status === "failed") seen.add(entry.caseId);
+        if (["failed", "timeout", "submit-error"].includes(entry.status)) seen.add(entry.caseId);
       }
     }
     caseIds = [...seen];
@@ -3043,7 +3064,7 @@ async function rerunTask(
       return json(400, { error: "该任务没有失败用例可重跑" });
     }
   }
-  const created = await deps.store.createRegressionTask({
+  const created = await deps.store.createRegressionTask(targeted ?? {
     rootPath,
     refs: task.refs,
     platforms: [...task.platforms],
@@ -3064,7 +3085,14 @@ async function rerunTask(
     /* plan sidecar 是审计/门禁辅助，不阻断重跑任务 */
   }
   deps.cache?.clear();
-  return json(200, { ok: true, task: created, sourceTaskId: task.id });
+  return json(200, {
+    ok: true,
+    task: created,
+    sourceTaskId: task.id,
+    ...(targeted === null
+      ? {}
+      : { runId: typeof payload.runId === "string" ? payload.runId.trim() : undefined, rerunScope: payload.rerunScope })
+  });
 }
 
 async function manageSchedules(
@@ -3300,18 +3328,6 @@ async function runDesignImport(
     hasWireframe: preflight.hasWireframe,
     indexKind: preflight.indexKind
   };
-  if (!preflight.hasWireframe) {
-    return json(200, {
-      ok: true,
-      mode: "design-preview",
-      design: {
-        ...baseDesign,
-        available: false,
-        reason: "no-wireframe",
-        message: "Excel 没有 Wireframe/设计引用列；设计增强不适用，可直接普通导入。"
-      }
-    });
-  }
   if (preflight.indexKind === null) {
     return json(200, {
       ok: true,
