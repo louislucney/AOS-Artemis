@@ -1,4 +1,6 @@
 import type { TaskExecutionPlan } from "../figma/task-execution-plan.js";
+import type { JourneyPlan } from "../figma/journey.js";
+import type { RunFirstCause } from "../figma/first-cause.js";
 import type { StoredSystemDialog } from "../figma/system-dialog-store.js";
 import type { DataLeaseRecord, DataResource, DataRiskLevel } from "../figma/data-lease.js";
 import type { ResetPolicy } from "../device/reset-policy.js";
@@ -1270,6 +1272,8 @@ export interface SuiteRunRecord {
   comparison: unknown;
   /** 运行期 API 说明快照（与批次清单同源；旧记录为 null）。 */
   apiReview: ApiReviewSnapshot | null;
+  /** 观察到的首个异常或隔离触发线索，不代表已证实根因；旧记录为 null。 */
+  firstCause?: RunFirstCause | null;
   cases: SuiteRunCaseRecord[];
 }
 
@@ -1401,6 +1405,8 @@ export interface ProjectStore {
     flows?: { path: string; content: string } | null;
     /** 中心生成的任务执行计划旁车；runner 落盘后由 suite run 执行前门禁读取。 */
     taskPlan?: TaskExecutionPlan | null;
+    /** 任务携带的连续旅程计划旁车；runner 落盘后由 suite run 读取。 */
+    journeyPlan?: JourneyPlan | null;
     /** 任务选择的安装包元数据（runner 通过控制面下载；不含中心路径）。 */
     appAsset?: { id: string; filename: string; sha256: string; size: number } | null;
     /** 任务选择的测试资料元数据（runner 通过控制面下载；secret 决定是否解析占位符）。 */

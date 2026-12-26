@@ -26,6 +26,7 @@ export type SystemColumnKey = (typeof SYSTEM_COLUMNS)[number]["key"];
 export interface WritebackRow {
   caseId: string;
   values: Partial<Record<SystemColumnKey, string>>;
+  extraValues?: Record<string, string>;
 }
 
 /** 实际落盘的单元格（供调用方写 journal；`cellRef` 已带工作表名，跨表不冲突）。 */
@@ -61,6 +62,8 @@ export interface WritebackInput {
   lastSystemValue: (caseId: string, key: SystemColumnKey) => Promise<string | null>;
   /** 表头行号，默认 1（与 Excel 导入映射一致）。 */
   headerRow?: number;
+  /** 可选追加摘要列（在固定系统列之后）；不传时行为与既有 8 列一致。 */
+  extraColumns?: Array<{ key: string; header: string }>;
   /** 冷启动时是否沿用既有系统列：默认 false＝冻结（无 journal 的非空格视为人工/不可信）。 */
   adoptExistingSystemColumns?: boolean;
   /**
@@ -339,30 +342,38 @@ export async function writebackWorkbook(input: WritebackInput): Promise<Writebac
     if (cellText(sheet.getCell(headerRow, column)) !== "") lastHeaderColumn = column;
   }
 
-  const columns = new Map<SystemColumnKey, number>();
+  const extraColumns = input.extraColumns ?? [];
+  const columnDefs: Array<{ key: string; header: string }> = [
+    ...SYSTEM_COLUMNS.map((system) => ({ key: system.key as string, header: system.header })),
+    ...extraColumns.map((column) => ({ key: column.key, header: column.header }))
+  ];
+  const columns = new Map<string, number>();
   const existingSystemKeys = new Set<SystemColumnKey>();
-  for (const system of SYSTEM_COLUMNS) {
-    const wanted = normalizeExcelHeader(system.header);
-    for (let column = anchorColumn; column <= lastHeaderColumn; column += 1) {
-      if (normalizeExcelHeader(cellText(sheet.getCell(headerRow, column))) === wanted) {
-        columns.set(system.key, column);
-        existingSystemKeys.add(system.key);
+  for (let defIndex = 0; defIndex < columnDefs.length; defIndex += 1) {
+    const column = columnDefs[defIndex]!;
+    const wanted = normalizeExcelHeader(column.header);
+    for (let sheetColumn = anchorColumn; sheetColumn <= lastHeaderColumn; sheetColumn += 1) {
+      if (normalizeExcelHeader(cellText(sheet.getCell(headerRow, sheetColumn))) === wanted) {
+        columns.set(column.key, sheetColumn);
+        if (defIndex < SYSTEM_COLUMNS.length) {
+          existingSystemKeys.add(column.key as SystemColumnKey);
+        }
         break;
       }
     }
   }
-  const appended: Array<{ key: SystemColumnKey; header: string; column: number }> = [];
+  const appended: Array<{ key: string; header: string; column: number }> = [];
   let nextColumn = lastHeaderColumn + 1;
-  for (const system of SYSTEM_COLUMNS) {
-    if (columns.has(system.key)) continue;
-    columns.set(system.key, nextColumn);
-    appended.push({ key: system.key, header: system.header, column: nextColumn });
+  for (const column of columnDefs) {
+    if (columns.has(column.key)) continue;
+    columns.set(column.key, nextColumn);
+    appended.push({ key: column.key, header: column.header, column: nextColumn });
     nextColumn += 1;
   }
 
   assertHeaderNotMerged(sheet, headerRow, anchorColumn, input.caseIdHeader);
-  for (const system of SYSTEM_COLUMNS) {
-    assertHeaderNotMerged(sheet, headerRow, columns.get(system.key)!, system.header);
+  for (const column of columnDefs) {
+    assertHeaderNotMerged(sheet, headerRow, columns.get(column.key)!, column.header);
   }
 
   const warnings: string[] = [];
@@ -391,7 +402,7 @@ export async function writebackWorkbook(input: WritebackInput): Promise<Writebac
   const writes: Array<{
     caseId: string;
     rowNumber: number;
-    system: (typeof SYSTEM_COLUMNS)[number];
+    system: { key: string; header: string };
     value: string;
     cell: ExcelJS.Cell;
   }> = [];
@@ -418,8 +429,12 @@ export async function writebackWorkbook(input: WritebackInput): Promise<Writebac
       warnings.push(`用例编号不存在：${caseId}（未写入）`);
       continue;
     }
-    for (const system of SYSTEM_COLUMNS) {
-      const raw = row.values[system.key];
+    for (let defIndex = 0; defIndex < columnDefs.length; defIndex += 1) {
+      const system = columnDefs[defIndex]!;
+      const raw =
+        defIndex < SYSTEM_COLUMNS.length
+          ? row.values[system.key as SystemColumnKey]
+          : row.extraValues?.[system.key];
       if (raw === undefined || raw === null) continue;
       const value = String(raw);
       if (value.trim() === "") continue;
@@ -443,7 +458,7 @@ export async function writebackWorkbook(input: WritebackInput): Promise<Writebac
       const current = cellText(cell);
       let last: string | null;
       try {
-        last = await input.lastSystemValue(caseId, system.key);
+        last = await input.lastSystemValue(caseId, system.key as SystemColumnKey);
       } catch (error) {
         failed += 1;
         warnings.push(
@@ -454,11 +469,13 @@ export async function writebackWorkbook(input: WritebackInput): Promise<Writebac
       const lastText = last === null || last === undefined || last.trim() === "" ? null : last.trim();
       if (lastText === null) {
         if (current !== "") {
-          const adopt = input.adoptExistingSystemColumns === true && existingSystemKeys.has(system.key);
+          const adopt =
+            input.adoptExistingSystemColumns === true &&
+            existingSystemKeys.has(system.key as SystemColumnKey);
           if (!adopt) {
             skipped += 1;
             warnings.push(
-              existingSystemKeys.has(system.key)
+              existingSystemKeys.has(system.key as SystemColumnKey)
                 ? `第 ${rowNumber} 行 ${caseId}「${system.header}」无写回日志，按人工内容冻结（${cell.address}，原值「${current}」）；如需沿用旧系统列请显式 adoptExistingSystemColumns`
                 : `第 ${rowNumber} 行 ${caseId}「${system.header}」已有非系统内容（${cell.address}），已跳过`
             );
@@ -496,7 +513,7 @@ export async function writebackWorkbook(input: WritebackInput): Promise<Writebac
   if (writes.length > 0) {
     const plannedCells: WritebackCellWrite[] = writes.map((write) => ({
       caseId: write.caseId,
-      key: write.system.key,
+      key: write.system.key as SystemColumnKey,
       value: write.value,
       cellRef: `${sheet.name}!${write.cell.address}`,
       address: write.cell.address,
@@ -574,7 +591,10 @@ export async function writebackWorkbook(input: WritebackInput): Promise<Writebac
     written,
     skipped,
     failed,
-    columns: SYSTEM_COLUMNS.map((system) => system.header),
+    columns: [
+      ...SYSTEM_COLUMNS.map((system) => system.header),
+      ...extraColumns.map((column) => column.header)
+    ],
     warnings,
     writtenCells
   };

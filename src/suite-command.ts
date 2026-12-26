@@ -54,7 +54,7 @@ import {
 } from "./figma/design-store.js";
 import { designFlowsPath } from "./figma/design-source.js";
 import { observeScreenFromTraceDir } from "./figma/screen-observer.js";
-import { resolveJourneyForRun } from "./figma/task-journey.js";
+import { resolveJourneyForRun, writeTaskJourneyPlan } from "./figma/task-journey.js";
 import { flowGraphFingerprint } from "./figma/test-gen.js";
 import { buildCalibration, parseTestResults, type CalibrationReport } from "./figma/calibration.js";
 import { buildFlakeReport, renderFlakeMarkdown } from "./figma/flake.js";
@@ -603,6 +603,13 @@ export function materializeTaskDocuments(
       writeTaskExecutionPlan(runtime.project.rootDir, bundle.taskPlan);
     } catch {
       /* 只读/满盘项目：不阻断，suite run 会按任务重建 */
+    }
+  }
+  if (bundle.journeyPlan !== undefined && bundle.journeyPlan !== null) {
+    try {
+      writeTaskJourneyPlan(runtime.project.rootDir, bundle.task.id, bundle.journeyPlan);
+    } catch {
+      /* 只读/满盘项目：不阻断，suite run 会按旁车缺省走旧路径 */
     }
   }
   if (bundle.documents !== undefined && bundle.documents.length > 0) {

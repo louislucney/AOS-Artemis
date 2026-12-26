@@ -1097,7 +1097,8 @@ async function resolveWritebackTarget(
 function writebackRows(
   cases: WebResultCase[],
   payload: NormalizedWebJobResultPayload,
-  suppressPerCaseResult: boolean
+  suppressPerCaseResult: boolean,
+  journeyText?: string
 ): WritebackRow[] {
   const device =
     [payload.device.model, payload.device.osVersion].filter((part) => part !== "").join(" / ") ||
@@ -1129,7 +1130,11 @@ function writebackRows(
     else if (entry.status === "UNVERIFIED") values.result = "UNVERIFIED";
     else if (!suppressPerCaseResult || entry.status !== "PASS") values.result = entry.status;
     if (traceId !== undefined && traceId !== "") values.traceId = traceId;
-    return { caseId: entry.caseId, values };
+    return {
+      caseId: entry.caseId,
+      values,
+      ...(journeyText === undefined ? {} : { extraValues: { journey: journeyText } })
+    };
   });
 }
 
@@ -1580,12 +1585,28 @@ async function ingestUnderJobLock(
         }
       }
 
+      const rawJourney = (payload as unknown as { journey?: unknown }).journey;
+      const journeySummary =
+        rawJourney !== null && typeof rawJourney === "object" && !Array.isArray(rawJourney)
+          ? (rawJourney as Record<string, unknown>)
+          : null;
+      const journeyText =
+        journeySummary === null
+          ? undefined
+          : `launches=${String(journeySummary.launches ?? 0)} stay=${String(
+              journeySummary.stay ?? 0
+            )} deepLink=${String(journeySummary.deepLink ?? 0)} walk=${String(
+              journeySummary.walk ?? 0
+            )} reset=${String(journeySummary.reset ?? 0)}`;
       const result = await writebackWorkbook({
         workbookPath: target.workbookPath,
         assetId: target.asset.id,
         sheetName: target.sheetName,
         caseIdHeader: target.caseIdHeader,
-        rows: writebackRows(finalCases, payload, suppressPerCaseResult),
+        rows: writebackRows(finalCases, payload, suppressPerCaseResult, journeyText),
+        ...(journeyText === undefined
+          ? {}
+          : { extraColumns: [{ key: "journey", header: "执行｜连续旅程" }] }),
         originalPath: target.originalPath,
         allowClearedRefresh: payload.allowClearedRefresh,
         lastSystemValue: async (caseId, key) => {

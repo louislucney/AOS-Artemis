@@ -30,6 +30,7 @@ import {
   type TraceabilityReport
 } from "./traceability.js";
 import type { CoverageEdge } from "./coverage.js";
+import { firstCauseGuidance, parseRunFirstCause, type RunFirstCause } from "./first-cause.js";
 
 export type RunReportOutcome = TaskOutcome;
 
@@ -52,6 +53,7 @@ export interface RunReportCase {
   device?: string | null;
   startedAt?: string | null;
   appVersion?: string | null;
+  isolationCauseCaseId?: string;
   failure: FailureClassification | null;
   /** Script provenance summary (assert vs explore steps; null for legacy). */
   scriptProvenance: { asserts: number; explores: number } | null;
@@ -76,11 +78,21 @@ export interface RunReport {
   failed: number;
   pending: number;
   cases: RunReportCase[];
+  /** 逐批次的观测线索，runId 是数据库 id；缺元数据的旧记录不推断首因。 */
+  firstCauses?: Array<{
+    runId: string;
+    platform: string;
+    device: string | null;
+    feature: string | null;
+    cause: RunFirstCause;
+  }>;
   traceability: TraceabilityReport | null;
   /** 任务报告的跨端条件可比性（suite_runs + 执行证据）；非任务报告缺省。 */
   executionParity?: ExecutionParityResult[];
   /** 任务报告的弹窗一致性（system-dialogs 旁车）；非任务报告缺省。 */
   systemDialogParity?: SystemDialogParity;
+  /** 连续旅程摘要；无 journey 时省略。 */
+  journey?: import("./suite-runner.js").SuiteJourneySummary;
   /** 当前设计源警告摘要（tests 快照优先、flows 回退）；读取失败 → null。 */
   designWarnings: WarningSummary | null;
   saved?: { xlsx: string; junit: string };
@@ -209,7 +221,8 @@ function renderJunit(report: RunReport): string {
       }
       lines.push(`      </failure>`);
     } else if (entry.outcome === "pending") {
-      lines.push(`      <skipped message="pending (${escapeXml(entry.ledgerStatus)})"/>`);
+      const reason = isolationReason(entry) ?? `pending (${entry.ledgerStatus})`;
+      lines.push(`      <skipped message="${escapeXml(reason)}"/>`);
     }
     lines.push(`    </testcase>`);
   }
@@ -217,8 +230,14 @@ function renderJunit(report: RunReport): string {
   return lines.join("\n") + "\n";
 }
 
+function isolationReason(entry: RunReportCase): string | null {
+  return entry.ledgerStatus === "isolated-skipped" && entry.isolationCauseCaseId !== undefined
+    ? `级联隔离，未执行；触发用例 ${entry.isolationCauseCaseId}`
+    : null;
+}
+
 function evidenceText(entry: RunReportCase): string {
-  const lines = [`trace: ${entry.evidence.traceDir}`];
+  const lines = entry.evidence.traceDir ? [`trace: ${entry.evidence.traceDir}`] : [];
   if (entry.evidence.notesDir) lines.push(`notes: ${entry.evidence.notesDir}`);
   if (entry.evidence.stderrLog) lines.push(`stderr: ${entry.evidence.stderrLog}`);
   if (entry.evidence.stdoutLog) lines.push(`stdout: ${entry.evidence.stdoutLog}`);
@@ -331,7 +350,7 @@ async function renderWorkbook(report: RunReport): Promise<Buffer> {
         ? `断言 ${entry.scriptProvenance.asserts} / 探索 ${entry.scriptProvenance.explores}`
         : "",
       scriptAdherence: scriptAdherenceText(entry),
-      reason: entry.failure?.reason ?? "",
+      reason: isolationReason(entry) ?? entry.failure?.reason ?? "",
       evidence: evidenceText(entry),
       apiErrors: apiErrorsText(entry),
       apiHandled: apiHandledText(entry)
@@ -422,6 +441,82 @@ async function renderWorkbook(report: RunReport): Promise<Buffer> {
         reasons: dialog.reasons.join(", ")
       });
     }
+  }
+  if (report.firstCauses !== undefined) {
+    const first = workbook.addWorksheet("首因线索", { views: [{ state: "frozen", ySplit: 1 }] });
+    first.columns = [
+      { header: "批次", key: "runId", width: 38 },
+      { header: "平台", key: "platform", width: 10 },
+      { header: "设备", key: "device", width: 24 },
+      { header: "功能", key: "feature", width: 18 },
+      { header: "用例", key: "name", width: 36 },
+      { header: "用例ID", key: "caseId", width: 24 },
+      { header: "trace", key: "traceId", width: 24 },
+      { header: "原因", key: "reason", width: 50 },
+      { header: "阻塞规则", key: "blockedRule", width: 40 },
+      { header: "未执行列表", key: "skipped", width: 40 },
+      { header: "处理建议", key: "guidance", width: 60 },
+      { header: "说明", key: "note", width: 55 }
+    ];
+    first.getRow(1).font = { bold: true };
+    if (report.firstCauses.length === 0) {
+      first.addRow({ note: "无可用首因元数据，不推断影响范围或根因。" });
+    }
+    for (const entry of report.firstCauses) {
+      const { cause } = entry;
+      const row = first.addRow({
+        runId: entry.runId,
+        platform: entry.platform,
+        device: entry.device ?? "—",
+        feature: entry.feature ?? "—",
+        name: cause.name,
+        caseId: cause.caseId,
+        traceId: cause.traceId ?? "",
+        reason: cause.reason,
+        blockedRule: cause.blockedPage
+          ? `${cause.blockedPage.ruleId}（${cause.blockedPage.kind}）：${cause.blockedPage.summary}`
+          : "",
+        skipped: cause.skippedCaseIds.join("\n"),
+        guidance: firstCauseGuidance(cause),
+        note: "观察到的首个失败或隔离触发线索，并非已证实根因；其他失败仍须独立复核。"
+      });
+      row.alignment = { wrapText: true, vertical: "top" };
+    }
+  }
+  if (report.journey !== undefined) {
+    const journey = report.journey;
+    const sheetJourney = workbook.addWorksheet("连续旅程", {
+      views: [{ state: "frozen", ySplit: 1 }]
+    });
+    sheetJourney.columns = [
+      { header: "journeyId", key: "journeyId", width: 28 },
+      { header: "feature", key: "feature", width: 16 },
+      { header: "launches", key: "launches", width: 10 },
+      { header: "stay", key: "stay", width: 8 },
+      { header: "deepLink", key: "deepLink", width: 10 },
+      { header: "walk", key: "walk", width: 8 },
+      { header: "reset", key: "reset", width: 8 },
+      { header: "fallbackResets", key: "fallbackResets", width: 12 },
+      { header: "suspectedStateDependencies", key: "suspectedStateDependencies", width: 22 },
+      { header: "caseCrashes", key: "caseCrashes", width: 10 },
+      { header: "transitionCrashes", key: "transitionCrashes", width: 14 },
+      { header: "blockedByBootCrashLoop", key: "blockedByBootCrashLoop", width: 40 }
+    ];
+    sheetJourney.getRow(1).font = { bold: true };
+    sheetJourney.addRow({
+      journeyId: journey.id,
+      feature: journey.feature,
+      launches: journey.launches,
+      stay: journey.stay,
+      deepLink: journey.deepLink,
+      walk: journey.walk,
+      reset: journey.reset,
+      fallbackResets: journey.fallbackResets,
+      suspectedStateDependencies: journey.suspectedStateDependencies,
+      caseCrashes: journey.caseCrashes,
+      transitionCrashes: journey.transitionCrashes,
+      blockedByBootCrashLoop: journey.blockedByBootCrashLoop.join(", ")
+    });
   }
   const rendered = await workbook.xlsx.writeBuffer();
   return Buffer.from(rendered);
@@ -604,7 +699,7 @@ export async function updateTestsWorkbookWithResults(
       duration: entry.durationMs ?? "",
       traceId: entry.traceId,
       domain: entry.failure?.domain ?? "",
-      reason: entry.failure?.reason ?? "",
+      reason: isolationReason(entry) ?? entry.failure?.reason ?? "",
       apiErrors: apiErrorsText(entry),
       evidence: entry.evidence.traceDir,
       runId: entry.runId ?? "—",
@@ -886,7 +981,31 @@ export async function buildTaskRunReport(
   });
   const parity = evaluateTaskExecutionParity(runtime, options.taskId, runs);
   const results: RunReportCase[] = [];
+  const firstCauses: NonNullable<RunReport["firstCauses"]> = [];
+  let taskJourney: RunReport["journey"];
   for (const run of runs) {
+    if (taskJourney === undefined && run.manifestPath !== null && run.manifestPath !== "") {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(run.manifestPath, "utf-8")) as {
+          journey?: RunReport["journey"];
+        };
+        if (parsed.journey !== undefined && parsed.journey !== null) {
+          taskJourney = parsed.journey;
+        }
+      } catch {
+        /* 清单缺失/损坏不阻断报告 */
+      }
+    }
+    const cause = parseRunFirstCause(run.firstCause);
+    if (cause !== null) {
+      firstCauses.push({
+        runId: run.id,
+        platform: run.platform,
+        device: run.device,
+        feature: run.featureName ?? run.featureKey,
+        cause
+      });
+    }
     for (const entry of run.cases) {
       results.push({
         caseId: entry.caseId,
@@ -926,6 +1045,35 @@ export async function buildTaskRunReport(
         }
       });
     }
+    if (cause?.kind === "isolation") {
+      const executedIds = new Set(run.cases.map((entry) => entry.caseId));
+      for (const caseId of new Set(cause.skippedCaseIds)) {
+        if (executedIds.has(caseId)) continue;
+        results.push({
+          caseId,
+          name: caseId,
+          traceId: "",
+          outcome: "pending",
+          ledgerStatus: "isolated-skipped",
+          isolationCauseCaseId: cause.caseId,
+          durationMs: null,
+          model: null,
+          feature: run.featureName ?? run.featureKey,
+          platform: run.platform,
+          runId: run.runId,
+          device: run.device,
+          startedAt: run.startedAt,
+          appVersion: run.appVersion,
+          failure: null,
+          scriptProvenance: null,
+          scriptAdherence: null,
+          failedItems: [],
+          apiErrors: [],
+          apiErrorsDegraded: null,
+          evidence: { traceDir: "", notesDir: null, stderrLog: null, stdoutLog: null }
+        });
+      }
+    }
   }
   const passed = results.filter((entry) => entry.outcome === "passed").length;
   const pending = results.filter((entry) => entry.outcome === "pending").length;
@@ -938,8 +1086,10 @@ export async function buildTaskRunReport(
     pending,
     cases: results,
     traceability: null,
+    firstCauses,
     executionParity: parity.cases,
     systemDialogParity: parity.systemDialog,
+    ...(taskJourney === undefined ? {} : { journey: taskJourney }),
     designWarnings: designWarningsOf(runtime)
   };
   if (options.save !== false) {

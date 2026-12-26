@@ -16,12 +16,14 @@ import {
 } from "../design/warnings.js";
 import type { UiCoverageSummary, UiSummary, UiVerification } from "../ui/verification.js";
 import { designDir } from "./design-store.js";
+import { buildRunFirstCause, parseRunFirstCause, type RunFirstCause } from "./first-cause.js";
 import type { ApiReviewSnapshot } from "../db/types.js";
 import {
   countSoftFailures,
   type SuiteBlockedMetrics,
   type SuiteCaseResult,
   type SuiteIsolationSummary,
+  type SuiteJourneySummary,
   type SoftFailureCounts,
   type SuiteRunReport
 } from "./suite-runner.js";
@@ -96,6 +98,8 @@ export interface RunManifestCase {
   quarantined: boolean;
   retry: NonNullable<SuiteCaseResult["retry"]> | null;
   evidence: SuiteCaseResult["evidence"];
+  /** 连续旅程单例结果；旧清单没有该字段。 */
+  journey?: SuiteCaseResult["journey"];
 }
 
 /** 回归服务回填所需维度：保存时点可得即写，缺省字段不写。 */
@@ -131,6 +135,10 @@ export interface RunManifest {
   designWarnings: WarningSummary | null;
   /** 运行期 API 说明快照（冻结；旧清单没有该字段）。 */
   apiReview: ApiReviewSnapshot | null;
+  /** 观察到的首个异常或隔离触发线索，不是根因定论；旧清单没有该字段。 */
+  firstCause?: RunFirstCause | null;
+  /** 连续旅程摘要；旧清单/无 journey 运行没有该字段。 */
+  journey?: SuiteJourneySummary;
   apiErrorCatalog: { file: string; rules: number; errors: string[] } | null;
   summary: {
     total: number;
@@ -373,6 +381,8 @@ export function buildRunManifest(input: BuildRunManifestInput): RunManifest {
     preflight: summarizePreflight(report.preflight),
     designWarnings: copyWarningSummary(report.preflight?.designWarningSummary),
     apiReview: apiReviewSnapshot(input.testsPath),
+    firstCause: buildRunFirstCause(report),
+    ...(report.journey === undefined ? {} : { journey: report.journey }),
     apiErrorCatalog: report.apiErrorCatalog
       ? {
           file: report.apiErrorCatalog.file,
@@ -429,7 +439,8 @@ export function buildRunManifest(input: BuildRunManifestInput): RunManifest {
       apiErrorsDegraded: entry.apiErrorsDegraded,
       quarantined: entry.quarantined === true,
       retry: entry.retry ?? null,
-      evidence: entry.evidence
+      evidence: entry.evidence,
+      ...(entry.journey === undefined ? {} : { journey: entry.journey })
     }))
   };
 }
@@ -533,6 +544,7 @@ export function loadRunManifest(configDirAbs: string, fileName: string): RunMani
   if (typeof record.runId !== "string" || record.runId.trim() === "") {
     return { kind: "invalid", file, reason: "runId 缺失" };
   }
+  if ("firstCause" in record) record.firstCause = parseRunFirstCause(record.firstCause);
   return { kind: "ok", file, manifest: record as unknown as RunManifest };
 }
 

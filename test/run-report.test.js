@@ -755,3 +755,68 @@ test("updateTestsWorkbookWithResults: 独立执行结果 sheet，幂等且不动
     /未找到 tests.xlsx/
   );
 });
+
+test("task report: 连续旅程摘要进入 JSON 与 xlsx sheet", async () => {
+  const { runtime, store } = await setup();
+  const task = await store.createRegressionTask({
+    rootPath: runtime.project.rootDir,
+    refs: [{ caseSetId: "cs-1", featureKey: "f-1" }],
+    platforms: ["android"],
+    baseline: "latest",
+    createdBy: "cli"
+  });
+  const manifestFile = path.join(runtime.configDirAbs, "design", "runs", "run-journey.json");
+  fs.mkdirSync(path.dirname(manifestFile), { recursive: true });
+  fs.writeFileSync(
+    manifestFile,
+    JSON.stringify({
+      journey: {
+        id: "j1",
+        feature: "Order",
+        launches: 1,
+        stay: 2,
+        deepLink: 1,
+        walk: 1,
+        reset: 0,
+        fallbackResets: 0,
+        suspectedStateDependencies: 1,
+        caseCrashes: 1,
+        transitionCrashes: 2,
+        blockedByBootCrashLoop: ["case-4"]
+      }
+    })
+  );
+  const input = taskRunInput(task.id, "f-1", "Order", [
+    { caseId: "case-1", name: "A", status: "passed", traceId: "trace-1" }
+  ]);
+  input.run.manifestPath = manifestFile;
+  await store.recordSuiteRun({ rootPath: runtime.project.rootDir, ...input });
+  const report = await buildTaskRunReport(runtime, {
+    taskId: task.id,
+    stamp: "20261226-120000"
+  });
+  assert.equal(report.journey?.id, "j1");
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.load(fs.readFileSync(report.saved.xlsx));
+  const sheet = workbook.getWorksheet("连续旅程");
+  assert.ok(sheet);
+  const headers = [];
+  sheet.getRow(1).eachCell((cell) => headers.push(cell.value));
+  for (const header of [
+    "journeyId",
+    "feature",
+    "launches",
+    "stay",
+    "deepLink",
+    "walk",
+    "reset",
+    "fallbackResets",
+    "suspectedStateDependencies",
+    "caseCrashes",
+    "transitionCrashes",
+    "blockedByBootCrashLoop"
+  ]) {
+    assert.ok(headers.includes(header), header);
+  }
+  assert.equal(sheet.getRow(2).getCell(1).value, "j1");
+});

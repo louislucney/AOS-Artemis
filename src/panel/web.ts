@@ -11,6 +11,7 @@ import type {
   WebRunnerRecord
 } from "../db/types.js";
 import { formatBytes } from "../figma/retention.js";
+import { firstCauseGuidance, type RunFirstCause } from "../figma/first-cause.js";
 import type { Runtime } from "../runtime.js";
 import type { VerdictEnvironmentGroup } from "../tasks/verdict-exits.js";
 import { escapeHtml, maskSecret } from "../util.js";
@@ -153,6 +154,12 @@ export interface PanelWebDeps {
       args: Record<string, unknown>
     ) => Promise<{ content?: Array<{ type: string; text?: string }>; isError?: boolean }>;
   };
+  /** 测试注入：旅程确认时按需渲染 Figma 匹配屏；缺省走 renderFigmaScreenImages。 */
+  renderFigmaScreens?: (
+    runtime: Runtime,
+    fileKey: string,
+    screenIds: readonly string[]
+  ) => Promise<unknown>;
   /** 面板进程本机主机身份（用于拒绝跨主机项目导入；缺省不校验）。 */
   localHostId?: string | null;
   /** 存储回退说明（装配期 reason；运维页展示）。 */
@@ -1832,16 +1839,21 @@ function uiBadge(
   return `${status}${weight}${coverageChip}`;
 }
 
-/** 阻塞页度量 chip：命中率/恢复成功率/阻塞失败占比；无阻塞证据 → 空。 */
+/** 阻塞页度量 chip：命中率/恢复点击及验证结果/阻塞失败占比；无阻塞证据 → 空。 */
 function blockedBadge(metrics: PanelBatchSummary["blockedMetrics"]): string {
   if (metrics === undefined || metrics === null) return "";
   const rate = (numerator: number, denominator: number): string =>
     denominator > 0 ? `${Math.round((numerator / denominator) * 100)}%` : "—";
-  const recovery = `恢复 ${metrics.recoverySucceeded}/${metrics.recoveryAttempts}`;
+  const confirmed = metrics.recoveryConfirmed ?? 0;
+  const blocked = metrics.recoveryBlocked ?? 0;
+  const unverified = metrics.recoveryUnverified ?? Math.max(0, metrics.recoverySucceeded - confirmed - blocked);
+  const recovery =
+    `恢复尝试 ${metrics.recoveryAttempts} · 点击已执行 ${metrics.recoverySucceeded}` +
+    ` · 已确认清除 ${confirmed} · 仍阻塞 ${blocked} · 未验证 ${unverified}`;
   const title =
     `阻塞页命中 ${metrics.blockedCases}/${metrics.executed} 例（${rate(metrics.blockedCases, metrics.executed)}）` +
     ` · 阻塞失败 ${metrics.blockedFailures}/${metrics.failed}（${rate(metrics.blockedFailures, metrics.failed)}）` +
-    ` · 自动恢复成功 ${metrics.recoverySucceeded}/${metrics.recoveryAttempts}（${rate(metrics.recoverySucceeded, metrics.recoveryAttempts)}）`;
+    ` · ${recovery}`;
   const cls = metrics.blockedFailures > 0 ? "chip gate-fail" : "chip";
   return `<span class="${cls}" title="${escapeHtml(title)}">阻塞 ${metrics.blockedCases}/${metrics.executed} · ${recovery}</span>`;
 }
@@ -2970,9 +2982,70 @@ function renderSchedules(rootPath: string, detail: PanelProjectDetail, hostId: s
     .join("\n");
 }
 
+function renderFirstCause(cause: RunFirstCause | null, subtitle?: string, actions = ""): string {
+  if (cause === null) {
+    return cCard({ title: "首因线索", subtitle, body: '<p class="muted">未记录首因线索</p>' });
+  }
+  const rows = [
+    ["用例", `<code>${escapeHtml(cause.caseId)}</code> · ${escapeHtml(cause.name)}`],
+    ["状态", escapeHtml(runStatusLabel(cause.status))],
+    ["traceId", cause.traceId === null ? "未记录" : `<code>${escapeHtml(cause.traceId)}</code>`],
+    ["异常线索", escapeHtml(cause.reason)],
+    ["失败域 / 置信度", `${escapeHtml(failureDomainLabel(cause.failureDomain ?? "未知"))} / ${escapeHtml(confidenceLabel(cause.failureConfidence ?? "未知"))}`]
+  ];
+  if (cause.blockedPage !== null) {
+    rows.push(["阻塞页", `<code>${escapeHtml(cause.blockedPage.ruleId)}</code> · ${escapeHtml(cause.blockedPage.kind)} · ${escapeHtml(cause.blockedPage.summary)}`]);
+  }
+  if (cause.stalled !== null) {
+    rows.push(["执行停滞", `${escapeHtml(cause.stalled.kind)} · 探测 ${escapeHtml(String(cause.stalled.probes))} 次`]);
+  }
+  const skipped = cause.kind === "isolation"
+    ? `<h3>隔离跳过（未执行 ${cause.skippedCaseIds.length}）</h3>${cause.skippedCaseIds.length === 0
+        ? '<p class="muted">无隔离跳过用例</p>'
+        : `<ul>${cause.skippedCaseIds.map((id) => `<li><code>${escapeHtml(id)}</code></li>`).join("")}</ul>`}`
+    : "";
+  return cCard({
+    title: `首因线索 · ${cause.kind === "isolation" ? "隔离触发" : "首个失败"}`,
+    subtitle,
+    actions,
+    body: [
+      '<p class="muted">不是已证实根因；其他失败须独立复核；未执行不计通过/失败。</p>',
+      cTable({ columns: ["项", "线索"], rows }),
+      `<p>建议：${escapeHtml(firstCauseGuidance(cause))}</p>`,
+      skipped
+    ].join("\n")
+  });
+}
+
 function renderTaskPage(view: { rootPath: string; hostId: string | null; detail: PanelTaskDetail; flash?: string }): string {
   const { detail } = view;
   const task = detail.task;
+  const actionsOff =
+    currentShell.capabilities?.actions === false ||
+    currentShell.capabilities?.scopes?.tasks === false;
+  const terminal = ["stopped", "cancelled", "completed", "partial", "failed"].includes(task.status);
+  const firstCauseCards = detail.runs.map((run) => {
+    const cause = run.firstCause;
+    let actions = "";
+    if (!actionsOff && terminal && cause !== null) {
+      const unavailable: string[] = [];
+      if (!run.device?.trim()) unavailable.push("未记录设备");
+      if (!["ios", "android"].includes(run.platform) || !task.platforms.includes(run.platform)) unavailable.push("原平台信息不完整");
+      if (!run.caseSetId?.trim() || !run.featureKey?.trim() || !task.refs.some((ref) => ref.caseSetId === run.caseSetId && ref.featureKey === run.featureKey)) unavailable.push("原用例集引用不完整");
+      if (!run.failedCaseIds.includes(cause.caseId)) unavailable.push("首因用例与本批次失败记录不一致");
+      if (unavailable.length > 0) {
+        actions = `<span class="muted">定向重跑不可用：${escapeHtml(unavailable.join("；"))}</span>`;
+      } else {
+        const scope = `仅限定该批次的用例集 ${run.caseSetId} / 功能 ${run.featureKey} / 平台 ${run.platform} / 设备 ${run.device}；新建任务并保留原结果；需先处理阻塞。`;
+        actions = `<button class="c-button" type="button" data-task-action="rerun-first-cause" data-run-id="${escapeHtml(run.runId)}" data-confirm="${escapeHtml(`确认验证首因 ${cause.caseId}（1）？${scope}`)}">验证首因（1）</button>`;
+        if (cause.kind === "isolation" && cause.skippedCaseIds.length > 0) {
+          const count = new Set([cause.caseId, ...cause.skippedCaseIds]).size;
+          actions += ` <button class="c-button" type="button" data-task-action="rerun-affected" data-run-id="${escapeHtml(run.runId)}" data-confirm="${escapeHtml(`确认重跑受影响用例（${count}）：首因及隔离跳过用例？${scope}`)}">重跑受影响用例（${count}）</button>`;
+        }
+      }
+    }
+    return renderFirstCause(cause, `批次 ${run.runId} · ${run.platform} · 设备 ${run.device ?? "未记录"} · 用例集 ${run.caseSetId ?? "未记录"} / ${run.featureKey ?? "未记录"}`, actions);
+  }).join("\n");
   const refRows = detail.refs.map((ref) => [
     escapeHtml(ref.featureName ?? ref.featureKey),
     `<code>${escapeHtml(ref.caseSetId)}</code>`,
@@ -3160,9 +3233,6 @@ function renderTaskPage(view: { rootPath: string; hostId: string | null; detail:
           tone: task.priority > 0 ? "warning" : "neutral",
           title: "优先级（越大越先领取）"
         });
-        const actionsOff =
-          currentShell.capabilities?.actions === false ||
-          currentShell.capabilities?.scopes?.tasks === false;
         if (actionsOff) {
           return `<p>${badge} ${priorityBadge} <button class="c-button" type="button" disabled title="写动作未启用">任务动作</button> <span class="muted">写动作未启用：独立进程需 <code>AOS_PANEL_ACTIONS=1</code> 且仅 loopback；或使用 HTTP 模式。</span></p>`;
         }
@@ -3202,7 +3272,7 @@ function renderTaskPage(view: { rootPath: string; hostId: string | null; detail:
         ]
           .filter((part) => part !== "")
           .join(" ");
-        const actionsScript = `<script>(function(){var project=${projectJson};var taskId=${taskJson};var hostId=${JSON.stringify(view.hostId).replace(/</g, "\\u003c")};var statusEl=document.getElementById('task-action-status');function show(m,ok){statusEl.textContent=m;statusEl.className=ok?'c-banner c-banner-accent':'c-banner c-banner-warn';statusEl.hidden=false;}var paths={stop:'/panel/api/tasks/stop',release:'/panel/api/tasks/release',rerun:'/panel/api/tasks/rerun','rerun-failed':'/panel/api/tasks/rerun',cancel:'/panel/api/tasks/cancel'};var noteEl=document.getElementById('task-cancel-note');function aosBindTaskActions(){document.querySelectorAll('[data-task-action]').forEach(function(b){if(b.getAttribute('data-aos-bound')==='1')return;b.setAttribute('data-aos-bound','1');b.addEventListener('click',function(){var action=b.getAttribute('data-task-action');window.aosInlineConfirm(b,b.getAttribute('data-confirm')||'确认执行该动作？',function(){b.disabled=true;fetch(paths[action],{method:'POST',headers:{'Content-Type':'application/json','X-AOS-Console':'1'},body:JSON.stringify({project:project,taskId:taskId,host:hostId,failedOnly:action==='rerun-failed',note:action==='cancel'&&noteEl?noteEl.value:undefined})}).then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j};});}).then(function(res){if(!res.ok||res.j.ok===false){throw new Error((res.j&&res.j.error)||('HTTP '+res.status));}if(action==='rerun'||action==='rerun-failed'){var newId=res.j.task&&res.j.task.id?res.j.task.id:'';window.aosFlash&&aosFlash((action==='rerun-failed'?'已创建只重跑失败用例的任务 ':'已重新派发新任务 ')+newId+' · 已写入审计');location.href='/panel?project='+encodeURIComponent(project)+'&section=tasks&task='+encodeURIComponent(newId)+${JSON.stringify(hostSuffix(view.hostId))};return;}window.aosFlash&&aosFlash(action==='stop'?'已请求停止（等待执行机确认） · 已写入审计':action==='cancel'?(res.j&&res.j.status==='cancelled'?'任务已取消':'已请求取消（等待执行机确认）')+' · 已写入审计':'已释放任务回队列 · 已写入审计');location.reload();}).catch(function(e){b.disabled=false;show('动作失败：'+(e&&e.message?e.message:e),false);});});});});}window.aosBindTaskActions=aosBindTaskActions;var prevHook=window.aosOnRefresh;window.aosOnRefresh=function(){aosBindTaskActions();if(typeof prevHook==='function')prevHook();};aosBindTaskActions();})();</script>`;
+        const actionsScript = `<script>(function(){var project=${projectJson};var taskId=${taskJson};var hostId=${JSON.stringify(view.hostId).replace(/</g, "\\u003c")};var statusEl=document.getElementById('task-action-status');function show(m,ok){statusEl.textContent=m;statusEl.className=ok?'c-banner c-banner-accent':'c-banner c-banner-warn';statusEl.hidden=false;}var paths={stop:'/panel/api/tasks/stop',release:'/panel/api/tasks/release',rerun:'/panel/api/tasks/rerun','rerun-failed':'/panel/api/tasks/rerun','rerun-first-cause':'/panel/api/tasks/rerun','rerun-affected':'/panel/api/tasks/rerun',cancel:'/panel/api/tasks/cancel'};var noteEl=document.getElementById('task-cancel-note');function aosBindTaskActions(){document.querySelectorAll('[data-task-action]').forEach(function(b){if(b.getAttribute('data-aos-bound')==='1')return;b.setAttribute('data-aos-bound','1');b.addEventListener('click',function(){var action=b.getAttribute('data-task-action');window.aosInlineConfirm(b,b.getAttribute('data-confirm')||'确认执行该动作？',function(){b.disabled=true;fetch(paths[action],{method:'POST',headers:{'Content-Type':'application/json','X-AOS-Console':'1'},body:JSON.stringify({project:project,taskId:taskId,host:hostId,failedOnly:action==='rerun-failed',runId:action==='rerun-first-cause'||action==='rerun-affected'?b.getAttribute('data-run-id'):undefined,rerunScope:action==='rerun-first-cause'?'first-cause':action==='rerun-affected'?'affected':undefined,note:action==='cancel'&&noteEl?noteEl.value:undefined})}).then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j};});}).then(function(res){if(!res.ok||res.j.ok===false){throw new Error((res.j&&res.j.error)||('HTTP '+res.status));}if(action==='rerun'||action==='rerun-failed'||action==='rerun-first-cause'||action==='rerun-affected'){var newId=res.j.task&&res.j.task.id?res.j.task.id:'';window.aosFlash&&aosFlash((action==='rerun-failed'?'已创建只重跑失败用例的任务 ':action==='rerun-first-cause'?'已创建首因验证任务 ':action==='rerun-affected'?'已创建受影响用例重跑任务 ':'已重新派发新任务 ')+newId+' · 已写入审计');location.href='/panel?project='+encodeURIComponent(project)+'&section=tasks&task='+encodeURIComponent(newId)+${JSON.stringify(hostSuffix(view.hostId))};return;}window.aosFlash&&aosFlash(action==='stop'?'已请求停止（等待执行机确认） · 已写入审计':action==='cancel'?(res.j&&res.j.status==='cancelled'?'任务已取消':'已请求取消（等待执行机确认）')+' · 已写入审计':'已释放任务回队列 · 已写入审计');location.reload();}).catch(function(e){b.disabled=false;show('动作失败：'+(e&&e.message?e.message:e),false);});});});});}window.aosBindTaskActions=aosBindTaskActions;var prevHook=window.aosOnRefresh;window.aosOnRefresh=function(){aosBindTaskActions();if(typeof prevHook==='function')prevHook();};aosBindTaskActions();})();</script>`;
         return [
           `<p id="task-actions">${badge} ${priorityBadge} ${buttons}${cancellable ? ' <label class="muted">取消备注 <input type="text" id="task-cancel-note" size="24" placeholder="可选（写入任务与审计）"></label>' : ""}</p>`,
           `<p id="task-action-status" role="status" class="c-banner" hidden></p>`,
@@ -3334,6 +3404,9 @@ function renderTaskPage(view: { rootPath: string; hostId: string | null; detail:
         "暂无运行（触发执行见下方指引）"
       ),
       "</section>",
+      ...(detail.runs.length === 0
+        ? []
+        : ['<section id="first-cause">', "<h2>首因线索</h2>", firstCauseCards, "</section>"]),
       '<section id="cross">',
       "<h2>跨端差异</h2>",
       renderTable(["用例", "名称", "结果"], crossRows, "两端结果一致（或仅单端运行）"),
@@ -4409,6 +4482,9 @@ function renderBatchPage(view: { rootPath: string; hostId: string | null; detail
       failureDomains,
       "</section>",
       readinessBody,
+      ...(detail.firstCause === null
+        ? []
+        : [renderFirstCause(detail.firstCause, `批次 ${detail.runId ?? detail.file}`)]),
       '<section id="cases">',
       "<h2>用例结果</h2>",
       cTable({

@@ -13,7 +13,27 @@ import { exportProjectData, type ExportWhat } from "../export/index.js";
 import { errorMessage, log, maskSecret, writeFileAtomic } from "../util.js";
 import { importTestDocument, type ImportColumns } from "../workflow/excel-import.js";
 import { designAssistedImport } from "../workflow/design-enrich.js";
-import { figmaExtractFlows, type ExtractFlowsArgs } from "../figma/flows.js";
+import { planJourneyFromReport, type JourneyRowMeta } from "../workflow/journey-from-report.js";
+import { readCaseSheet } from "../workflow/excel.js";
+import {
+  figmaExtractFlows,
+  renderFigmaScreenImages,
+  type ExtractFlowsArgs
+} from "../figma/flows.js";
+import { loadDesignFlowGraph, readFlowDocumentMeta } from "../figma/design-store.js";
+import { designFlowsPath } from "../figma/design-source.js";
+import { deepLinksPath, loadDeepLinks, type DeepLinkConfig } from "../figma/deep-links.js";
+import {
+  isStructureStale,
+  isVisualStale,
+  structureFingerprint,
+  visualFingerprint,
+  writeJourneyPlan,
+  type JourneyOverrides,
+  type JourneyPlan
+} from "../figma/journey.js";
+import { resolveJourneyForRun, writeTaskJourneyPlan } from "../figma/task-journey.js";
+import { sanitizeScreenId } from "../design/screens.js";
 import { listFigmaFrames } from "../figma/inventory.js";
 import { penExtractFlows, type PenExtractFlowsArgs } from "../pen/flows.js";
 import type { Runtime } from "../runtime.js";
@@ -457,6 +477,311 @@ export async function handleRunnerJobRequest(
   };
 }
 
+async function panelRuntimeForAction(
+  deps: PanelWebDeps,
+  rootPath: string
+): Promise<Runtime | null> {
+  if (deps.runtimeFor === undefined) return null;
+  try {
+    return await deps.runtimeFor(rootPath);
+  } catch {
+    return null;
+  }
+}
+
+async function resolveJourneyExcelPath(
+  deps: PanelWebDeps,
+  rootPath: string,
+  payload: Record<string, unknown>
+): Promise<{ excelPath: string } | { status: number; error: string }> {
+  const assetId = typeof payload.assetId === "string" ? payload.assetId.trim() : "";
+  if (assetId !== "") {
+    const assets = await deps.store.listWebAssets(rootPath, "excel").catch(() => []);
+    const asset = assets.find((entry) => entry.id === assetId);
+    if (asset === undefined) return { status: 404, error: "Excel 资产不存在" };
+    return { excelPath: asset.storagePath };
+  }
+  const raw = typeof payload.excelPath === "string" ? payload.excelPath.trim() : "";
+  if (raw === "") return { status: 400, error: "缺少 assetId 或 excelPath" };
+  return { excelPath: path.isAbsolute(raw) ? raw : path.resolve(rootPath, raw) };
+}
+
+function journeyColumnsFromPayload(
+  payload: Record<string, unknown>
+): Record<string, string> | undefined {
+  const raw = payload.columns;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === "string" && value.trim() !== "") out[key] = value.trim();
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function journeyOverridesFromPayload(payload: Record<string, unknown>): JourneyOverrides | undefined {
+  const raw = payload.overrides;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const record = raw as { forceReset?: unknown; disableWalk?: unknown };
+  const strings = (value: unknown): string[] =>
+    Array.isArray(value)
+      ? value.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "").map((entry) => entry.trim())
+      : [];
+  const forceReset = strings(record.forceReset);
+  const disableWalk = strings(record.disableWalk);
+  if (forceReset.length === 0 && disableWalk.length === 0) return undefined;
+  return {
+    ...(forceReset.length > 0 ? { forceReset } : {}),
+    ...(disableWalk.length > 0 ? { disableWalk } : {})
+  };
+}
+
+function journeyDeepLinksFromPayload(payload: Record<string, unknown>): DeepLinkConfig | undefined {
+  const raw = payload.deepLinks;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const record = raw as { links?: unknown };
+  if (!Array.isArray(record.links)) return undefined;
+  const links: DeepLinkConfig["links"] = [];
+  for (const item of record.links) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+    const entry = item as { screenId?: unknown; screenName?: unknown; url?: unknown };
+    if (typeof entry.url !== "string") continue;
+    const url = entry.url.trim();
+    if (url === "" || !/^[a-z][a-z0-9+.-]*:/i.test(url)) continue;
+    const screenId =
+      typeof entry.screenId === "string" && entry.screenId.trim() !== ""
+        ? entry.screenId.trim()
+        : undefined;
+    const screenName =
+      typeof entry.screenName === "string" && entry.screenName.trim() !== ""
+        ? entry.screenName.trim()
+        : undefined;
+    if (screenId === undefined && screenName === undefined) continue;
+    links.push({
+      ...(screenId === undefined ? {} : { screenId }),
+      ...(screenName === undefined ? {} : { screenName }),
+      url
+    });
+  }
+  return { schemaVersion: 1, links };
+}
+
+function isJourneyPlanShape(raw: unknown): raw is JourneyPlan {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const record = raw as Partial<JourneyPlan>;
+  return (
+    record.schemaVersion === 2 &&
+    typeof record.id === "string" &&
+    record.id.trim() !== "" &&
+    typeof record.structureFingerprint === "string" &&
+    typeof record.visualFingerprint === "string" &&
+    Array.isArray(record.cases) &&
+    Array.isArray(record.transitions)
+  );
+}
+
+async function readJourneyRowMeta(excelPath: string): Promise<Record<number, JourneyRowMeta>> {
+  const meta: Record<number, JourneyRowMeta> = {};
+  try {
+    const sheet = await readCaseSheet(excelPath);
+    const mapping = suggestExcelMapping(sheet.headers);
+    const indexOf = (field: keyof typeof mapping): number => {
+      const header = mapping[field];
+      if (header === undefined) return -1;
+      const wanted = normalizeExcelHeader(header);
+      return sheet.headers.findIndex((entry) => normalizeExcelHeader(entry) === wanted);
+    };
+    const pre = indexOf("preconditions");
+    const data = indexOf("testData");
+    const related = indexOf("relatedTc");
+    sheet.rows.forEach((cells, rowIndex) => {
+      const rowNumber = rowIndex + 2;
+      const preconditions = pre >= 0 ? (cells[pre] ?? "").trim() : "";
+      const testData = data >= 0 ? (cells[data] ?? "").trim() : "";
+      const relatedRaw = related >= 0 ? (cells[related] ?? "").trim() : "";
+      const relatedCases =
+        relatedRaw === ""
+          ? []
+          : relatedRaw
+              .split(/[\n,，、;；]+/)
+              .map((entry) => entry.trim())
+              .filter((entry) => entry !== "" && !/^[A-Z][A-Z0-9]+-\d+$/.test(entry));
+      meta[rowNumber] = {
+        ...(preconditions === "" ? {} : { preconditions }),
+        ...(testData === "" ? {} : { testData }),
+        relatedCases
+      };
+    });
+  } catch {
+    /* 读不到行元数据不影响旅程生成 */
+  }
+  return meta;
+}
+
+function journeyPlanIdFor(report: { source: { excelSha8: string } }, feature: string): string {
+  return sanitizeScreenId(`journey-${report.source.excelSha8}-${feature === "" ? "all" : feature}`);
+}
+
+async function previewJourneyAction(
+  deps: PanelWebDeps,
+  rootPath: string,
+  payload: Record<string, unknown>
+): Promise<PanelWebResponse> {
+  const runtime = await panelRuntimeForAction(deps, rootPath);
+  if (runtime === null) return json(409, { ok: false, error: "无法加载项目运行时" });
+  const resolved = await resolveJourneyExcelPath(deps, rootPath, payload);
+  if ("error" in resolved) return json(resolved.status, { ok: false, error: resolved.error });
+  const columns = journeyColumnsFromPayload(payload);
+  const preview = await designAssistedImport(runtime, {
+    excelPath: resolved.excelPath,
+    save: false,
+    ...(columns === undefined ? {} : { columns })
+  });
+  if (!preview.ok) {
+    return json(400, {
+      ok: false,
+      error: preview.error,
+      ...(preview.report === undefined ? {} : { report: preview.report })
+    });
+  }
+  const graph = loadDesignFlowGraph(runtime.configDirAbs, {
+    flowsPath: designFlowsPath(runtime)
+  });
+  if (graph === null) return json(400, { ok: false, error: "缺少可用的 flows.json，请先提取设计稿" });
+  const feature = typeof payload.feature === "string" ? payload.feature.trim() : "";
+  const deepLinks = loadDeepLinks(runtime.configDirAbs);
+  const rowMeta = await readJourneyRowMeta(resolved.excelPath);
+  const built = planJourneyFromReport({
+    report: preview.report,
+    graph,
+    ...(feature === "" ? {} : { feature }),
+    id: journeyPlanIdFor(preview.report, feature),
+    rowMeta,
+    deepLinks
+  });
+  return json(200, {
+    ok: true,
+    plan: built.plan,
+    excluded: built.excluded,
+    warnings: built.warnings,
+    reportSummary: preview.report.summary,
+    deepLinks,
+    structureFingerprint: built.plan.structureFingerprint,
+    visualFingerprint: built.plan.visualFingerprint
+  });
+}
+
+async function confirmJourneyAction(
+  deps: PanelWebDeps,
+  rootPath: string,
+  payload: Record<string, unknown>
+): Promise<PanelWebResponse> {
+  const runtime = await panelRuntimeForAction(deps, rootPath);
+  if (runtime === null) return json(409, { ok: false, error: "无法加载项目运行时" });
+  const resolved = await resolveJourneyExcelPath(deps, rootPath, payload);
+  if ("error" in resolved) return json(resolved.status, { ok: false, error: resolved.error });
+  const columns = journeyColumnsFromPayload(payload);
+  const preview = await designAssistedImport(runtime, {
+    excelPath: resolved.excelPath,
+    save: false,
+    ...(columns === undefined ? {} : { columns })
+  });
+  if (!preview.ok) return json(400, { ok: false, error: preview.error });
+  const graph = loadDesignFlowGraph(runtime.configDirAbs, {
+    flowsPath: designFlowsPath(runtime)
+  });
+  if (graph === null) return json(400, { ok: false, error: "缺少可用的 flows.json，请先提取设计稿" });
+  const currentStructure = structureFingerprint(graph);
+  const currentVisual = visualFingerprint(graph);
+  const feature = typeof payload.feature === "string" ? payload.feature.trim() : "";
+  const providedPlan = isJourneyPlanShape(payload.plan) ? payload.plan : null;
+  const parsedDeepLinks = journeyDeepLinksFromPayload(payload);
+  const deepLinks = parsedDeepLinks ?? loadDeepLinks(runtime.configDirAbs);
+  const overrides = journeyOverridesFromPayload(payload);
+  const rowMeta = await readJourneyRowMeta(resolved.excelPath);
+  const fresh = planJourneyFromReport({
+    report: preview.report,
+    graph,
+    ...(feature === "" ? {} : { feature }),
+    id: providedPlan?.id ?? journeyPlanIdFor(preview.report, feature),
+    rowMeta,
+    deepLinks,
+    ...(overrides === undefined ? {} : { overrides })
+  });
+  const plan =
+    providedPlan !== null &&
+    overrides === undefined &&
+    parsedDeepLinks === undefined
+      ? providedPlan
+      : fresh.plan;
+  if (isStructureStale(plan, currentStructure)) {
+    return json(409, {
+      ok: false,
+      error: "旅程计划结构已变更（设计屏/边已更新），请重新生成旅程计划",
+      code: "journey-stale"
+    });
+  }
+  if (fresh.excluded.length > 0 && payload.allowUnmapped !== true) {
+    return json(409, {
+      ok: false,
+      needs: "info",
+      category: "journey-unmapped",
+      excluded: fresh.excluded,
+      questions: [
+        "存在未完成匹配/待人工确认的行：请先确认映射，或传 allowUnmapped:true 让未匹配行按旧路径执行"
+      ]
+    });
+  }
+  if (parsedDeepLinks !== undefined) {
+    await mkdir(path.dirname(deepLinksPath(runtime.configDirAbs)), { recursive: true });
+    writeFileAtomic(
+      deepLinksPath(runtime.configDirAbs),
+      `${JSON.stringify({ schemaVersion: 1, links: parsedDeepLinks.links }, null, 2)}\n`
+    );
+  }
+  if (overrides !== undefined) {
+    const dir = path.join(runtime.configDirAbs, "design", "journeys");
+    await mkdir(dir, { recursive: true });
+    writeFileAtomic(
+      path.join(dir, `${sanitizeScreenId(plan.id)}.overrides.json`),
+      `${JSON.stringify(overrides, null, 2)}\n`
+    );
+  }
+  const planPath = writeJourneyPlan(runtime.configDirAbs, plan);
+  const flowMeta = readFlowDocumentMeta(runtime.configDirAbs, {
+    flowsPath: designFlowsPath(runtime)
+  });
+  if (flowMeta?.fileKey !== null && flowMeta?.fileKey !== undefined) {
+    const screenIds = [
+      ...new Set(
+        plan.cases.flatMap((entry) => [
+          ...(entry.startScreenId === null ? [] : [entry.startScreenId]),
+          ...entry.targetScreenIds
+        ])
+      )
+    ];
+    if (screenIds.length > 0) {
+      try {
+        if (deps.renderFigmaScreens !== undefined) {
+          await deps.renderFigmaScreens(runtime, flowMeta.fileKey, screenIds);
+        } else {
+          await renderFigmaScreenImages(runtime, flowMeta.fileKey, screenIds);
+        }
+      } catch (error) {
+        log(`旅程确认按需渲染设计屏失败: ${errorMessage(error)}`);
+      }
+    }
+  }
+  const visualUpdated = isVisualStale(plan, currentVisual);
+  return json(200, {
+    ok: true,
+    id: plan.id,
+    path: planPath,
+    summary: { cases: plan.cases.length, excluded: fresh.excluded.length },
+    ...(visualUpdated ? { visualUpdated: true } : {}),
+    ...(fresh.excluded.length > 0 ? { excluded: fresh.excluded } : {})
+  });
+}
+
 export async function handlePanelActionRequest(
   request: PanelActionRequest,
   deps: PanelWebDeps
@@ -855,6 +1180,17 @@ export async function handlePanelActionRequest(
       );
       if (response.status === 200) scopedDeps.cache?.clear();
       await auditPanel(scopedDeps, resolved.rootPath, "action.import", response);
+      return response;
+    }
+    if (request.url.pathname === "/panel/api/journeys/preview") {
+      const response = await previewJourneyAction(scopedDeps, resolved.rootPath, payload);
+      if (response.status === 200) scopedDeps.cache?.clear();
+      return response;
+    }
+    if (request.url.pathname === "/panel/api/journeys/confirm") {
+      const response = await confirmJourneyAction(scopedDeps, resolved.rootPath, payload);
+      if (response.status === 200) scopedDeps.cache?.clear();
+      await auditPanel(scopedDeps, resolved.rootPath, "action.journeys.confirm", response);
       return response;
     }
     return json(404, { error: "not found" });
@@ -2227,6 +2563,22 @@ async function createTask(
     targetHost?.id ??
     targetProject?.hostId ??
     (explicitHost ? null : (deps.store.localHostId ?? null));
+  const journeyIdRaw = typeof payload.journeyId === "string" ? payload.journeyId.trim() : "";
+  let journeyPlanForTask: JourneyPlan | null = null;
+  if (journeyIdRaw !== "") {
+    const runtime = await panelRuntimeForAction(deps, rootPath);
+    if (runtime === null) {
+      return json(409, { ok: false, error: "无法加载项目运行时以校验旅程计划" });
+    }
+    const resolution = resolveJourneyForRun(runtime, { journeyId: journeyIdRaw });
+    if (resolution === null) {
+      return json(404, { ok: false, error: `未找到旅程计划 ${journeyIdRaw}` });
+    }
+    if ("error" in resolution) {
+      return json(409, { ok: false, error: resolution.error });
+    }
+    journeyPlanForTask = resolution.plan;
+  }
   const task = await taskStore.createRegressionTask({
     rootPath,
     refs,
@@ -2252,6 +2604,17 @@ async function createTask(
     });
   } catch {
     /* plan sidecar 是审计/门禁辅助，不阻断已创建任务 */
+  }
+  if (journeyPlanForTask !== null) {
+    try {
+      writeTaskJourneyPlan(rootPath, task.id, journeyPlanForTask);
+    } catch (error) {
+      return json(500, {
+        ok: false,
+        error: `写入任务旅程旁车失败：${errorMessage(error)}`,
+        task
+      });
+    }
   }
   return json(200, { ok: true, task, ...(warnings.length > 0 ? { warnings } : {}) });
 }

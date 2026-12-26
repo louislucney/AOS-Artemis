@@ -20,6 +20,7 @@ import {
   readTaskExecutionPlan,
   writeTaskExecutionPlanForTask
 } from "../../figma/task-execution-plan.js";
+import { readTaskJourneyPlan } from "../../figma/task-journey.js";
 import { leaseTokenMatches } from "./lease-token.js";
 import { errorMessage, logWarn, writeFileAtomic } from "../../util.js";
 import { RunnerControlError } from "./errors.js";
@@ -378,6 +379,7 @@ export class SuiteControlService {
       documents,
       flows,
       taskPlan: readTaskExecutionPlan(rootPath, taskId),
+      journeyPlan: readTaskJourneyPlan(rootPath, taskId),
       appAsset,
       materialsAsset
     };

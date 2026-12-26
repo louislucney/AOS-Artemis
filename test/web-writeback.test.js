@@ -1448,3 +1448,48 @@ test("维度上限按实际使用单元格：样式-only 远行不拒绝，maxRo
   assert.deepEqual(headerValues(sheet).slice(3, 11), SYSTEM_HEADERS);
   assert.equal(cellText(sheet.getCell("F2").value), "PASS");
 });
+
+test("writeback: extraColumns 追加连续旅程摘要列，不传时保持固定 8 列", async (t) => {
+  const dir = await tempDir(t);
+  const file = path.join(dir, "journey.xlsx");
+  await writeWorkbook(file, {
+    headers: [...BASE_HEADERS],
+    rows: [
+      ["TC-1", "A", "step"],
+      ["TC-2", "B", "step"]
+    ]
+  });
+  const result = await writebackWorkbook({
+    workbookPath: file,
+    assetId: "asset-j",
+    sheetName: "用例",
+    caseIdHeader: "用例编号",
+    extraColumns: [{ key: "journey", header: "执行｜连续旅程" }],
+    rows: [
+      { caseId: "TC-1", values: { result: "PASS" }, extraValues: { journey: "launches=1 stay=2" } },
+      { caseId: "TC-2", values: { result: "FAIL" }, extraValues: { journey: "launches=2 stay=0" } }
+    ],
+    lastSystemValue: async () => null
+  });
+  assert.equal(result.failed, 0);
+  assert.deepEqual(result.columns, [...SYSTEM_HEADERS, "执行｜连续旅程"]);
+  const sheet = await readSheet(file);
+  let journeyColumn = 0;
+  sheet.getRow(1).eachCell((cell, column) => {
+    if (cellText(cell.value) === "执行｜连续旅程") journeyColumn = column;
+  });
+  assert.ok(journeyColumn > 0);
+  assert.equal(cellText(sheet.getRow(2).getCell(journeyColumn).value), "launches=1 stay=2");
+
+  const plain = path.join(dir, "plain.xlsx");
+  await writeWorkbook(plain, { headers: [...BASE_HEADERS] });
+  const plainResult = await writebackWorkbook({
+    workbookPath: plain,
+    assetId: "asset-p",
+    sheetName: "用例",
+    caseIdHeader: "用例编号",
+    rows: [{ caseId: "TC-1", values: { result: "PASS" } }],
+    lastSystemValue: async () => null
+  });
+  assert.deepEqual(plainResult.columns, SYSTEM_HEADERS);
+});
