@@ -17,7 +17,7 @@ import type { TaskFailedItem, TaskScriptAdherenceSummary, TaskStatus } from "../
 import type { SuiteRunRecord, TaskStatRecord } from "../db/types.js";
 import type { Runtime } from "../runtime.js";
 import { outcomeOf, type TaskOutcome } from "../tasks/outcome.js";
-import { errorMessage, writeFileAtomic } from "../util.js";
+import { errorMessage, logWarn, writeFileAtomic } from "../util.js";
 import { resolveDesignWarnings, type WarningSummary } from "../design/warnings.js";
 import { loadDesignFlowGraph, loadGeneratedCases, type GeneratedCase } from "./design-store.js";
 import { designFlowsPath } from "./design-source.js";
@@ -992,8 +992,8 @@ export async function buildTaskRunReport(
         if (parsed.journey !== undefined && parsed.journey !== null) {
           taskJourney = parsed.journey;
         }
-      } catch {
-        /* 清单缺失/损坏不阻断报告 */
+      } catch (error) {
+        logWarn(`读取批次清单旅程摘要失败（不阻断报告）：${errorMessage(error)}`);
       }
     }
     const cause = parseRunFirstCause(run.firstCause);

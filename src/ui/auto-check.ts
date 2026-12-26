@@ -70,7 +70,7 @@ function readNativeTraceSteps(traceDir: string): TraceStep[] {
       });
       if (out.length > 0) return out;
     } catch {
-      /* try next native artifact */
+      continue;
     }
   }
   return [];
@@ -93,7 +93,7 @@ function readTraceSteps(traceDir: string): TraceStep[] {
       }));
     if (steps.length > 0) return steps;
   } catch {
-    /* fall back to native artifacts */
+    return readNativeTraceSteps(traceDir);
   }
   return readNativeTraceSteps(traceDir);
 }

@@ -608,8 +608,8 @@ export function materializeTaskDocuments(
   if (bundle.journeyPlan !== undefined && bundle.journeyPlan !== null) {
     try {
       writeTaskJourneyPlan(runtime.project.rootDir, bundle.task.id, bundle.journeyPlan);
-    } catch {
-      /* 只读/满盘项目：不阻断，suite run 会按旁车缺省走旧路径 */
+    } catch (error) {
+      logWarn(`任务旅程旁车落盘失败（不阻断旧路径）：${errorMessage(error)}`);
     }
   }
   if (bundle.documents !== undefined && bundle.documents.length > 0) {

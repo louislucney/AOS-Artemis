@@ -612,7 +612,7 @@ async function readJourneyRowMeta(excelPath: string): Promise<Record<number, Jou
       };
     });
   } catch {
-    /* 读不到行元数据不影响旅程生成 */
+    return meta;
   }
   return meta;
 }

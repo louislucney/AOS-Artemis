@@ -111,7 +111,7 @@ function tryNativeArtifact(traceDir: string, graph: FlowGraph): ObservedScreen |
       const observed = observeScreenInText(graph, texts.join(" "));
       if (observed.matchedBy !== "none") return observed;
     } catch {
-      /* try next artifact */
+      continue;
     }
   }
   return null;
