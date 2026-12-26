@@ -4,7 +4,7 @@ import path from "node:path";
 
 import { sanitizeScreenId } from "../design/screens.js";
 import { writeFileAtomic } from "../util.js";
-import type { DeepLinkConfig } from "./deep-links.js";
+import { resolveDeepLinkFromConfig, type DeepLinkConfig } from "./deep-links.js";
 import type { FlowEdge, FlowGraph } from "./flows.js";
 
 export type JourneyTransitionKind = "stay" | "deep-link" | "walk" | "reset";
@@ -16,14 +16,7 @@ export interface JourneyWalkStep {
   toScreenId?: string;
 }
 
-export type JourneyTransitionStep =
-  | { action: "openUrl"; url: string }
-  | {
-      action: "tap" | "back" | "wait";
-      edgeId?: string;
-      targetText?: string;
-      toScreenId?: string;
-    };
+export type JourneyTransitionStep = { action: "openUrl"; url: string } | JourneyWalkStep;
 
 export interface JourneyTransition {
   fromScreenId: string | null;
@@ -82,13 +75,6 @@ const MAX_WALK_STEPS = 4;
 
 function keyOf(value: string): string {
   return value.trim().toLowerCase();
-}
-
-function normalizeScreenKey(value: string): string {
-  return value
-    .normalize("NFKC")
-    .toLowerCase()
-    .replace(/[\s_\-－–—]+/g, "");
 }
 
 export function orderByRelatedCases(cases: JourneyCaseInput[]): {
@@ -282,35 +268,17 @@ export function visualFingerprint(graph: FlowGraph): string {
   return createHash("sha256").update(JSON.stringify({ screens, edges })).digest("hex");
 }
 
-function uniqueUrl(urls: readonly string[]): string | null {
-  const unique = [...new Set(urls)];
-  return unique.length === 1 ? unique[0]! : null;
-}
-
-function resolveDeepLinkFromConfig(
+function resolveJourneyDeepLink(
   config: DeepLinkConfig | undefined,
   graph: FlowGraph,
   screenId: string | null
 ): string | null {
   if (config === undefined || screenId === null) return null;
-  const byId = uniqueUrl(
-    config.links.filter((entry) => entry.screenId === screenId).map((entry) => entry.url)
-  );
-  if (byId !== null) return byId;
   const screen = graph.screens.find((entry) => entry.id === screenId);
-  if (screen === undefined) return null;
-  const wanted = normalizeScreenKey(screen.name);
-  if (wanted === "") return null;
-  return uniqueUrl(
-    config.links
-      .filter(
-        (entry) =>
-          entry.screenId === undefined &&
-          entry.screenName !== undefined &&
-          normalizeScreenKey(entry.screenName) === wanted
-      )
-      .map((entry) => entry.url)
-  );
+  return resolveDeepLinkFromConfig(config, {
+    id: screenId,
+    name: screen?.name ?? null
+  });
 }
 
 export function buildJourneyPlan(input: {
@@ -373,7 +341,7 @@ export function buildJourneyPlan(input: {
       });
       return;
     }
-    const deepLinkUrl = resolveDeepLinkFromConfig(
+    const deepLinkUrl = resolveJourneyDeepLink(
       input.deepLinks,
       input.graph,
       current.startScreenId

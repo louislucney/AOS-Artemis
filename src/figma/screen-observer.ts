@@ -93,26 +93,57 @@ function tryRunJson(traceDir: string, graph: FlowGraph): ObservedScreen | null {
   }
 }
 
-function tryNativeArtifact(traceDir: string, graph: FlowGraph): ObservedScreen | null {
+export interface NativeTraceTextStep {
+  step: number;
+  screen: string;
+  thought?: string;
+}
+
+export function readNativeTraceTextSteps(traceDir: string): NativeTraceTextStep[] {
   for (const name of ["native-ios.json", "native-android.json"]) {
     try {
       const parsed = JSON.parse(fs.readFileSync(path.join(traceDir, name), "utf-8")) as {
-        steps?: Array<{ actual?: { texts?: unknown } }>;
+        steps?: unknown;
       };
-      if (!Array.isArray(parsed.steps) || parsed.steps.length === 0) continue;
-      const last = parsed.steps[parsed.steps.length - 1];
-      if (last === null || typeof last !== "object" || Array.isArray(last)) continue;
-      const texts = Array.isArray(last.actual?.texts)
-        ? (last.actual.texts as unknown[]).filter((entry): entry is string => typeof entry === "string")
-        : [];
-      if (texts.length === 0) continue;
-      const observed = observeScreenInText(graph, texts.join(" "));
-      if (observed.matchedBy !== "none") return observed;
+      if (!Array.isArray(parsed.steps)) continue;
+      const out: NativeTraceTextStep[] = [];
+      parsed.steps.forEach((raw, index) => {
+        if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return;
+        const step = raw as {
+          index?: unknown;
+          actual?: { texts?: unknown };
+          expected?: { hints?: unknown };
+        };
+        const texts = Array.isArray(step.actual?.texts)
+          ? (step.actual.texts as unknown[]).filter((entry): entry is string => typeof entry === "string")
+          : [];
+        if (texts.length === 0) return;
+        const hints = Array.isArray(step.expected?.hints)
+          ? (step.expected.hints as unknown[]).filter((entry): entry is string => typeof entry === "string")
+          : [];
+        out.push({
+          step: typeof step.index === "number" ? step.index + 1 : index + 1,
+          screen: texts.join(" "),
+          ...(hints.length > 0 ? { thought: hints.join(" ") } : {})
+        });
+      });
+      if (out.length > 0) return out;
     } catch {
       continue;
     }
   }
-  return null;
+  return [];
+}
+
+function tryNativeArtifact(traceDir: string, graph: FlowGraph): ObservedScreen | null {
+  const steps = readNativeTraceTextSteps(traceDir);
+  if (steps.length === 0) return null;
+  const last = steps[steps.length - 1]!;
+  const observed = observeScreenInText(
+    graph,
+    `${last.screen}${last.thought === undefined ? "" : ` ${last.thought}`}`
+  );
+  return observed.matchedBy === "none" ? null : observed;
 }
 
 export function observeScreenFromTraceDir(traceDir: string, graph: FlowGraph): ObservedScreen {

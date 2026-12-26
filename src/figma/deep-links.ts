@@ -65,11 +65,10 @@ function uniqueUrl(urls: readonly string[]): string | null {
   return unique.length === 1 ? unique[0]! : null;
 }
 
-export function resolveDeepLink(
-  configDirAbs: string,
+export function resolveDeepLinkFromConfig(
+  config: DeepLinkConfig,
   screen: { id?: string | null; name?: string | null }
 ): string | null {
-  const config = loadDeepLinks(configDirAbs);
   const id = typeof screen.id === "string" ? screen.id.trim() : "";
   if (id !== "") {
     const byId = uniqueUrl(
@@ -93,6 +92,13 @@ export function resolveDeepLink(
     }
   }
   return null;
+}
+
+export function resolveDeepLink(
+  configDirAbs: string,
+  screen: { id?: string | null; name?: string | null }
+): string | null {
+  return resolveDeepLinkFromConfig(loadDeepLinks(configDirAbs), screen);
 }
 
 export { buildAndroidViewIntentArgs } from "../device/android-actions.js";

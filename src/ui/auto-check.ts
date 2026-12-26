@@ -10,6 +10,7 @@ import {
   readFlowDocumentMeta
 } from "../figma/design-store.js";
 import { designFlowsPath } from "../figma/design-source.js";
+import { readNativeTraceTextSteps } from "../figma/screen-observer.js";
 import type { Runtime } from "../runtime.js";
 import { errorMessage, logWarn } from "../util.js";
 import { compareFigmaStructure } from "./figma-structure.js";
@@ -40,42 +41,6 @@ interface ScreenMatch {
   transient: boolean;
 }
 
-function readNativeTraceSteps(traceDir: string): TraceStep[] {
-  for (const name of ["native-ios.json", "native-android.json"]) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(path.join(traceDir, name), "utf-8")) as {
-        steps?: unknown;
-      };
-      if (!Array.isArray(parsed.steps)) continue;
-      const out: TraceStep[] = [];
-      parsed.steps.forEach((raw, index) => {
-        if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return;
-        const step = raw as {
-          index?: unknown;
-          actual?: { texts?: unknown };
-          expected?: { hints?: unknown };
-        };
-        const texts = Array.isArray(step.actual?.texts)
-          ? (step.actual.texts as unknown[]).filter((entry): entry is string => typeof entry === "string")
-          : [];
-        if (texts.length === 0) return;
-        const hints = Array.isArray(step.expected?.hints)
-          ? (step.expected.hints as unknown[]).filter((entry): entry is string => typeof entry === "string")
-          : [];
-        out.push({
-          step: typeof step.index === "number" ? step.index + 1 : index + 1,
-          screen: texts.join(" "),
-          ...(hints.length > 0 ? { thought: hints.join(" ") } : {})
-        });
-      });
-      if (out.length > 0) return out;
-    } catch {
-      continue;
-    }
-  }
-  return [];
-}
-
 function readTraceSteps(traceDir: string): TraceStep[] {
   try {
     const parsed = JSON.parse(fs.readFileSync(path.join(traceDir, "run.json"), "utf-8")) as {
@@ -93,9 +58,9 @@ function readTraceSteps(traceDir: string): TraceStep[] {
       }));
     if (steps.length > 0) return steps;
   } catch {
-    return readNativeTraceSteps(traceDir);
+    return readNativeTraceTextSteps(traceDir);
   }
-  return readNativeTraceSteps(traceDir);
+  return readNativeTraceTextSteps(traceDir);
 }
 
 interface CalibrationAlignment {
