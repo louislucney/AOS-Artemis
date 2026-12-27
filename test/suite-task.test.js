@@ -1041,3 +1041,301 @@ test("suite run --task: 声明的安装包资产缺失时拒绝执行（不静�
   assert.equal(run.code, 2);
   assert.match(run.errors.join("\n"), /安装包资产/);
 });
+
+async function recordTargetedRun(store, rootPath, task, runPatch, cases) {
+  return await store.recordSuiteRun({
+    rootPath,
+    createdAt: "2026-10-18T00:00:00.000Z",
+    run: {
+      trigger: "cli",
+      regressionTaskId: task.id,
+      caseSetId: task.refs[0].caseSetId,
+      featureKey: task.refs[0].featureKey,
+      featureName: "登录流程",
+      platform: "android",
+      device: "emulator-5554",
+      appVersion: null,
+      status: "failed",
+      startedAt: "2026-10-18T00:00:00.000Z",
+      finishedAt: "2026-10-18T00:01:00.000Z",
+      total: cases.length,
+      passed: 0,
+      failed: cases.filter((entry) => entry.status === "failed").length,
+      flaky: 0,
+      quarantined: 0,
+      failureDomains: {},
+      gateResult: "fail",
+      exitCode: 1,
+      manifestPath: null,
+      comparison: null,
+      ...runPatch
+    },
+    cases: cases.map((entry) => ({
+      caseId: entry.caseId,
+      name: entry.caseId,
+      featureKey: task.refs[0].featureKey,
+      platform: "android",
+      status: entry.status,
+      traceId: null,
+      failureDomain: null,
+      failureConfidence: null,
+      failureReason: null,
+      durationMs: null,
+      quarantined: false,
+      flaky: false,
+      verdict: null,
+      verdictBy: null,
+      verdictAt: null,
+      verdictNote: null
+    }))
+  });
+}
+
+test("suite task rerun: 首因/受影响严格限定原批次（--dry-run 不写库）", async () => {
+  const { runtime, store } = await setupTaskProject();
+  await runCli(runtime, ["task", "create", "--ref", "f-登录-aaaa1111", "--platform", "android"]);
+  const task = (await store.listRegressionTasks(runtime.project.rootDir))[0];
+  await store.updateRegressionTask(runtime.project.rootDir, task.id, {
+    status: "failed",
+    targetHostId: "h-1"
+  });
+  const isoRun = await recordTargetedRun(
+    store,
+    runtime.project.rootDir,
+    task,
+    {
+      firstCause: {
+        kind: "isolation",
+        caseId: "case-1",
+        name: "阻塞",
+        status: "failed",
+        traceId: "trace-iso",
+        reason: "系统弹窗未清除",
+        failureDomain: "环境",
+        failureConfidence: "high",
+        blockedPage: { ruleId: "perm-dialog", kind: "permission", summary: "权限弹窗" },
+        stalled: null,
+        skippedCaseIds: ["case-2"]
+      }
+    },
+    [{ caseId: "case-1", status: "failed" }]
+  );
+
+  const dry = await runCli(runtime, [
+    "task",
+    "rerun",
+    task.id,
+    "--run-id",
+    isoRun.id,
+    "--scope",
+    "affected",
+    "--dry-run"
+  ]);
+  assert.equal(dry.code, 0, dry.errors.join("\n"));
+  assert.ok(dry.logs.some((line) => line.includes("未写入（--dry-run）")));
+  assert.ok(dry.logs.some((line) => line.includes("emulator-5554")));
+  assert.equal(
+    (await store.listRegressionTasks(runtime.project.rootDir)).length,
+    1,
+    "dry-run 不写库"
+  );
+
+  const created = await runCli(runtime, [
+    "task",
+    "rerun",
+    task.id,
+    "--run-id",
+    isoRun.id,
+    "--scope",
+    "affected",
+    "--json"
+  ]);
+  assert.equal(created.code, 0, created.errors.join("\n"));
+  const payload = JSON.parse(created.logs.join("\n"));
+  assert.equal(payload.sourceTaskId, task.id);
+  assert.equal(payload.runId, isoRun.id);
+  assert.equal(payload.scope, "affected");
+  assert.deepEqual([...payload.task.caseIds].sort(), ["case-1", "case-2"], "首因 + 隔离跳过");
+  assert.deepEqual(payload.task.platforms, ["android"]);
+  assert.equal(payload.task.deviceSerial, "emulator-5554");
+  assert.equal(payload.task.targetHostId, "h-1");
+  assert.equal(payload.task.baseline, "latest");
+  assert.deepEqual(payload.task.refs, [
+    { caseSetId: task.refs[0].caseSetId, featureKey: task.refs[0].featureKey }
+  ]);
+  const audit = await store.listAudit(runtime.project.rootDir, { domain: "suite" });
+  assert.ok(
+    audit.some(
+      (event) =>
+        event.action === "action.tasks.rerun" &&
+        event.refs.runId === isoRun.id &&
+        event.refs.rerunScope === "affected" &&
+        event.refs.resultTaskId === payload.task.id
+    ),
+    "审计记录批次/范围/新任务"
+  );
+
+  const plainRun = await recordTargetedRun(
+    store,
+    runtime.project.rootDir,
+    task,
+    {
+      firstCause: {
+        kind: "first-failure",
+        caseId: "case-3",
+        name: "失败",
+        status: "failed",
+        traceId: null,
+        reason: "断言未命中",
+        failureDomain: null,
+        failureConfidence: null,
+        blockedPage: null,
+        stalled: null,
+        skippedCaseIds: []
+      }
+    },
+    [{ caseId: "case-3", status: "failed" }]
+  );
+  const firstOnly = await runCli(runtime, [
+    "task",
+    "rerun",
+    task.id,
+    "--run-id",
+    plainRun.id,
+    "--scope",
+    "first-cause",
+    "--json"
+  ]);
+  assert.equal(firstOnly.code, 0, firstOnly.errors.join("\n"));
+  assert.deepEqual(JSON.parse(firstOnly.logs.join("\n")).task.caseIds, ["case-3"]);
+  const affectedPlain = await runCli(runtime, [
+    "task",
+    "rerun",
+    task.id,
+    "--run-id",
+    plainRun.id,
+    "--scope",
+    "affected"
+  ]);
+  assert.equal(affectedPlain.code, 2);
+  assert.match(affectedPlain.errors.join("\n"), /级联隔离/);
+
+  const missingRun = await runCli(runtime, [
+    "task",
+    "rerun",
+    task.id,
+    "--run-id",
+    "nope",
+    "--scope",
+    "first-cause"
+  ]);
+  assert.equal(missingRun.code, 2);
+  assert.match(missingRun.errors.join("\n"), /未找到批次/);
+
+  const badScope = await runCli(runtime, [
+    "task",
+    "rerun",
+    task.id,
+    "--run-id",
+    isoRun.id,
+    "--scope",
+    "all"
+  ]);
+  assert.equal(badScope.code, 2);
+  assert.match(badScope.errors.join("\n"), /用法/);
+});
+
+test("suite run --task：绑定设备严格匹配（其它/多设备/平台不符均 exit 2）", async () => {
+  const { runtime, store } = await setupTaskProject({
+    statuses: { "trace-1": { status: "completed" }, "trace-2": { status: "completed" } }
+  });
+  await runCli(runtime, ["task", "create", "--ref", "f-登录-aaaa1111", "--platform", "android"]);
+  const task = (await store.listRegressionTasks(runtime.project.rootDir))[0];
+  await store.updateRegressionTask(runtime.project.rootDir, task.id, {
+    deviceSerial: "emulator-5554"
+  });
+
+  const wrong = await runCli(runtime, ["run", "--task", task.id, "--device", "emulator-5555"]);
+  assert.equal(wrong.code, 2);
+  assert.match(wrong.errors.join("\n"), /已绑定设备 emulator-5554/);
+
+  const multi = await runCli(runtime, [
+    "run",
+    "--task",
+    task.id,
+    "--device",
+    "emulator-5554",
+    "--device",
+    "emulator-5555"
+  ]);
+  assert.equal(multi.code, 2);
+  assert.match(multi.errors.join("\n"), /只允许 --device emulator-5554/);
+
+  await store.updateRegressionTask(runtime.project.rootDir, task.id, {
+    deviceSerial: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+  });
+  const platformMismatch = await runCli(runtime, [
+    "run",
+    "--task",
+    task.id,
+    "--device",
+    "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+  ]);
+  assert.equal(platformMismatch.code, 2);
+  assert.match(platformMismatch.errors.join("\n"), /不在任务平台/);
+
+  await store.updateRegressionTask(runtime.project.rootDir, task.id, {
+    deviceSerial: "emulator-5554"
+  });
+  const ok = await runCli(runtime, ["run", "--task", task.id, "--device", "emulator-5554"]);
+  assert.equal(ok.code, 0, ok.errors.join("\n"));
+});
+
+test("suite report --task：首因摘要、隔离跳过行与定向重跑建议命令", async () => {
+  const { runtime, store } = await setupTaskProject();
+  await runCli(runtime, ["task", "create", "--ref", "f-登录-aaaa1111", "--platform", "android"]);
+  const task = (await store.listRegressionTasks(runtime.project.rootDir))[0];
+  const run = await recordTargetedRun(
+    store,
+    runtime.project.rootDir,
+    task,
+    {
+      firstCause: {
+        kind: "isolation",
+        caseId: "case-1",
+        name: "阻塞",
+        status: "failed",
+        traceId: "trace-iso",
+        reason: "系统弹窗未清除",
+        failureDomain: "环境",
+        failureConfidence: "high",
+        blockedPage: { ruleId: "perm-dialog", kind: "permission", summary: "权限弹窗" },
+        stalled: null,
+        skippedCaseIds: ["case-2"]
+      }
+    },
+    [{ caseId: "case-1", status: "failed" }]
+  );
+
+  const report = await runCli(runtime, ["report", "--task", task.id, "--no-save"]);
+  assert.equal(report.code, 0, report.errors.join("\n"));
+  const text = report.logs.join("\n");
+  assert.match(text, /首因线索（观察值，非根因定论；其他失败仍须独立复核）/);
+  assert.match(text, /case-1（阻塞）· failed · 系统弹窗未清除/);
+  assert.match(text, /阻塞页 perm-dialog（permission）：权限弹窗/);
+  assert.match(text, /隔离跳过（未执行）1 条：case-2/);
+  assert.match(text, new RegExp(`suite task rerun ${task.id} --run-id ${run.id} --scope first-cause`));
+  assert.match(text, new RegExp(`suite task rerun ${task.id} --run-id ${run.id} --scope affected`));
+  assert.match(text, /待定 1/, "隔离跳过计入待定，不计失败");
+
+  const json = await runCli(runtime, ["report", "--task", task.id, "--no-save", "--json"]);
+  assert.equal(json.code, 0);
+  const payload = JSON.parse(json.logs.join("\n"));
+  assert.equal(payload.firstCauses.length, 1);
+  assert.equal(payload.firstCauses[0].runId, run.id);
+  assert.equal(payload.firstCauses[0].cause.caseId, "case-1");
+  const skippedRow = payload.cases.find((entry) => entry.caseId === "case-2");
+  assert.equal(skippedRow.outcome, "pending");
+  assert.equal(skippedRow.ledgerStatus, "isolated-skipped");
+  assert.equal(skippedRow.isolationCauseCaseId, "case-1");
+});

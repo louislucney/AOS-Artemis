@@ -287,6 +287,16 @@ export interface SessionHostPreflightView {
   acceptedWarnings: string[];
 }
 
+const sessionReadinessSchema = z.object({
+  at: z.string(),
+  planRevision: z.number().int().positive(),
+  status: z.enum(["ready", "blocked"]),
+  issues: z.array(z.object({ code: z.string(), message: z.string() })),
+  lossCodes: z.array(z.string())
+});
+
+export type SessionReadiness = z.infer<typeof sessionReadinessSchema>;
+
 export interface SessionExport {
   schemaVersion: 1;
   session: TestSession;
@@ -300,6 +310,7 @@ export interface SessionExport {
   /** 运行中由服务端从 active attempt 事件投影；终态为 null，UI 不得自行推断。 */
   live: SessionLive | null;
   preflight: SessionHostPreflightView | null;
+  readiness: SessionReadiness | null;
   interventions: SessionInterventionRecord[];
 }
 
@@ -803,12 +814,20 @@ function interventionsForAttempt(
     .map(({ attemptId: _attemptId, ...entry }) => entry);
 }
 
+export function readSessionReadiness(snapshot: SessionSnapshot): SessionReadiness | null {
+  const event = [...snapshot.events].reverse().find((entry) => entry.type === "session.readiness");
+  const parsed = sessionReadinessSchema.safeParse(event?.payload);
+  return parsed.success && parsed.data.planRevision === snapshot.planRevision
+    ? parsed.data
+    : null;
+}
+
 function readPreflight(snapshot: SessionSnapshot): SessionHostPreflightView | null {
   for (let index = snapshot.events.length - 1; index >= 0; index -= 1) {
     const event = snapshot.events[index]!;
     if (event.type !== "host.preflight") continue;
     const payload = asRecord(event.payload);
-    if (payload === null) continue;
+    if (payload === null || payload.planRevision !== snapshot.planRevision) return null;
     const checks = Array.isArray(payload.checks)
       ? payload.checks.filter(
           (entry): entry is GuidedHostCheck =>
@@ -1056,6 +1075,8 @@ function mapStepStatus(status: unknown): SessionStepStatus {
       return "failed";
     case "skipped":
       return "skipped";
+    case "unverified":
+      return "unverified";
     default:
       return "warning";
   }
@@ -1175,6 +1196,9 @@ function mapRunOutcome(
       reason: caseResult.error ?? "unverified",
       ...(engine === "proxy"
         ? { unverifiedCause: "proxy-assertions-unresolved" as const }
+        : {}),
+      ...(engine === "native" && (caseResult.testSummary?.unchecked ?? 0) > 0
+        ? { unverifiedCause: "native-minimum-check-unavailable" as const }
         : {})
     };
   }
@@ -1505,24 +1529,99 @@ export class SessionService {
     });
   }
 
+  private compileSessionPlan(
+    session: TestSession,
+    plan: TestPlan,
+    config: SessionConfig,
+    confirmations: readonly ManualConfirmation[]
+  ): CompiledPlan {
+    const sourceRef = session.sourceSnapshot ?? null;
+    const sourceCase = sourceRef === null
+      ? null
+      : readSourceSnapshot(this.rootPath, session.id, sourceRef);
+    if (sourceRef !== null && sourceCase === null) {
+      throw new Error(`source-snapshot-invalid:${session.id}`);
+    }
+    const engine = resolveEngine(config.engine, plan, sourceRef?.nativeReady);
+    if (
+      engine === "native" && sourceCase !== null &&
+      (!isNativeReadySource(sourceCase) || sourceCase.exploreSteps.length > 0)
+    ) {
+      throw new Error("native-source-not-ready:source");
+    }
+    const compileOptions = {
+      ...(sourceCase === null ? {} : { sourceCase }),
+      completedManualStepIds: completedManualStepIds(plan, confirmations, plan.revision),
+      lockedAppPackage: config.lockedAppPackage,
+      resetPolicy: config.resetPolicy ?? launchReset(plan)
+    };
+    if (engine === "proxy") return compileProxyPlan(plan, compileOptions);
+    const compiled = compileNativePlan(plan, compileOptions);
+    if (!compiled.ok) throw new Error(formatCompileFailure(compiled.issues));
+    return compiled;
+  }
+
   private async applyReadiness(
     session: TestSession,
     plan: TestPlan,
     config: SessionConfig,
     secrets: readonly SecretEntry[],
-    confirmations: readonly ManualConfirmation[]
-  ): Promise<SessionPreconditionResult> {
-    const evaluation = this.evaluatePreconditions(
-      session,
-      plan,
-      secrets,
-      confirmations,
-      config
-    );
-    await this.recordPreconditionEvaluation(session.id, evaluation);
+    confirmations: readonly ManualConfirmation[],
+    preflight?: SessionHostPreflight
+  ): Promise<SessionReadiness> {
+    const evaluation = this.evaluatePreconditions(session, plan, secrets, confirmations, config);
+    const secretValues = secrets.map((entry) => entry.value).filter((value) => value !== "");
+    const issues: SessionReadiness["issues"] = evaluation.status === "ready"
+      ? []
+      : evaluation.issues.map(({ code, message }) => ({
+          code,
+          message: redactSecretValues(message, secretValues)
+        }));
+    let compiled: CompiledPlan | null = null;
+    try {
+      compiled = this.compileSessionPlan(session, plan, config, confirmations);
+    } catch (error) {
+      issues.push({
+        code: "plan-compile",
+        message: `计划无法编译，请修正步骤或执行引擎：${redactSecretValues(errorMessage(error), secretValues)}`
+      });
+    }
+    if (compiled !== null) {
+      try {
+        const gate = await this.evaluateArtifactGate(session, plan, compiled.generatedCase, config);
+        if (gate !== null) issues.push({ code: "artifact-gate", message: redactSecretValues(gate, secretValues) });
+      } catch (error) {
+        issues.push({
+          code: "artifact-gate",
+          message: `执行产物无法核验，请检查源用例并重新检查：${redactSecretValues(errorMessage(error), secretValues)}`
+        });
+      }
+    }
+    const readiness: SessionReadiness = {
+      at: this.nowIso(),
+      planRevision: plan.revision,
+      status: issues.length === 0 ? "ready" : "blocked",
+      issues,
+      lossCodes: compiled?.engine === "proxy" ? [...new Set(compiled.losses.map((loss) => loss.code))] : []
+    };
     try {
       await this.store.updateSession(session.id, {
-        status: evaluation.status === "ready" ? "ready" : "needs-input"
+        status: readiness.status === "ready" ? "ready" : "needs-input"
+      }, {
+        expectedPlanRevision: plan.revision,
+        events: [
+          { type: "precondition.evaluated", payload: evaluation },
+          { type: "session.readiness", payload: readiness },
+          ...(preflight === undefined ? [] : [{
+            type: "host.preflight",
+            payload: {
+              planRevision: plan.revision,
+              checks: preflight.checks,
+              devicePresent: preflight.devicePresent,
+              acceptedWarnings: []
+            }
+          }])
+        ]
       });
     } catch (error) {
       if (errorMessage(error).startsWith("running-status-immutable:")) {
@@ -1530,7 +1629,7 @@ export class SessionService {
       }
       throw error;
     }
-    return evaluation;
+    return readiness;
   }
 
   private async appendConfirmation(
@@ -1610,17 +1709,7 @@ export class SessionService {
     const session = await this.store.get(sessionId);
     if (session === null) throw new Error(`session-not-found:${sessionId}`);
     const confirmations = readConfirmations(await this.store.readSnapshot(sessionId));
-    const evaluation = this.evaluatePreconditions(
-      session,
-      plan,
-      secrets,
-      confirmations,
-      config
-    );
-    await this.recordPreconditionEvaluation(sessionId, evaluation);
-    await this.store.updateSession(sessionId, {
-      status: evaluation.status === "ready" ? "ready" : "needs-input"
-    });
+    await this.applyReadiness(session, plan, config, secrets, confirmations);
     return this.readSnapshot(sessionId);
   }
 
@@ -1871,45 +1960,10 @@ export class SessionService {
       throw new Error(`plan-missing:${snapshot.planId}@${String(snapshot.planRevision)}`);
     }
     const config = readConfig(snapshot);
-    const sourceRef = snapshot.sourceSnapshot ?? null;
-    const sourceCase =
-      sourceRef === null
-        ? null
-        : readSourceSnapshot(this.rootPath, sessionId, sourceRef);
-    if (sourceRef !== null && sourceCase === null) {
-      throw new Error(`source-snapshot-invalid:${sessionId}`);
-    }
-    const engine = resolveEngine(
-      config.engine,
-      plan,
-      sourceRef?.nativeReady
-    );
-    if (
-      engine === "native" &&
-      sourceCase !== null &&
-      (!isNativeReadySource(sourceCase) || sourceCase.exploreSteps.length > 0)
-    ) {
-      throw new Error("native-source-not-ready:source");
-    }
     const secrets = await this.loadSecrets();
     const confirmations = readConfirmations(snapshot);
-    const completedManual = completedManualStepIds(plan, confirmations, plan.revision);
-    const compileOptions = {
-      ...(sourceCase === null ? {} : { sourceCase }),
-      completedManualStepIds: completedManual,
-      lockedAppPackage: config.lockedAppPackage,
-      resetPolicy: config.resetPolicy ?? launchReset(plan)
-    };
-    let compiled: CompiledPlan;
-    if (engine === "native") {
-      const nativeResult = compileNativePlan(plan, compileOptions);
-      if (nativeResult.ok !== true) {
-        throw new Error(formatCompileFailure(nativeResult.issues));
-      }
-      compiled = nativeResult;
-    } else {
-      compiled = compileProxyPlan(plan, compileOptions);
-    }
+    const compiled = this.compileSessionPlan(snapshot, plan, config, confirmations);
+    const engine = compiled.engine;
 
     const artifactGate = await this.evaluateArtifactGate(
       snapshot,
@@ -1923,11 +1977,12 @@ export class SessionService {
     await this.store.appendEvent(sessionId, {
       type: "host.preflight",
       payload: {
+        planRevision: plan.revision,
         checks: preflight.checks,
         devicePresent: preflight.devicePresent,
         acceptedWarnings: options.acceptedWarnings ?? []
       }
-    });
+    }, plan.revision);
     const gate = guidedHostGate(
       preflight.checks,
       options.acceptedWarnings ?? [],
@@ -2212,18 +2267,34 @@ export class SessionService {
     );
   }
 
-  async preflight(sessionId: string): Promise<SessionHostPreflight> {
-    const snapshot = await this.store.readSnapshot(sessionId);
-    const preflight = await this.runHostChecks(snapshot);
-    await this.store.appendEvent(sessionId, {
-      type: "host.preflight",
-      payload: {
-        checks: preflight.checks,
-        devicePresent: preflight.devicePresent,
-        acceptedWarnings: []
-      }
-    });
-    return preflight;
+  async preflight(
+    sessionId: string,
+    expectedPlanRevision?: number
+  ): Promise<SessionHostPreflight & { readiness: SessionReadiness }> {
+    const snapshot = await this.requireEditable(sessionId);
+    const revision = expectedPlanRevision ?? snapshot.planRevision;
+    if (revision !== snapshot.planRevision) {
+      throw new Error(`stale-plan: 期望 revision ${String(revision)}，当前 ${String(snapshot.planRevision)}`);
+    }
+    const plan = snapshot.plan;
+    if (plan === null) throw new Error(`plan-missing:${snapshot.planId}@${String(revision)}`);
+    let preflight: SessionHostPreflight;
+    try {
+      preflight = await this.runHostChecks(snapshot);
+    } catch {
+      preflight = {
+        checks: [{ ok: false, reason: null, message: "宿主预检失败，无法确认设备状态；请检查设备连接与宿主服务后重新检查。" }],
+        devicePresent: null
+      };
+    }
+    const current = await this.requireEditable(sessionId);
+    if (current.planRevision !== revision) {
+      throw new Error(`stale-plan: 期望 revision ${String(revision)}，当前 ${String(current.planRevision)}`);
+    }
+    const readiness = await this.applyReadiness(
+      current, plan, readConfig(current), await this.loadSecrets(), readConfirmations(current), preflight
+    );
+    return { ...preflight, readiness };
   }
 
   async readSnapshot(sessionId: string): Promise<SessionSnapshot> {
@@ -2339,6 +2410,7 @@ export class SessionService {
       triage: buildSessionTriage(snapshot.result, evidence),
       live: buildLiveProjection(snapshot),
       preflight: readPreflight(snapshot),
+      readiness: readSessionReadiness(snapshot),
       interventions: readInterventions(snapshot)
     };
   }
@@ -2361,9 +2433,17 @@ export class SessionService {
   }
 
   private async runHostChecks(session: TestSession): Promise<SessionHostPreflight> {
-    if (this.hostChecksOption !== null) return this.hostChecksOption(session);
-    if (this.runtime === null) throw new Error("session-host-checks-required");
-    return defaultHostChecks(this.runtime, session, this.env);
+    if (this.hostChecksOption === null && this.runtime === null) {
+      throw new Error("session-host-checks-required");
+    }
+    const result = this.hostChecksOption !== null
+      ? await this.hostChecksOption(session)
+      : await defaultHostChecks(this.runtime!, session, this.env);
+    if (result.devicePresent !== null) return result;
+    return {
+      ...result,
+      checks: [...result.checks, { ok: false, reason: null, message: "设备状态尚未确认，请检查连接后重新检查。" }]
+    };
   }
 
   private async evaluateArtifactGate(

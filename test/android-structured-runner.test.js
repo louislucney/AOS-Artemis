@@ -16,6 +16,9 @@ function fakeDevice(nodes, calls = [], options = {}) {
     platform: "android",
     capabilities: { back: "keyevent" },
     calls,
+    async foregroundApp() {
+      return "com.demo.app";
+    },
     async size() {
       return { width: 1080, height: 2400 };
     },
@@ -64,6 +67,7 @@ test("android structured runner: tap/type + expect 与 iOS 共用同一套断言
   const result = await runStructuredCase({
     device,
     sleep: async () => {},
+    appPackage: "com.demo.app",
     actions: [
       {
         stepIndex: 0,
@@ -84,6 +88,7 @@ test("android structured runner: 目标多候选/缺失/断言失败/不支持�
   const ambiguous = await runStructuredCase({
     device: fakeDevice(nodes),
     sleep: async () => {},
+    appPackage: "com.demo.app",
     actions: [{ stepIndex: 0, action: "tap", target: { kind: "text", value: "重复" }, expect: { hints: ["重复"] } }]
   });
   assert.equal(ambiguous.status, "failed");
@@ -92,6 +97,7 @@ test("android structured runner: 目标多候选/缺失/断言失败/不支持�
   const missing = await runStructuredCase({
     device: fakeDevice(nodes),
     sleep: async () => {},
+    appPackage: "com.demo.app",
     actions: [{ stepIndex: 0, action: "tap", target: { kind: "resource-id", value: "missing" }, expect: { hints: ["x"] } }]
   });
   assert.equal(missing.status, "failed");
@@ -100,6 +106,7 @@ test("android structured runner: 目标多候选/缺失/断言失败/不支持�
   const mismatch = await runStructuredCase({
     device: fakeDevice([node("a", "错误页", "", 10, 10)]),
     sleep: async () => {},
+    appPackage: "com.demo.app",
     actions: [{ stepIndex: 0, action: "tap", target: { kind: "text", value: "错误页" }, expect: { screen: "首页" } }]
   });
   assert.equal(mismatch.status, "failed");
@@ -108,6 +115,7 @@ test("android structured runner: 目标多候选/缺失/断言失败/不支持�
   const unsupported = await runStructuredCase({
     device: fakeDevice(nodes),
     sleep: async () => {},
+    appPackage: "com.demo.app",
     actions: [{ stepIndex: 0, action: "back" }]
   });
   assert.equal(unsupported.status, "error");
@@ -128,6 +136,7 @@ test("android structured runner: secretRef 执行期解析并脱敏", async () =
   const result = await runStructuredCase({
     device,
     sleep: async () => {},
+    appPackage: "com.demo.app",
     resolveSecret: (ref) => (ref === "pw" ? "s3cret" : null),
     actions: [action]
   });
@@ -138,6 +147,7 @@ test("android structured runner: secretRef 执行期解析并脱敏", async () =
   const missing = await runStructuredCase({
     device,
     sleep: async () => {},
+    appPackage: "com.demo.app",
     actions: [action]
   });
   assert.equal(missing.status, "error");
@@ -157,6 +167,7 @@ test("field map: secretRef 无 target → 按 alias 定位并回读校验", asyn
   const result = await runStructuredCase({
     device,
     sleep: async () => {},
+    appPackage: "com.demo.app",
     resolveSecretField: (ref) =>
       ref === "reg_email"
         ? {
@@ -186,6 +197,7 @@ test("field map: 输入框值不一致 → field-mismatch；屏幕不符 → fie
       { updateId: "none" }
     ),
     sleep: async () => {},
+    appPackage: "com.demo.app",
     resolveSecretField: () => ({
       value: "qa@example.com",
       kind: "account",
@@ -209,6 +221,7 @@ test("field map: 输入框值不一致 → field-mismatch；屏幕不符 → fie
       updateId: "email"
     }),
     sleep: async () => {},
+    appPackage: "com.demo.app",
     resolveSecretField: () => ({
       value: "qa@example.com",
       kind: "account",
@@ -230,6 +243,7 @@ test("field map: 密码字段跳过回读；缺映射 target → target-not-foun
       mask: true
     }),
     sleep: async () => {},
+    appPackage: "com.demo.app",
     resolveSecretField: () => ({
       value: "Secret@123",
       kind: "password",
@@ -243,6 +257,7 @@ test("field map: 密码字段跳过回读；缺映射 target → target-not-foun
   const missing = await runStructuredCase({
     device: fakeDevice([node("email", "", "", 20, 100, "android.widget.EditText")]),
     sleep: async () => {},
+    appPackage: "com.demo.app",
     resolveSecretField: () => ({ value: "qa@example.com", kind: "account" }),
     actions: [{ stepIndex: 0, action: "type", input: { kind: "secretRef", ref: "reg_email" } }]
   });
@@ -260,6 +275,7 @@ test("keyboard: secretRef 默认先清空并收键盘；text 默认不清空；�
   const result = await runStructuredCase({
     device,
     sleep: async () => {},
+    appPackage: "com.demo.app",
     resolveSecret: () => "new@example.com",
     actions: [
       {
@@ -288,6 +304,7 @@ test("keyboard: secretRef 默认先清空并收键盘；text 默认不清空；�
       updateId: "email"
     }),
     sleep: async () => {},
+    appPackage: "com.demo.app",
     actions: [
       {
         stepIndex: 0,
@@ -305,6 +322,7 @@ test("keyboard: secretRef 默认先清空并收键盘；text 默认不清空；�
       updateId: "email"
     }),
     sleep: async () => {},
+    appPackage: "com.demo.app",
     actions: [
       {
         stepIndex: 0,
@@ -328,6 +346,7 @@ test("android structured runner: 软失败按依赖闭包跳过，独立步骤�
   const result = await runStructuredCase({
     device: fakeDevice(nodes),
     sleep: async () => {},
+    appPackage: "com.demo.app",
     dependencies: [
       { stepIndex: 1, dependsOn: [0] },
       { stepIndex: 2, dependsOn: [1] }
@@ -386,6 +405,7 @@ test("android structured runner: 步骤事件 start→finish、跳过可见且�
   const result = await runStructuredCase({
     device: fakeDevice(nodes, [], { updateId: "secret" }),
     sleep: async () => {},
+    appPackage: "com.demo.app",
     resolveSecret: () => secret,
     dependencies: [{ stepIndex: 1, dependsOn: [0] }],
     onStepEvent: (event) => {
@@ -437,6 +457,7 @@ test("android structured runner: 事件回调异常计入 observationErrors 且�
   const result = await runStructuredCase({
     device: fakeDevice([node("ok", "通过", "", 10, 10)]),
     sleep: async () => {},
+    appPackage: "com.demo.app",
     actions: [
       {
         stepIndex: 0,

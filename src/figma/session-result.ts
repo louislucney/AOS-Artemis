@@ -102,6 +102,8 @@ function unverifiedSummary(cause: SessionUnverifiedCause | null | undefined): st
       return "执行进程重启，原运行已中断，不能记为通过";
     case "native-execution-error":
       return "原生执行器异常（设备/动作/secret 等），结果未验证";
+    case "native-minimum-check-unavailable":
+      return "原生最低校验不可用，无法确认应用前台或页面稳定态，结果未验证";
     default:
       return "执行结论未验证";
   }
@@ -111,6 +113,7 @@ function causeFromGate(gate: SessionGate | null): SessionUnverifiedCause | null 
   for (const reason of gate?.reasons ?? []) {
     if (reason === "process-restarted") return "process-restarted";
     if (reason === "native-execution-error") return "native-execution-error";
+    if (reason === "native-minimum-check-unavailable") return "native-minimum-check-unavailable";
     if (reason === "no-executed" || reason === "cancelled") return "no-executed";
     if (reason === "manual-required-skipped") return "manual-required-skipped";
     if (reason === "manual-optional-skipped") return "manual-optional-skipped";

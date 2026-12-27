@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -170,6 +171,7 @@ test("suite run: all cases pass → exit 0 with preflight and per-case lines", a
   assert.equal(logs.filter((line) => line.startsWith("[PASS]")).length, 2);
   assert.ok(logs.some((line) => line.startsWith("预检:")));
   assert.ok(logs.some((line) => line.startsWith("结果: pass 2 / fail 0")));
+  assert.ok(!logs.some((line) => line.startsWith("阻塞页:")), "无阻塞证据不展示恢复统计");
   assert.deepEqual(errors, []);
 });
 
@@ -1607,6 +1609,92 @@ test("suite flake: repeated sampling detects a flaky case and saves the report",
   assert.equal(payload.blocked, null, "无阻塞证据时 flake 报告如实为 null");
   assert.ok(fs.existsSync(payload.savedTo.json));
   assert.ok(fs.existsSync(payload.savedTo.markdown));
+});
+
+test("suite flake: 混合新旧恢复计数保守累加，失败点击不进入验证统计", async () => {
+  const { runtime } = await setupRun();
+  const base = { executed: 1, blockedCases: 1, failed: 1, blockedFailures: 1 };
+  const metrics = [
+    { ...base, recoveryAttempts: 3, recoverySucceeded: 2 },
+    {
+      ...base,
+      recoveryAttempts: 5,
+      recoverySucceeded: 4,
+      recoveryConfirmed: 1,
+      recoveryBlocked: 1,
+      recoveryUnverified: 2
+    },
+    {
+      ...base,
+      recoveryAttempts: 2,
+      recoverySucceeded: 0,
+      recoveryConfirmed: 0,
+      recoveryBlocked: 0,
+      recoveryUnverified: 0
+    },
+    null
+  ];
+  const script = `
+    import { mock } from "node:test";
+    const runnerUrl = ${JSON.stringify(new URL("../dist/figma/suite-runner.js", import.meta.url).href)};
+    const runner = await import(runnerUrl);
+    const metrics = ${JSON.stringify(metrics)};
+    let round = 0;
+    mock.module(runnerUrl, {
+      namedExports: {
+        ...runner,
+        runGeneratedTests: async () => ({
+          cases: [{ caseId: "case-1", status: "failed" }],
+          blockedMetrics: metrics[round++]
+        })
+      }
+    });
+    const { runSuiteCommand } = await import(${JSON.stringify(new URL("../dist/suite-command.js", import.meta.url).href)});
+    const runtime = ${JSON.stringify({ configDirAbs: runtime.configDirAbs, project: { rootDir: runtime.project.rootDir } })};
+    const results = [];
+    for (const extra of [["--json"], []]) {
+      round = 0;
+      const logs = [];
+      const errors = [];
+      const code = await runSuiteCommand(["flake", "--cases", "case-1", "--runs", "4", "--no-save", ...extra], {
+        buildRuntime: async () => ({ runtime, dispose: async () => {} }),
+        env: {},
+        log: (line) => logs.push(line),
+        errorLog: (line) => errors.push(line)
+      });
+      results.push({ code, logs, errors });
+    }
+    mock.restoreAll();
+    console.log(JSON.stringify(results));
+  `;
+  const results = JSON.parse(execFileSync(process.execPath, [
+    "--experimental-test-module-mocks", "--input-type=module", "-e", script
+  ], { encoding: "utf8", timeout: 30_000 }));
+  for (const result of results) {
+    assert.equal(result.code, 0, result.errors.join("\n"));
+    assert.deepEqual(result.errors, []);
+  }
+  const payload = JSON.parse(results[0].logs[0]);
+  assert.deepEqual(payload.blocked, {
+    executed: 3,
+    blockedCases: 3,
+    failed: 3,
+    blockedFailures: 3,
+    recoveryAttempts: 10,
+    recoverySucceeded: 6,
+    recoveryConfirmed: 1,
+    recoveryBlocked: 1,
+    recoveryUnverified: 4,
+    rounds: 3
+  });
+  assert.equal(
+    payload.blocked.recoveryConfirmed + payload.blocked.recoveryBlocked + payload.blocked.recoveryUnverified,
+    payload.blocked.recoverySucceeded
+  );
+  const text = results[1].logs.join("\n");
+  assert.match(text, /恢复尝试 10 · 点击已执行 6 · 已确认清除 1 · 仍阻塞 1 · 未验证 4/);
+  assert.match(text, /3\/4 轮采样/);
+  assert.doesNotMatch(text, /恢复成功/);
 });
 
 test("suite flake: --fail-on-flaky gates; missing/absent case ids are rejected", async () => {

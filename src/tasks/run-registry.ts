@@ -6,6 +6,7 @@ import { recordAuditSafe } from "../db/audit-event.js";
 import { classifyIosSerial } from "../device/ios.js";
 import type { SuiteRunReport } from "../figma/suite-runner.js";
 import { apiReviewSnapshot } from "../figma/run-manifest.js";
+import { buildRunFirstCause } from "../figma/first-cause.js";
 import { logWarn } from "../log.js";
 import type { Runtime } from "../runtime.js";
 import { errorMessage } from "../util.js";
@@ -90,7 +91,8 @@ export function buildSuiteRunInput(input: BuildSuiteRunInput): {
       exitCode: input.exitCode,
       manifestPath: input.artifactPath ?? input.manifestPath ?? null,
       comparison: input.comparison ?? null,
-      apiReview: apiReviewSnapshot(input.report.testsPath)
+      apiReview: apiReviewSnapshot(input.report.testsPath),
+      firstCause: buildRunFirstCause(input.report)
     },
     cases: input.report.cases.map((entry) => ({
       caseId: entry.caseId,

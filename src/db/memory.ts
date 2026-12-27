@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 
+import { parseRunFirstCause } from "../figma/first-cause.js";
+
 import { buildAuditEvent, cloneAuditEvent, normalizeAuditLimit } from "./audit-event.js";
 import {
   budgetPeriodKey,
@@ -1070,6 +1072,7 @@ export class MemoryStore implements ProjectStore {
       failureDomains: { ...input.run.failureDomains },
       comparison: input.run.comparison ?? null,
       apiReview: input.run.apiReview ?? null,
+      firstCause: parseRunFirstCause(input.run.firstCause),
       cases: input.cases.map((entry) => ({ ...entry, jiraIssueKey: entry.jiraIssueKey ?? null }))
     };
     this.suiteRuns.push(record);
@@ -2869,6 +2872,7 @@ function cloneSuiteRun(run: SuiteRunRecord): SuiteRunRecord {
     ...run,
     failureDomains: { ...run.failureDomains },
     apiReview: run.apiReview ?? null,
+    firstCause: parseRunFirstCause(run.firstCause),
     cases: run.cases.map((entry) => ({ ...entry, jiraIssueKey: entry.jiraIssueKey ?? null }))
   };
 }

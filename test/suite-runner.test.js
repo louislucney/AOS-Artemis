@@ -163,7 +163,7 @@ test("suite runner: summarizeBlockedMetrics 无阻塞证据返回 null，不伪�
   );
 });
 
-test("suite runner: summarizeBlockedMetrics 聚合命中/阻塞失败/恢复成功率", () => {
+test("suite runner: summarizeBlockedMetrics 旧点击记录仅计未验证，保留命中/阻塞失败口径", () => {
   const metrics = summarizeBlockedMetrics([
     {
       status: "failed",
@@ -183,7 +183,74 @@ test("suite runner: summarizeBlockedMetrics 聚合命中/阻塞失败/恢复成�
     failed: 2,
     blockedFailures: 2,
     recoveryAttempts: 3,
-    recoverySucceeded: 2
+    recoverySucceeded: 2,
+    recoveryConfirmed: 0,
+    recoveryBlocked: 0,
+    recoveryUnverified: 2
+  });
+});
+
+test("suite runner: summarizeBlockedMetrics 混合验证结果只统计成功点击，三项守恒", () => {
+  const metrics = summarizeBlockedMetrics([
+    {
+      status: "failed",
+      blockedPageRecoveries: [
+        { ok: true, verification: "confirmed" },
+        { ok: true, verification: "blocked" },
+        { ok: true, verification: "unverified" },
+        { ok: false, verification: "confirmed" }
+      ]
+    },
+    {
+      status: "passed",
+      blockedPageRecoveries: [
+        { ok: true },
+        { ok: true, verification: "unknown" },
+        { ok: false, verification: "blocked" },
+        { ok: false, verification: "unverified" },
+        { ok: false }
+      ]
+    },
+    { status: "passed" }
+  ]);
+  assert.deepEqual(metrics, {
+    executed: 3,
+    blockedCases: 2,
+    failed: 1,
+    blockedFailures: 1,
+    recoveryAttempts: 9,
+    recoverySucceeded: 5,
+    recoveryConfirmed: 1,
+    recoveryBlocked: 1,
+    recoveryUnverified: 3
+  });
+  assert.equal(
+    metrics.recoveryConfirmed + metrics.recoveryBlocked + metrics.recoveryUnverified,
+    metrics.recoverySucceeded
+  );
+});
+
+test("suite runner: summarizeBlockedMetrics 失败点击不伪造任何验证结果", () => {
+  const metrics = summarizeBlockedMetrics([{
+    status: "failed",
+    blockedPageRecoveries: [
+      { ok: false },
+      { ok: false, verification: "confirmed" },
+      { ok: false, verification: "blocked" },
+      { ok: false, verification: "unverified" },
+      { ok: "true", verification: "confirmed" }
+    ]
+  }]);
+  assert.deepEqual(metrics, {
+    executed: 1,
+    blockedCases: 1,
+    failed: 1,
+    blockedFailures: 1,
+    recoveryAttempts: 5,
+    recoverySucceeded: 0,
+    recoveryConfirmed: 0,
+    recoveryBlocked: 0,
+    recoveryUnverified: 0
   });
 });
 
@@ -1016,7 +1083,10 @@ test("suite runner: 阻塞失败后复位仍阻塞 → 级联隔离跳过剩余�
     failed: 1,
     blockedFailures: 1,
     recoveryAttempts: 0,
-    recoverySucceeded: 0
+    recoverySucceeded: 0,
+    recoveryConfirmed: 0,
+    recoveryBlocked: 0,
+    recoveryUnverified: 0
   });
   assert.ok(probeCalls.length >= 2, "用例内探测 + 隔离前复位复测");
   assert.equal(resetCalls.length, 2, "用例开始复位 + 隔离前恢复复位");

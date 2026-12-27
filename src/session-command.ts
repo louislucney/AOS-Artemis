@@ -3,9 +3,12 @@ import path from "node:path";
 
 import { defaultBuildRuntime, type CliRuntimeBundle } from "./cli-runtime.js";
 import { classifyIosSerial } from "./device/ios.js";
+import { guidedHostGate } from "./figma/host-preflight.js";
 import {
   getSessionService,
+  readSessionReadiness,
   type CreateSessionInput,
+  type SessionReadiness,
   type SessionService
 } from "./figma/session-service.js";
 import type { SessionControlCommand } from "./figma/session-control.js";
@@ -32,10 +35,11 @@ interface ParsedFlags {
   keys: () => string[];
 }
 
-type SessionAction = "create" | "run" | "control" | "show" | "export" | "recover";
+type SessionAction = "create" | "check" | "run" | "control" | "show" | "export" | "recover";
 
 const SESSION_ACTIONS = new Set<string>([
   "create",
+  "check",
   "run",
   "control",
   "show",
@@ -45,6 +49,7 @@ const SESSION_ACTIONS = new Set<string>([
 
 const ACTION_FLAGS: Record<SessionAction, readonly string[]> = {
   create: ["goal", "tests", "case", "device", "engine", "project", "json"],
+  check: ["id", "project", "json"],
   run: [
     "id",
     "strict-soft-assertions",
@@ -159,6 +164,7 @@ export function printSessionUsage(log: (line: string) => void = (line) => consol
 用法:
   mobile-testing-mcp session create (--tests <path> --case <id> | --goal <text>) --device <serial>
                     [--engine auto|native|proxy] [--project <dir>] [--json]
+  mobile-testing-mcp session check --id <id> [--project <dir>] [--json]
   mobile-testing-mcp session run --id <id> [--strict-soft-assertions]
                     [--accept-risk insufficient-disk,unavailable]
                     [--accept-loss <codes>] [--command-id <uuid>] [--json]
@@ -172,6 +178,9 @@ export function printSessionUsage(log: (line: string) => void = (line) => consol
   P0 仅在本机执行：设备需已授权并连接本机（Android adb / iOS 模拟器或真机）；
   所有命令支持 --project <dir>。--json/--strict-soft-assertions 只接受裸旗标或 =true|false。
   create 用已生成用例（--tests + --case）或测试目标（--goal，需可用 LLM）建立计划；
+  创建成功不等于就绪；Goal 计划也不豁免三件套/【真实数据】门禁，创建后先用 check。
+  check 仅用于可编辑会话，复核当前计划编译、产物/前置条件与宿主，只检查、不提交任务或物化 attempt；
+  不接受风险/损失，需在真正执行时由 run 显式传入接受参数；run 仍独立重检。
   run 启动后等待终态；control 只开放 stop 与 retry-case（retry-case 同样等待本次终态，
   并沿用上次 run 的接受记录；新风险/损失请到面板/工作台或新建会话处理）。
   recover 把其它进程遗留的 running/paused 会话显式收尾为 error/unverified（不自动续跑）。
@@ -179,7 +188,8 @@ export function printSessionUsage(log: (line: string) => void = (line) => consol
   软断言默认只产生警告（exit 0）；--strict-soft-assertions 将软失败升级为 exit 1。
   设计能力损失与宿主风险必须显式接受：--accept-loss / --accept-risk。
 
-exit codes: 0 通过或仅默认软警告；1 测试失败或严格软门禁；2 用法或执行错误`);
+exit codes: 0 命令成功（check 为本次就绪，不代表执行通过；run 为通过或默认软警告）；
+            1 测试失败或严格软门禁；2 检查阻断、待接受风险/损失、用法或执行错误`);
 }
 
 function resolveProjectDir(flags: ParsedFlags): string | null {
@@ -238,7 +248,7 @@ function parseInvocation(argv: string[]): Invocation | null {
       usageError(`非法 --kind "${kind}"（须为 stop|retry-case）`);
     }
     requireValue(flags, "command-id");
-  } else if (typed === "show") {
+  } else if (typed === "show" || typed === "check") {
     requireValue(flags, "id");
   } else if (typed === "recover") {
     // 无必需参数
@@ -286,6 +296,28 @@ function snapshotSummaryLines(snapshot: SessionSnapshot): string[] {
   return lines;
 }
 
+function readinessSummaryLines(readiness: SessionReadiness | null): string[] {
+  if (readiness === null) {
+    return ["静态就绪: 当前计划未检查，请运行 session check；历史 ready 状态不代表已就绪。"];
+  }
+  const lines = [
+    `静态就绪: ${readiness.status} · 计划版本: ${String(readiness.planRevision)}`,
+    `检查时间: ${readiness.at}`,
+    "静态检查范围: 计划编译、三件套/【真实数据】、前置条件；不代表宿主就绪或执行通过。"
+  ];
+  if (readiness.issues.length > 0) {
+    lines.push("静态阻断（需处理后重新检查）:");
+    for (const issue of readiness.issues) lines.push(`  - ${issue.code}: ${issue.message}`);
+  }
+  if (readiness.lossCodes.length > 0) {
+    lines.push(
+      `待确认设计能力损失: ${readiness.lossCodes.join(",")}`,
+      `执行时需在 session run 显式传入 --accept-loss ${readiness.lossCodes.join(",")}`
+    );
+  }
+  return lines;
+}
+
 function runExitCode(snapshot: SessionSnapshot): number {
   if (snapshot.status === "error") return 2;
   if (snapshot.status === "running" || snapshot.status === "paused") return 2;
@@ -305,16 +337,27 @@ function emitSnapshot(
   code: number,
   json: boolean
 ): number {
+  const showReadiness = action === "create" || action === "show";
+  const readiness = showReadiness ? readSessionReadiness(snapshot) : null;
   if (json) {
     io.log(
       JSON.stringify(
-        { ok: code === 0, action, session: snapshot, warnings: snapshot.warnings },
+        {
+          ok: code === 0,
+          action,
+          session: snapshot,
+          warnings: snapshot.warnings,
+          ...(showReadiness ? { readiness } : {})
+        },
         null,
         2
       )
     );
   } else {
     for (const line of snapshotSummaryLines(snapshot)) io.log(line);
+    if (showReadiness) {
+      for (const line of readinessSummaryLines(readiness)) io.log(line);
+    }
   }
   return code;
 }
@@ -341,6 +384,47 @@ function emitControl(
 }
 
 const ACCEPTABLE_HOST_RISKS = new Set(["insufficient-disk", "unavailable"]);
+
+function emitCheck(
+  io: SessionCommandIo,
+  sessionId: string,
+  preflight: Awaited<ReturnType<SessionService["preflight"]>>,
+  json: boolean
+): number {
+  const { readiness, checks, devicePresent } = preflight;
+  const gate = guidedHostGate(checks, [], { devicePresent });
+  const ok = readiness.status === "ready" && readiness.lossCodes.length === 0 && gate.ok;
+  if (json) {
+    io.log(
+      JSON.stringify(
+        { ok, action: "check", sessionId, readiness, host: { checks, devicePresent, gate } },
+        null,
+        2
+      )
+    );
+  } else {
+    io.log(`会话 ${sessionId} 启动前就绪检查: ${ok ? "就绪" : "受阻"}`);
+    for (const line of readinessSummaryLines(readiness)) io.log(line);
+    io.log(`宿主只读检查: ${gate.ok ? "就绪" : "受阻"}（设备与执行环境）`);
+    const risks = gate.blocked.filter((issue) => ACCEPTABLE_HOST_RISKS.has(issue.code));
+    const hard = gate.blocked.filter((issue) => !ACCEPTABLE_HOST_RISKS.has(issue.code));
+    if (hard.length > 0) {
+      io.log("宿主硬阻断（不能通过 --accept-risk 绕过）:");
+      for (const issue of hard) io.log(`  - ${issue.code}: ${issue.message}`);
+    }
+    if (risks.length > 0) {
+      io.log("宿主风险（尚未接受）:");
+      for (const issue of risks) io.log(`  - ${issue.code}: ${issue.message}`);
+      const codes = [...new Set(risks.map((issue) => issue.code))];
+      io.log(`执行时需在 session run 显式传入 --accept-risk ${codes.join(",")}`);
+    }
+    for (const check of checks) {
+      if (check.ok && check.reason === null) io.log(`  - ${check.message}`);
+    }
+    io.log("本次仅检查，未执行测试、未提交任务、未物化 attempt；run 启动仍独立重检。");
+  }
+  return ok ? 0 : 2;
+}
 
 interface FailureHintContext {
   action: SessionAction;
@@ -386,8 +470,14 @@ function failureHint(message: string, context: FailureHintContext): string | nul
     case "precondition-unmet":
       return `前置未满足（${rest}）；本 CLI 不提供人工确认，请在面板/工作台处理后再运行。`;
     case "session-running":
+      if (context.action === "check") {
+        return "check 只用于启动前的可编辑会话；会话正在运行，请用 session show 查看。";
+      }
       return "会话已在运行，run 只等待本进程启动的任务；跨进程请用 session show 查看，或用 session control --kind stop 停止。";
     case "session-terminal":
+      if (context.action === "check") {
+        return "check 只用于启动前的可编辑会话；会话已终态，请用 session show 查看结果。";
+      }
       return "会话已终态；如需重跑请用 session control --kind retry-case --command-id <uuid>。";
     case "session-not-terminal":
       return "会话尚未终态，retry-case 只在终态后可用。";
@@ -440,17 +530,19 @@ async function runAction(
     if (!json) {
       const steps = snapshot.plan?.steps.length ?? 0;
       io.log(`计划步骤: ${String(steps)}`);
-      if (snapshot.status === "needs-input") {
-        io.log("前置未满足：本 CLI 不提供人工确认，请在面板/工作台处理后再运行。");
-      } else {
-        const projectSuffix =
-          invocation.projectDir === null
-            ? ""
-            : ` --project ${JSON.stringify(invocation.projectDir)}`;
-        io.log(`下一步: mobile-testing-mcp session run --id ${snapshot.id}${projectSuffix}`);
-      }
+      io.log("会话已创建；创建成功不代表就绪。");
+      const projectSuffix =
+        invocation.projectDir === null
+          ? ""
+          : ` --project ${JSON.stringify(invocation.projectDir)}`;
+      io.log(`下一步: mobile-testing-mcp session check --id ${snapshot.id}${projectSuffix}`);
     }
     return code;
+  }
+
+  if (action === "check") {
+    const id = requireValue(flags, "id");
+    return emitCheck(io, id, await service.preflight(id), json);
   }
 
   if (action === "run") {

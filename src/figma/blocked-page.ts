@@ -58,8 +58,12 @@ export interface BlockedPageRecovery {
   bounds: string;
   x: number;
   y: number;
+  /** 仅表示点击命令执行成功，不代表阻塞已清除。 */
   ok: boolean;
   error: string | null;
+  /** confirmed 仅表示已知阻塞清除，不代表业务断言通过。 */
+  verification: "confirmed" | "blocked" | "unverified";
+  verificationReason: string | null;
 }
 
 export type BlockedPageProbeResult =
@@ -193,7 +197,7 @@ async function tapAndroidNode(input: {
   bounds: string;
   x: number;
   y: number;
-}): Promise<BlockedPageRecovery> {
+}): Promise<Omit<BlockedPageRecovery, "verification" | "verificationReason">> {
   const adb = resolveAdbPath(input.env, process.platform);
   if (adb.path === null) {
     return {
@@ -467,6 +471,34 @@ export function blockedPageAutoRecoverMax(env: NodeJS.ProcessEnv): number {
   return Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : 3;
 }
 
+async function verifyBlockedPageRecovery(input: {
+  serial: string;
+  appPackage: string | null;
+  env: NodeJS.ProcessEnv;
+  exec?: ExecFn;
+  rules: BlockedPageRule[];
+  nowMs: number;
+}): Promise<Pick<BlockedPageRecovery, "verification" | "verificationReason">> {
+  const dumped = await dumpAndroidUiHierarchy(input);
+  if (dumped.status === "unavailable") {
+    return { verification: "unverified", verificationReason: `dump-unavailable:${dumped.reason}` };
+  }
+  if (dumped.nodes.length === 0) {
+    return { verification: "unverified", verificationReason: "empty-nodes" };
+  }
+  const blocked = detectBlockedPage(dumped.nodes, input);
+  if (blocked !== null) {
+    return { verification: "blocked", verificationReason: `blocked:${blocked.ruleId}` };
+  }
+  if (input.appPackage === null || input.appPackage.trim() === "") {
+    return { verification: "unverified", verificationReason: "app-package-unknown" };
+  }
+  if (!dumped.nodes.some((node) => node.package === input.appPackage)) {
+    return { verification: "unverified", verificationReason: "app-not-visible" };
+  }
+  return { verification: "confirmed", verificationReason: null };
+}
+
 /** Android 轮询探针：复用系统弹窗同一条 uiautomator dump 通道，失败只降级不阻断执行。 */
 export function createAndroidBlockedPageProbe(input: {
   rootDir: string;
@@ -508,6 +540,16 @@ export function createAndroidBlockedPageProbe(input: {
       x: center.x,
       y: center.y
     });
-    return { ...result, recovery };
+    const verification = recovery.ok
+      ? await verifyBlockedPageRecovery({
+          serial,
+          appPackage: input.appPackage,
+          env,
+          exec: input.exec,
+          rules: ruleSet.rules,
+          nowMs
+        })
+      : { verification: "unverified" as const, verificationReason: "tap-failed" };
+    return { ...result, recovery: { ...recovery, ...verification } };
   };
 }

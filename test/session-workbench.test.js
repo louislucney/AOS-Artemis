@@ -13,7 +13,7 @@ import { runPanelSessionAction } from "../dist/panel/sessions.js";
 import { capabilitiesForEngine } from "../dist/figma/session-control.js";
 import { SessionService } from "../dist/figma/session-service.js";
 import { shouldHandleSessionShortcut } from "../dist/console/session-shortcuts.js";
-import { renderSessionWorkbench } from "../dist/console/session-page.js";
+import { renderSessionListPage, renderSessionWorkbench } from "../dist/console/session-page.js";
 import { baseConfig, loadTestRuntime, makeTempDir, makeTempProject } from "./helpers.js";
 
 function createFakeDom() {
@@ -357,6 +357,14 @@ function detailFixture({
   status = "completed",
   capabilities = capabilitiesForEngine("native", "p0"),
   plan = planFixture(),
+  readiness = {
+    at: STARTED,
+    planRevision: plan?.revision ?? 3,
+    status: "ready",
+    issues: [],
+    lossCodes: []
+  },
+  preflight = { at: STARTED, devicePresent: true, acceptedWarnings: [], checks: [] },
   warnings = [],
   extraEvents = [],
   triage = triageFixture(),
@@ -447,6 +455,8 @@ function detailFixture({
       result
     },
     plan,
+    readiness,
+    preflight,
     result,
     attempts: attempts ?? (status === "completed" ? [attempt] : []),
     events,
@@ -481,6 +491,69 @@ async function makeHarness(detail) {
     );
   return { deps, projectDir, pageUrl };
 }
+
+test("workbench: 未验证步骤在初始渲染和实时更新中均显示中文警告，不显示通过", async () => {
+  const attempt = attemptFixture();
+  attempt.steps[2] = { stepId: "s3", index: 3, status: "unverified" };
+  attempt.verdict = "unverified";
+  attempt.assertionFailures = { hard: 0, soft: 0 };
+  const detail = detailFixture({ attempts: [attempt] });
+  detail.events = [];
+  const html = renderSessionWorkbench({ rootPath: "/tmp/demo", rootLabel: "demo", detail });
+  assert.match(html, /c-badge-warning[^>]*>未验证<\/span>/);
+  const script = pollScript(renderSessionWorkbench({
+    rootPath: "/tmp/demo",
+    rootLabel: "demo",
+    detail: detailFixture({ status: "running" })
+  }));
+  assert.ok(script);
+  const dom = createFakeDom();
+  const timeline = dom.makeElement("ol", { id: "session-timeline" });
+  const step = dom.makeElement("li", {
+    "data-timeline-step": "",
+    "data-step-id": "s3",
+    "data-step-index": "2",
+    "data-step-status": "pending"
+  });
+  const badge = dom.makeElement("span", { "data-step-badge": "" });
+  badge.textContent = "未执行";
+  step.appendChild(badge);
+  timeline.appendChild(step);
+  dom.body.appendChild(timeline);
+  const payloads = [
+    {
+      view: "session",
+      session: { id: "s1", status: "running" },
+      live: {
+        currentIndex: 2,
+        steps: [{ stepId: "s3", planIndex: 2, phase: "finish", status: "unverified" }]
+      }
+    },
+    {
+      view: "session",
+      session: { id: "s1", status: "completed" },
+      attempts: [attempt],
+      live: null
+    }
+  ];
+  let tick;
+  runScript(script, dom, {
+    fetch: async () => ({ ok: true, json: async () => payloads.shift() }),
+    setInterval: (handler) => {
+      tick = handler;
+      return 1;
+    }
+  });
+  assert.equal(typeof tick, "function");
+  for (const status of ["running", "completed"]) {
+    tick();
+    await flushAsync();
+    assert.equal(dom.documentElement.getAttribute("data-session-status"), status);
+    assert.equal(step.getAttribute("data-step-status"), "unverified");
+    assert.equal(badge.textContent, "未验证");
+    assert.equal(badge.className, "c-badge c-badge-warning");
+  }
+});
 
 function assertNoIllegalStepControls(html) {
   assert.ok(!html.includes(">暂停<"), "P0 不得出现暂停按钮");
@@ -1415,11 +1488,252 @@ test("workbench: 只读角色不渲染写控件（viewer）", () => {
   });
   assert.match(html, /写操作未启用/);
   assert.ok(!html.includes("data-session-start"));
+  assert.ok(!html.includes("data-session-preflight"));
   assert.ok(!html.includes("data-session-plan-editor"));
   assert.ok(!html.includes("data-session-command"));
   assert.ok(!html.includes("data-session-resolve-precondition"));
   assert.ok(!html.includes('id="session-loss-area"'), "viewer 无损失勾选区");
   assert.ok(!html.includes('name="acceptedLossCode"'), "viewer 无损失勾选控件");
+});
+
+function readinessMarkup(html) {
+  return html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "");
+}
+
+function readinessDom(html) {
+  const dom = createFakeDom();
+  const markup = readinessMarkup(html);
+  for (const id of ["session-action-status", "session-loss-note", "session-risk-note"]) {
+    dom.body.appendChild(dom.makeElement("p", { id }));
+  }
+  const start = dom.makeElement("button", { "data-session-start": "" });
+  start.disabled = /<button[^>]*data-session-start[^>]*disabled/.test(markup);
+  dom.body.appendChild(start);
+  const preflight = dom.makeElement("button", { "data-session-preflight": "" });
+  dom.body.appendChild(preflight);
+  for (const marker of ["data-readiness-blocked", "data-host-blocked"]) {
+    if (new RegExp(`<p[^>]*${marker}`).test(markup)) {
+      dom.body.appendChild(dom.makeElement("p", { [marker]: "" }));
+    }
+  }
+  for (const name of ["acceptedLossCode", "acceptedWarning"]) {
+    const area = dom.makeElement("fieldset", {
+      id: name === "acceptedLossCode" ? "session-loss-area" : "session-risk-area"
+    });
+    dom.body.appendChild(area);
+    for (const match of markup.matchAll(new RegExp(`<input[^>]*name="${name}" value="([^"]*)"`, "g"))) {
+      area.appendChild(dom.makeElement("input", { name, value: match[1], type: "checkbox" }));
+    }
+  }
+  return { ...dom, start, preflight };
+}
+
+test("workbench: goal 草稿在开始前展示产物阻断与转义原因", () => {
+  const detail = detailFixture({ status: "needs-input" });
+  detail.readiness.status = "blocked";
+  detail.readiness.issues = [
+    { code: "artifact-gate", message: "目标仅为规划草稿：缺少源 tests.json + caseId，不能执行" },
+    { code: '<script>code</script>', message: '<img src=x onerror="alert(1)">前置条件未满足' }
+  ];
+  const markup = readinessMarkup(renderSessionWorkbench({ rootPath: "/tmp/demo", detail }));
+  assert.match(markup, /启动前就绪检查/);
+  assert.match(markup, /静态检查时点 2026-12-06T10:00:00.000Z · 计划 r3/);
+  assert.match(markup, /data-readiness-blocked/);
+  assert.match(markup, /artifact-gate/);
+  assert.match(markup, /缺少源 tests.json \+ caseId，不能执行/);
+  assert.match(markup, /&lt;script&gt;code&lt;\/script&gt;/);
+  assert.match(markup, /&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt;前置条件未满足/);
+  assert.doesNotMatch(markup, /<img src=x|<script>code/);
+  assert.match(markup, /data-session-start[^>]*disabled/);
+  assert.match(markup, /data-session-preflight>重新检查/);
+  assert.match(markup, /重新检查不会开始真实执行/);
+});
+
+test("workbench: 历史未检查、陈旧计划、静态阻断与 host 硬阻断均不可由勾选解锁（VM）", async () => {
+  const variants = [
+    ["历史无 readiness", (detail) => { delete detail.readiness; }, "data-readiness-blocked", /尚未进行计划/],
+    ["readiness null", (detail) => { detail.readiness = null; }, "data-readiness-blocked", /尚未进行计划/],
+    ["旧计划 revision", (detail) => { detail.readiness.planRevision = 2; }, "data-readiness-blocked", /已过期/],
+    ["静态 blocked", (detail) => { detail.readiness.status = "blocked"; }, "data-readiness-blocked", /静态检查未通过/],
+    ["ready 仍有 issues", (detail) => { detail.readiness.issues = [{ code: "artifact-gate", message: "缺少源产物" }]; }, "data-readiness-blocked", /缺少源产物/],
+    ["历史无 host", (detail) => { delete detail.preflight; }, "data-host-blocked", /尚未进行宿主预检/],
+    ["host null", (detail) => { detail.preflight = null; }, "data-host-blocked", /尚未进行宿主预检/],
+    ["host 硬阻断", (detail) => { detail.preflight.checks = [{ ok: false, reason: "system-dialog", message: "请先关闭系统弹窗" }]; }, "data-host-blocked", /请先关闭系统弹窗/],
+    ["设备未知", (detail) => { detail.preflight.devicePresent = null; }, "data-host-blocked", /设备状态尚未确认/],
+    ["设备缺失", (detail) => { detail.preflight.devicePresent = false; }, "data-host-blocked", /没有可用设备/]
+  ];
+  for (const [label, mutate, marker, reason] of variants) {
+    const detail = detailFixture({ status: "ready", warnings: ["loss:existing-loss"] });
+    mutate(detail);
+    const html = renderSessionWorkbench({ rootPath: "/tmp/demo", detail });
+    const markup = readinessMarkup(html);
+    assert.match(markup, new RegExp(marker), label);
+    assert.match(markup, reason, label);
+    assert.match(markup, /data-session-start[^>]*disabled/, label);
+    assert.doesNotMatch(markup, /可以开始|未预见执行损失/, label);
+    if (detail.preflight == null) assert.doesNotMatch(markup, /未发现宿主风险/, label);
+    const dom = readinessDom(html);
+    let requests = 0;
+    runScript(actionScript(html), dom, {
+      fetch: async () => {
+        requests += 1;
+        return { ok: true, json: async () => ({ ok: true }) };
+      }
+    });
+    for (const box of dom.document.querySelectorAll('input[name="acceptedLossCode"]')) {
+      box.checked = true;
+      dom.document.dispatchEvent({ type: "change", target: box });
+    }
+    assert.equal(dom.start.disabled, true, `${label}：接受全部损失不能解锁`);
+    dom.start.disabled = false;
+    dom.document.dispatchEvent({ type: "click", target: dom.start });
+    await flushAsync();
+    assert.equal(requests, 0, `${label}：点击处理器必须独立阻止提交`);
+    assert.match(dom.document.getElementById("session-action-status").textContent, /重新检查/, label);
+    assert.equal(dom.start.disabled, true, label);
+    const block = dom.document.querySelector(`[${marker}]`);
+    block.parentNode.removeChild(block);
+    dom.start.disabled = false;
+    dom.document.dispatchEvent({ type: "click", target: dom.start });
+    await flushAsync();
+    assert.equal(requests, 0, `${label}：移除 DOM 标记仍不能伪装为就绪`);
+  }
+});
+
+test("workbench: 正常就绪可开始，但动态阻断标记仍参与同步和提交守卫（VM）", async () => {
+  const html = renderSessionWorkbench({ rootPath: "/tmp/demo", detail: detailFixture({ status: "ready" }) });
+  const markup = readinessMarkup(html);
+  assert.match(markup, /静态检查已通过/);
+  assert.match(markup, /宿主预检时点/);
+  assert.doesNotMatch(markup, /data-readiness-blocked|data-host-blocked/);
+  assert.match(markup, /data-session-start>开始执行/);
+  for (const marker of [null, "data-readiness-blocked", "data-host-blocked"]) {
+    const dom = readinessDom(html);
+    if (marker !== null) dom.body.appendChild(dom.makeElement("p", { [marker]: "" }));
+    const calls = [];
+    let reloads = 0;
+    runScript(actionScript(html), dom, {
+      fetch: async (_url, options) => {
+        calls.push(JSON.parse(options.body));
+        return { ok: true, json: async () => ({ ok: true }) };
+      },
+      location: { reload: () => { reloads += 1; } }
+    });
+    assert.equal(dom.start.disabled, marker !== null);
+    dom.start.disabled = false;
+    dom.document.dispatchEvent({ type: "click", target: dom.start });
+    await flushAsync();
+    assert.equal(calls.length, marker === null ? 1 : 0);
+    assert.equal(reloads, marker === null ? 1 : 0);
+    if (marker === null) {
+      assert.equal(calls[0].action, "start");
+      assert.equal(calls[0].sessionId, "s1");
+      assert.equal(calls[0].expectedPlanRevision, 3);
+    }
+  }
+});
+
+test("workbench: 首次开始前合并 readiness 损失与既有损失，逐项接受 host 风险（VM）", async () => {
+  const detail = detailFixture({ status: "ready", warnings: ["loss:shared-loss@s2", "loss:legacy-loss"] });
+  detail.readiness.lossCodes = ["compiled-loss", "shared-loss"];
+  detail.preflight.checks = [
+    { ok: false, reason: "insufficient-disk", message: "磁盘不足" },
+    { ok: false, reason: "unavailable", message: "宿主检查暂不可用" }
+  ];
+  detail.preflight.acceptedWarnings = ["insufficient-disk", "unavailable"];
+  const html = renderSessionWorkbench({ rootPath: "/tmp/demo", detail });
+  const dom = readinessDom(html);
+  const losses = dom.document.querySelectorAll('input[name="acceptedLossCode"]');
+  const risks = dom.document.querySelectorAll('input[name="acceptedWarning"]');
+  assert.deepEqual(losses.map((box) => box.value), ["compiled-loss", "shared-loss", "legacy-loss"]);
+  assert.deepEqual(risks.map((box) => box.value), ["insufficient-disk", "unavailable"]);
+  assert.doesNotMatch(readinessMarkup(html), /<input[^>]*checked/, "历史接受记录不能代替本次显式确认");
+  const calls = [];
+  runScript(actionScript(html), dom, {
+    fetch: async (_url, options) => {
+      calls.push(JSON.parse(options.body));
+      return { ok: true, json: async () => ({ ok: true }) };
+    }
+  });
+  for (const box of [...losses, ...risks]) {
+    dom.start.disabled = false;
+    dom.document.dispatchEvent({ type: "click", target: dom.start });
+    await flushAsync();
+    assert.equal(calls.length, 0, "有任何未勾选项都不能发起 start");
+    box.checked = true;
+    dom.document.dispatchEvent({ type: "change", target: box });
+    assert.equal(dom.start.disabled, box !== risks[risks.length - 1]);
+  }
+  dom.document.dispatchEvent({ type: "click", target: dom.start });
+  await flushAsync();
+  assert.equal(calls.length, 1, "损失无须先点开始来发现");
+  assert.deepEqual(calls[0].acceptedLossCodes, ["compiled-loss", "shared-loss", "legacy-loss"]);
+  assert.deepEqual(calls[0].acceptedWarnings, ["insufficient-disk", "unavailable"]);
+});
+
+test("workbench: 重新检查只提交 preflight 与 revision，成功刷新、失败恢复按钮（VM）", async () => {
+  const html = renderSessionWorkbench({
+    rootPath: "/tmp/demo", hostId: "host-1",
+    detail: detailFixture({ status: "needs-input", readiness: null, preflight: null })
+  });
+  const outcomes = [
+    { ok: true, json: async () => ({ ok: true, view: "session" }) },
+    { ok: false, status: 409, json: async () => ({ ok: false, code: "stale_plan" }) },
+    { ok: true, json: async () => ({ ok: false, error: "检查失败" }) },
+    new Error("网络中断")
+  ];
+  for (const outcome of outcomes) {
+    const dom = readinessDom(html);
+    const calls = [];
+    let reloads = 0;
+    runScript(actionScript(html), dom, {
+      fetch: async (url, options) => {
+        calls.push({ url, ...options, body: JSON.parse(options.body) });
+        if (outcome instanceof Error) throw outcome;
+        return outcome;
+      },
+      location: { reload: () => { reloads += 1; } }
+    });
+    dom.document.dispatchEvent({ type: "click", target: dom.preflight });
+    assert.equal(dom.preflight.disabled, true);
+    dom.document.dispatchEvent({ type: "click", target: dom.preflight });
+    await flushAsync();
+    assert.equal(calls.length, 1, "检查中不重复提交");
+    assert.equal(calls[0].url, "/panel/api/sessions");
+    assert.equal(calls[0].method, "POST");
+    assert.equal(calls[0].headers["X-AOS-Console"], "1");
+    assert.deepEqual(calls[0].body, {
+      action: "preflight", expectedPlanRevision: 3, project: "/tmp/demo", host: "host-1", sessionId: "s1"
+    });
+    const succeeded = outcome === outcomes[0];
+    assert.equal(reloads, succeeded ? 1 : 0);
+    assert.equal(dom.preflight.disabled, succeeded);
+    assert.equal(dom.start.disabled, true, "等待新快照，检查本身不解锁或触发 start");
+    if (!succeeded) assert.match(dom.document.getElementById("session-action-status").textContent, /计划已更新|检查失败|请求失败/);
+  }
+});
+
+test("workbench: viewer 可见阻断原因但不能重新检查或接受风险（VM）", async () => {
+  const detail = detailFixture({ status: "needs-input", warnings: ["loss:compiled-loss"] });
+  detail.readiness.status = "blocked";
+  detail.readiness.issues = [{ code: "artifact-gate", message: "源产物不完整" }];
+  detail.preflight.checks = [{ ok: false, reason: "unavailable", message: "宿主检查暂不可用" }];
+  const html = renderSessionWorkbench({
+    rootPath: "/tmp/demo", detail,
+    capabilities: { actions: true, usage: true, mode: "http", role: "viewer" }
+  });
+  const markup = readinessMarkup(html);
+  assert.match(markup, /启动前就绪检查|源产物不完整/);
+  assert.match(markup, /源产物不完整/);
+  assert.match(markup, /宿主检查暂不可用/);
+  assert.match(markup, /compiled-loss/);
+  assert.doesNotMatch(html, /data-session-preflight|data-session-start|name="acceptedLossCode"|name="acceptedWarning"/);
+  const dom = readinessDom(html);
+  let calls = 0;
+  runScript(actionScript(html), dom, { fetch: async () => { calls += 1; } });
+  for (const target of [dom.preflight, dom.start]) dom.document.dispatchEvent({ type: "click", target });
+  await flushAsync();
+  assert.equal(calls, 0, "伪造按钮不产生写请求");
 });
 
 test("workbench: 宿主预检按 code 展示可降级勾选与硬阻断", () => {
@@ -1460,6 +1774,7 @@ test("workbench: 四种能力 profile × 状态均无非法按钮且内联脚本
         })
       });
       assertNoIllegalStepControls(html);
+      if (status !== "ready") assert.ok(!html.includes("data-session-preflight"), `${status} 不提供重新检查`);
       const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(
         (match) => match[1]
       );
@@ -1492,6 +1807,64 @@ test("workbench: 会话列表渲染状态与截断说明", async () => {
   }
   assert.match(list.body, /data-session-recover/);
   assert.equal((list.body.match(/<h1[ >]/g) ?? []).length, 1);
+});
+
+test("workbench: 新建目标仅为草稿，goal 与源用例混填明确拒绝（VM）", async () => {
+  const list = { rootPath: "/tmp/demo", hostId: "host-1", sessions: [], total: 0, truncated: false };
+  const html = renderSessionListPage(list);
+  assert.match(readinessMarkup(html), /测试目标仅生成规划草稿，不能直接执行/);
+  assert.match(readinessMarkup(html), /真实运行需使用已生成用例（tests.json \+ caseId）/);
+  const script = inlineScripts(html).find((code) => code.includes('document.querySelector("[data-session-create]")'));
+  assert.ok(script);
+  const sources = [
+    { goal: "登录", testsPath: ".artemis/design/tests.json", caseId: "c1" },
+    { goal: "登录", testsPath: ".artemis/design/tests.json", caseId: "" },
+    { goal: "登录", testsPath: "", caseId: "c1" },
+    { goal: "登录", testsPath: "", caseId: "" },
+    { goal: "", testsPath: ".artemis/design/tests.json", caseId: "c1" }
+  ];
+  for (const source of sources) {
+    const dom = createFakeDom();
+    const form = dom.makeElement("form", { "data-session-create": "", "data-root": "/tmp/demo", "data-host": "host-1" });
+    dom.body.appendChild(form);
+    for (const [name, value] of Object.entries({ ...source, deviceSerial: "emulator-1", platform: "android", engine: "auto" })) {
+      form.appendChild(dom.makeElement("input", { name, value }));
+    }
+    const button = dom.makeElement("button", { type: "submit" });
+    form.appendChild(button);
+    const status = dom.makeElement("p", { id: "session-create-status" });
+    form.appendChild(status);
+    const calls = [];
+    const location = { href: "" };
+    runScript(script, dom, {
+      fetch: async (_url, options) => {
+        calls.push(JSON.parse(options.body));
+        return { ok: true, json: async () => ({ ok: true, session: { id: "created" } }) };
+      },
+      location
+    });
+    form.dispatchEvent({ type: "submit" });
+    await flushAsync();
+    const mixed = source.goal !== "" && (source.testsPath !== "" || source.caseId !== "");
+    if (mixed) {
+      assert.equal(calls.length, 0);
+      assert.equal(button.disabled, false);
+      assert.match(status.textContent, /不能同时填写，请二选一/);
+      assert.equal(location.href, "");
+    } else {
+      assert.equal(calls.length, 1);
+      const chosen = source.goal !== "" ? { goal: source.goal } : { testsPath: source.testsPath, caseId: source.caseId };
+      assert.deepEqual(calls[0], {
+        action: "create", platform: "android", deviceSerial: "emulator-1", engine: "auto",
+        ...chosen, project: "/tmp/demo", host: "host-1"
+      });
+      assert.match(location.href, /section=session&id=created&host=host-1/);
+    }
+  }
+  const viewerHtml = renderSessionListPage({
+    ...list, capabilities: { actions: true, usage: true, mode: "http", role: "viewer" }
+  });
+  assert.doesNotMatch(viewerHtml, /data-session-create|data-session-recover/);
 });
 
 function panelSessionReport(caseId) {

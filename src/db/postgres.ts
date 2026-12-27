@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import { logWarn } from "../log.js";
+import { parseRunFirstCause } from "../figma/first-cause.js";
 import {
   hostAddressHistoryFrom,
   hostSessionRetentionDaysFrom
@@ -314,7 +315,8 @@ const SCHEMA = [
      exit_code INTEGER NOT NULL,
      manifest_path TEXT,
      comparison TEXT,
-     api_review TEXT
+     api_review TEXT,
+     first_cause TEXT
     )`,
   `CREATE TABLE IF NOT EXISTS suite_run_cases (
      run_id TEXT NOT NULL REFERENCES suite_runs(id) ON DELETE CASCADE,
@@ -650,6 +652,7 @@ const MIGRATIONS = [
   `ALTER TABLE suite_runs ADD COLUMN IF NOT EXISTS runner TEXT`,
   `ALTER TABLE suite_runs ADD COLUMN IF NOT EXISTS run_id TEXT`,
   `ALTER TABLE suite_runs ADD COLUMN IF NOT EXISTS api_review TEXT`,
+  `ALTER TABLE suite_runs ADD COLUMN IF NOT EXISTS first_cause TEXT`,
   `CREATE INDEX IF NOT EXISTS suite_runs_project_run_id_idx ON suite_runs(project_id, run_id)`,
   `ALTER TABLE regression_tasks ADD COLUMN IF NOT EXISTS claimed_by TEXT`,
   `ALTER TABLE regression_tasks ADD COLUMN IF NOT EXISTS claimed_at TEXT`,
@@ -1875,13 +1878,14 @@ export class PostgresStore implements ProjectStore {
     const id = randomUUID();
     const createdAt = input.createdAt ?? new Date().toISOString();
     const { run } = input;
+    const firstCause = parseRunFirstCause(run.firstCause);
     await this.withTransaction(async (query) => {
       await query(
         `INSERT INTO suite_runs
            (id, project_id, created_at, trigger, regression_task_id, case_set_id, feature_key, feature_name,
             platform, device, app_version, runner, run_id, status, started_at, finished_at, total, passed, failed,
-            flaky, quarantined, failure_domains, gate_result, exit_code, manifest_path, comparison, api_review)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)`,
+            flaky, quarantined, failure_domains, gate_result, exit_code, manifest_path, comparison, api_review, first_cause)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)`,
         [
           id,
           project?.id ?? null,
@@ -1909,7 +1913,8 @@ export class PostgresStore implements ProjectStore {
           run.exitCode,
           run.manifestPath,
           run.comparison === undefined || run.comparison === null ? null : JSON.stringify(run.comparison),
-          run.apiReview === undefined || run.apiReview === null ? null : JSON.stringify(run.apiReview)
+          run.apiReview === undefined || run.apiReview === null ? null : JSON.stringify(run.apiReview),
+          firstCause === null ? null : JSON.stringify(firstCause)
         ]
       );
       for (const entry of input.cases) {
@@ -1948,6 +1953,7 @@ export class PostgresStore implements ProjectStore {
       ...run,
       failureDomains: { ...run.failureDomains },
       comparison: run.comparison ?? null,
+      firstCause,
       cases: input.cases.map((entry) => ({ ...entry }))
     };
   }
@@ -5804,6 +5810,7 @@ function mapSuiteRun(
     manifestPath: nullableString(row.manifest_path),
     comparison: parseJsonValue(row.comparison),
     apiReview: parseApiReview(row.api_review),
+    firstCause: parseRunFirstCause(parseJsonValue(row.first_cause)),
     cases: caseRows.map(mapSuiteRunCase)
   };
 }

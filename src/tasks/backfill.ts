@@ -8,6 +8,7 @@ import type {
   SuiteRunCaseRecord
 } from "../db/types.js";
 import { caseSetsDir } from "../figma/case-sets.js";
+import { parseRunFirstCause, type RunFirstCause } from "../figma/first-cause.js";
 import { loadRunManifest, runManifestFileNames } from "../figma/run-manifest.js";
 import type { RunManifest } from "../figma/run-manifest.js";
 import type { Runtime } from "../runtime.js";
@@ -330,9 +331,31 @@ async function registerRun(
       exitCode: manifest.gate.exitCode,
       manifestPath,
       comparison: null,
-      apiReview: manifest.apiReview ?? null
+      apiReview: manifest.apiReview ?? null,
+      firstCause: firstCauseFromManifest(manifest)
     },
     cases
+  });
+}
+
+function firstCauseFromManifest(manifest: RunManifest): RunFirstCause | null {
+  if (manifest.firstCause !== undefined) return parseRunFirstCause(manifest.firstCause);
+  const isolation = asRecord(manifest.isolation);
+  if (typeof isolation.caseId !== "string" || isolation.caseId === "") return null;
+  const entry = manifest.cases.find((item) => item?.caseId === isolation.caseId);
+  if (!entry) return null;
+  return parseRunFirstCause({
+    kind: "isolation",
+    caseId: entry.caseId,
+    name: entry.name,
+    status: entry.status,
+    traceId: entry.traceId ?? null,
+    reason: entry.failure?.reason ?? entry.error ?? "缺少详细失败证据，请人工复核。",
+    failureDomain: entry.failure?.domain ?? null,
+    failureConfidence: entry.failure?.confidence ?? null,
+    blockedPage: { ruleId: isolation.ruleId, kind: isolation.kind, summary: isolation.summary },
+    stalled: null,
+    skippedCaseIds: isolation.skippedCaseIds
   });
 }
 

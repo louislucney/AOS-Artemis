@@ -28,7 +28,7 @@ export type SessionVerdict =
 
 export type SessionAttemptStatus = "completed" | "error" | "cancelled";
 export type SessionAttemptKind = "initial" | "retry-case" | "retry-step";
-export type SessionStepStatus = "passed" | "failed" | "skipped" | "warning";
+export type SessionStepStatus = "passed" | "failed" | "skipped" | "warning" | "unverified";
 
 export const SESSION_UNVERIFIED_CAUSES = [
   "proxy-assertions-unresolved",
@@ -36,7 +36,8 @@ export const SESSION_UNVERIFIED_CAUSES = [
   "manual-optional-skipped",
   "no-executed",
   "process-restarted",
-  "native-execution-error"
+  "native-execution-error",
+  "native-minimum-check-unavailable"
 ] as const;
 
 export type SessionUnverifiedCause = (typeof SESSION_UNVERIFIED_CAUSES)[number];
@@ -282,7 +283,7 @@ const sessionVerdictSchema = z.enum([
 ]);
 const sessionAttemptStatusSchema = z.enum(["completed", "error", "cancelled"]);
 const sessionAttemptKindSchema = z.enum(["initial", "retry-case", "retry-step"]);
-const sessionStepStatusSchema = z.enum(["passed", "failed", "skipped", "warning"]);
+const sessionStepStatusSchema = z.enum(["passed", "failed", "skipped", "warning", "unverified"]);
 const sessionSeveritySchema = z.enum(["hard", "soft"]);
 const sessionUnverifiedCauseSchema = z.enum(SESSION_UNVERIFIED_CAUSES);
 const sessionInterventionKindSchema = z.enum([
@@ -616,6 +617,7 @@ export function evaluateSessionGate(
       case "no-executed":
       case "process-restarted":
       case "native-execution-error":
+      case "native-minimum-check-unavailable":
         return {
           attemptId: attempt.attemptId,
           result: "fail",
@@ -1177,22 +1179,32 @@ export class SessionStore {
 
   async appendEvent(
     sessionId: string,
-    input: SessionEventInput
+    input: SessionEventInput,
+    expectedPlanRevision?: number
   ): Promise<SessionEvent> {
-    return this.withSessionLock(sessionId, async () =>
-      this.appendEventLocked(sessionId, input)
-    );
+    return this.withSessionLock(sessionId, async () => {
+      const document = this.requireDocument(sessionId);
+      if (expectedPlanRevision !== undefined && document.session.planRevision !== expectedPlanRevision) {
+        throw new Error(`stale-plan: 期望 revision ${String(expectedPlanRevision)}，当前 ${String(document.session.planRevision)}`);
+      }
+      return this.appendEventLocked(sessionId, input);
+    });
   }
 
   async updateSession(
     sessionId: string,
-    patch: UpdateSessionPatch
+    patch: UpdateSessionPatch,
+    options: { expectedPlanRevision?: number; events?: readonly SessionEventInput[] } = {}
   ): Promise<TestSession> {
     if (patch.status !== undefined && TERMINAL_SESSION_STATUSES.has(patch.status)) {
       throw new Error(`terminal-status-requires-attempt:${patch.status}`);
     }
     return this.withSessionLock(sessionId, async () => {
       const document = this.requireDocument(sessionId);
+      const { expectedPlanRevision } = options;
+      if (expectedPlanRevision !== undefined && document.session.planRevision !== expectedPlanRevision) {
+        throw new Error(`stale-plan: 期望 revision ${String(expectedPlanRevision)}，当前 ${String(document.session.planRevision)}`);
+      }
       if (
         patch.status === "needs-input" &&
         (document.attempts.length > 0 || document.session.result !== null)
@@ -1234,6 +1246,7 @@ export class SessionStore {
         type: "session.updated",
         payload: { status: session.status }
       });
+      for (const event of options.events ?? []) this.appendEventLocked(sessionId, event);
       return structuredClone(session);
     });
   }

@@ -93,6 +93,53 @@ test("triage: proxy 断言未核对不伪造应用缺陷，仍可重跑", () => 
   assert.ok(triage.evidence.some((entry) => entry.kind === "trace"));
 });
 
+test("triage: native 最低校验不可用由显式 cause 或 gate 解释，不归应用缺陷", () => {
+  const cause = "native-minimum-check-unavailable";
+  for (const causeEvidence of [{ unverifiedCause: cause }, {}]) {
+    const triage = buildSessionTriage(
+      result({
+        verdict: "unverified",
+        assertionFailures: { hard: 0, soft: 0 },
+        gate: { attemptId: "a1", result: "fail", reasons: [cause] }
+      }),
+      {
+        failure: {
+          domain: "environment",
+          confidence: "medium",
+          reason: "foreground-unavailable",
+          evidence: []
+        },
+        traceId: "trace-native",
+        terminal: true,
+        capabilities: nativeCaps,
+        unresolvedAssertions: 1,
+        ...causeEvidence
+      }
+    );
+    assert.equal(triage.verdict, "unverified");
+    assert.equal(triage.gate.result, "fail");
+    assert.equal(triage.domain, null);
+    assert.equal(triage.confidence, null);
+    assert.match(triage.summary, /最低校验不可用/);
+    assert.match(triage.summary, /无法确认.*前台.*稳定态/);
+    assert.doesNotMatch(triage.summary, /代理执行|执行器异常|应用缺陷/);
+    assert.match(triage.reason, /native-minimum-check-unavailable/);
+    assert.equal(triage.nextSteps.find((step) => step.kind === "retry-case").available, true);
+  }
+});
+
+test("triage: native 执行异常仍使用独立摘要与阻断原因", () => {
+  const triage = buildSessionTriage(result({
+    verdict: "unverified",
+    assertionFailures: { hard: 0, soft: 0 },
+    gate: { attemptId: "a1", result: "fail", reasons: ["native-execution-error"] }
+  }));
+  assert.match(triage.summary, /原生执行器异常/);
+  assert.doesNotMatch(triage.summary, /最低校验不可用|代理执行/);
+  assert.equal(triage.domain, null);
+  assert.equal(triage.gate.result, "fail");
+});
+
 test("triage: 取消与执行异常不冒充通过，缺少轨迹时明确降级", () => {
   const cancelled = buildSessionTriage(
     result({

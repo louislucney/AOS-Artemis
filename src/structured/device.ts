@@ -27,8 +27,7 @@ export interface StructuredDevice {
   size(): Promise<{ width: number; height: number } | null>;
   screenshot(): Promise<Buffer>;
   handleAlerts(policy?: IosAlertPolicy): Promise<IosAlertResult>;
-  /** 当前前台应用 id（Android 包名 / iOS bundleId）；无 expect 步骤的最低断言用。
-   * 不支持或读取失败时返回 null（调用方跳过，不制造失败）。 */
+  /** 前台应用 id；缺失/null/读取失败使无 expect 步骤标为未验证，而非断言失败。 */
   foregroundApp?(): Promise<string | null>;
 }
 

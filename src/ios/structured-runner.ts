@@ -10,7 +10,7 @@ import type {
 import { redactSecretValues } from "../redaction.js";
 import { normalizeMatchText } from "./script-plan.js";
 
-export type StructuredIosStepStatus = "passed" | "failed" | "error" | "warning" | "skipped";
+export type StructuredIosStepStatus = "passed" | "failed" | "error" | "warning" | "skipped" | "unverified";
 
 export interface StructuredStepEvent {
   phase: "start" | "finish";
@@ -47,7 +47,7 @@ export interface StructuredIosStepResult {
 }
 
 export interface StructuredIosRunResult {
-  status: "passed" | "failed" | "error";
+  status: "passed" | "failed" | "error" | "unverified";
   steps: StructuredIosStepResult[];
   error?: string;
   /** 软断言失败数；仅 expect mismatch 计入。 */
@@ -75,7 +75,7 @@ export interface StructuredIosRunInput {
   /** Poll interval while waiting for UI stability; default 150ms. */
   pollMs?: number;
   sleep?: (ms: number) => Promise<void>;
-  /** 被测应用 id（包名/bundleId）；无 expect 步骤的前台校验使用，缺省跳过前台比较。 */
+  /** 被测应用 id（包名/bundleId）；最低校验开启时，缺失则无 expect 步骤未验证。 */
   appPackage?: string | null;
   /** 无 expect 步骤的最低断言（非加载态 + 前台应用）；默认开启，false 关闭（AOS_STRUCTURED_MIN_CHECK=0）。 */
   minCheck?: boolean;
@@ -537,30 +537,34 @@ export async function runStructuredIosCase(
         return resultOf("failed", `step ${action.stepIndex}: ${mismatch}`);
       }
       if (action.expect === undefined && input.minCheck !== false) {
-        // 无 expect 的最低断言：动作后不得停在加载态，且前台必须仍是被测应用。
         let violation: string | null = null;
+        let unavailable: string | null = null;
+        const expectedApp = input.appPackage?.trim();
         if (observed.loading) {
           violation = "loading-state:still-loading";
-        } else if (
-          input.appPackage !== undefined &&
-          input.appPackage !== null &&
-          input.appPackage !== "" &&
-          input.device.foregroundApp !== undefined
-        ) {
-          let actual: string | null = null;
+        } else if (observed.nodes.length === 0) {
+          unavailable = "observation-empty";
+        } else if (!expectedApp) {
+          unavailable = "foreground-app-unspecified";
+        } else if (input.device.foregroundApp === undefined) {
+          unavailable = "foreground-unsupported";
+        } else {
           try {
-            actual = await input.device.foregroundApp();
+            const actual = (await input.device.foregroundApp())?.trim();
+            if (!actual) unavailable = "foreground-unavailable";
+            else if (actual !== expectedApp) violation = `foreground-lost:${actual}`;
           } catch {
-            actual = null; // 前台读取失败按不可用跳过，不制造失败
-          }
-          if (actual !== null && actual !== input.appPackage) {
-            violation = `foreground-lost:${actual}`;
+            unavailable = "foreground-unavailable";
           }
         }
         if (violation !== null) {
           hardFailures += 1;
           await finishStep({ ...base, status: "failed", error: violation, severity: "hard" });
           return resultOf("failed", `step ${action.stepIndex}: ${violation}`);
+        }
+        if (unavailable !== null) {
+          await finishStep({ ...base, status: "unverified", error: unavailable });
+          return resultOf("unverified", `step ${action.stepIndex}: ${unavailable}`);
         }
       }
       await finishStep({ ...base, status: "passed" });

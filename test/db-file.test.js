@@ -121,6 +121,46 @@ test("FileStore: restart round-trip across collections", async () => {
   assert.notEqual(await store.getEarliestRegistrationCreatedAt(root), null);
 });
 
+test("FileStore: firstCause 持久化重载，读取时不信任损坏元数据", async (t) => {
+  const home = await tempHome();
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const root = await fixtureProject(home);
+  const firstCause = {
+    kind: "isolation", caseId: "c1", name: "用例 c1", status: "failed", traceId: "trace-c1",
+    reason: "登录态缺失，需人工复核", failureDomain: "data-environment", failureConfidence: "medium",
+    blockedPage: { ruleId: "login", kind: "login-wall", summary: "登录墙" },
+    stalled: { kind: "screen-unchanged", probes: 5 }, skippedCaseIds: ["c2", "c3"]
+  };
+  const store = await FileStore.create({ homeDir: home });
+  await store.upsertProject({ rootPath: root, name: "demo" });
+  const saved = await store.recordSuiteRun({
+    rootPath: root,
+    run: { ...sampleRun(), firstCause, total: 3, passed: 0, failed: 1, gateResult: "fail", exitCode: 1 },
+    cases: [{ ...sampleCase("c1"), status: "failed", traceId: "trace-c1" }]
+  });
+  const legacy = await store.recordSuiteRun({ rootPath: root, run: sampleRun(), cases: [sampleCase("old")] });
+  await store.close();
+  const file = join(root, ".artemis", "ledger", "state.json");
+  const snapshot = JSON.parse(await readFile(file, "utf8"));
+  assert.deepEqual(snapshot.state.suiteRuns.find((run) => run.id === saved.id).firstCause, firstCause);
+  const reloaded = await FileStore.create({ homeDir: home });
+  assert.deepEqual((await reloaded.getSuiteRun(root, saved.id)).firstCause, firstCause);
+  assert.equal((await reloaded.getSuiteRun(root, legacy.id)).firstCause, null);
+  const listed = (await reloaded.listSuiteRuns(root)).find((run) => run.id === saved.id);
+  assert.deepEqual(listed.firstCause.skippedCaseIds, ["c2", "c3"]);
+  assert.equal(listed.failed, 1);
+  assert.equal(listed.gateResult, "fail");
+  snapshot.state.suiteRuns.find((run) => run.id === saved.id).firstCause = { kind: "isolation", skippedCaseIds: "c2" };
+  delete snapshot.state.suiteRuns.find((run) => run.id === legacy.id).firstCause;
+  await writeFile(file, JSON.stringify(snapshot), "utf8");
+  assert.equal((await reloaded.getSuiteRun(root, saved.id)).firstCause, null, "已打开 store 的读取边界也校验");
+  const damaged = await FileStore.create({ homeDir: home });
+  assert.equal((await damaged.getSuiteRun(root, saved.id)).firstCause, null);
+  assert.equal((await damaged.getSuiteRun(root, legacy.id)).firstCause, null);
+  await reloaded.close();
+  await damaged.close();
+});
+
 test("FileStore: cross-writer survival (merge-on-write)", async () => {
   const home = await tempHome();
   const root = await fixtureProject(home);

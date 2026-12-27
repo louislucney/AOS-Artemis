@@ -611,7 +611,8 @@ test("panel web: 批次详情（证据缺失占位/失败域）与非法文件�
   assert.match(htmlBody, /<th scope="col">UI<\/th>/, "批次用例结果含 UI 列");
   assert.match(htmlBody, /UI 失败 1/, "批次摘要回显 UI 失败计数");
   assert.match(htmlBody, /UI 覆盖 2\/3 · 未覆盖 1/, "批次摘要回显 UI 覆盖账本");
-  assert.match(htmlBody, /阻塞 1\/1 · 恢复 1\/2/, "批次摘要回显阻塞度量 chip");
+  assert.match(htmlBody, /阻塞 1\/1 · 恢复尝试 2 · 点击已执行 1 · 已确认清除 0 · 仍阻塞 0 · 未验证 1/, "旧清单点击已执行不冒充恢复确认");
+  assert.doesNotMatch(htmlBody, /恢复成功/);
   assert.match(htmlBody, /阻塞页命中 1\/1 例（100%）/, "阻塞 chip title 携带命中率");
   assert.match(htmlBody, /设置/, "覆盖 chip 的 title 带未覆盖屏名");
   assert.match(htmlBody, /字重 heavier 1\/2/, "字重提示 report-only chip");
@@ -639,6 +640,68 @@ test("panel web: 批次详情（证据缺失占位/失败域）与非法文件�
   assert.equal(illegal.status, 200);
   assert.equal(JSON.parse(illegal.body).read, "invalid");
 });
+
+for (const scenario of [
+  {
+    name: "旧清单缺少验证字段",
+    recovery: { recoveryAttempts: 3, recoverySucceeded: 2 },
+    expected: "恢复尝试 3 · 点击已执行 2 · 已确认清除 0 · 仍阻塞 0 · 未验证 2"
+  },
+  {
+    name: "混合恢复结果与失败点击",
+    recovery: {
+      recoveryAttempts: 5,
+      recoverySucceeded: 4,
+      recoveryConfirmed: 1,
+      recoveryBlocked: 1,
+      recoveryUnverified: 2
+    },
+    expected: "恢复尝试 5 · 点击已执行 4 · 已确认清除 1 · 仍阻塞 1 · 未验证 2"
+  },
+  {
+    name: "只有失败点击",
+    recovery: {
+      recoveryAttempts: 2,
+      recoverySucceeded: 0,
+      recoveryConfirmed: 0,
+      recoveryBlocked: 0,
+      recoveryUnverified: 0
+    },
+    expected: "恢复尝试 2 · 点击已执行 0 · 已确认清除 0 · 仍阻塞 0 · 未验证 0"
+  },
+  { name: "无阻塞证据", recovery: null, expected: null }
+]) {
+  test(`panel web: ${scenario.name}在最新批次/批次表/详情统一展示`, async () => {
+    const { deps, projectDir } = await makeHarness();
+    const blockedMetrics = scenario.recovery === null ? null : {
+      executed: 1,
+      blockedCases: 1,
+      failed: 1,
+      blockedFailures: 1,
+      ...scenario.recovery
+    };
+    makeBatch(projectDir, {
+      startedIso: "2026-10-13T09:00:00.000Z",
+      traceId: "trace-recovery",
+      exitCode: 1,
+      blockedMetrics
+    });
+    const runsDir = path.join(projectDir, ".artemis", "design", "runs");
+    const file = fs.readdirSync(runsDir).find((name) => name.endsWith(".json"));
+    const project = encodeURIComponent(projectDir);
+    for (const query of ["", `?project=${project}`, `?project=${project}&batch=${encodeURIComponent(file)}`]) {
+      const html = await handlePanelRequest(new URL(`http://x/panel${query}`), deps);
+      assert.equal(html.status, 200);
+      assert.doesNotMatch(html.body, /恢复成功/);
+      if (scenario.expected === null) {
+        assert.doesNotMatch(html.body, /阻塞页命中|恢复尝试|点击已执行|已确认清除|仍阻塞/);
+      } else {
+        assert.ok(html.body.includes(`>阻塞 1/1 · ${scenario.expected}</span>`), query);
+        assert.match(html.body, /阻塞页命中 1\/1 例（100%）/);
+      }
+    }
+  });
+}
 
 test("panel web: 批次接入检查（数据/页面失败提醒 API／页面复用／重写，设备日志不误判环境）", async () => {
   const { deps, projectDir } = await makeHarness();
@@ -1854,6 +1917,134 @@ test("panel web: 任务页显示重试次数（attempts > 1）", async () => {
   );
   assert.match(html.body, /已尝试 2 次/);
   assert.match(html.body, /执行中/);
+});
+
+test("panel web: 首因线索卡片与定向重跑入口（隔离/旧批次/只读）", async () => {
+  const { deps, projectDir, store } = await makeHarness();
+  const task = await store.createRegressionTask({
+    rootPath: projectDir,
+    refs: [{ caseSetId: "cs-1", featureKey: "f-1" }],
+    platforms: ["android"],
+    baseline: "latest",
+    createdBy: "cli"
+  });
+  await store.updateRegressionTask(projectDir, task.id, { status: "completed" });
+  const runBase = {
+    trigger: "cli",
+    regressionTaskId: task.id,
+    caseSetId: "cs-1",
+    featureKey: "f-1",
+    featureName: "登录",
+    platform: "android",
+    device: "emulator-5554",
+    appVersion: null,
+    status: "failed",
+    startedAt: "2026-10-18T00:00:00.000Z",
+    finishedAt: "2026-10-18T00:01:00.000Z",
+    total: 1,
+    passed: 0,
+    failed: 1,
+    flaky: 0,
+    quarantined: 0,
+    failureDomains: { 环境: 1 },
+    gateResult: "fail",
+    exitCode: 1,
+    manifestPath: null,
+    comparison: null
+  };
+  const caseRow = {
+    traceId: "trace-iso",
+    failureDomain: "环境",
+    failureConfidence: "high",
+    failureReason: "系统弹窗未清除",
+    durationMs: 100,
+    quarantined: false,
+    flaky: false,
+    verdict: null,
+    verdictBy: null,
+    verdictAt: null,
+    verdictNote: null,
+    featureKey: "f-1",
+    platform: "android"
+  };
+  const isoRun = await store.recordSuiteRun({
+    rootPath: projectDir,
+    createdAt: "2026-10-18T00:00:00.000Z",
+    run: {
+      ...runBase,
+      firstCause: {
+        kind: "isolation",
+        caseId: "case-iso",
+        name: "阻塞",
+        status: "failed",
+        traceId: "trace-iso",
+        reason: "系统弹窗未清除",
+        failureDomain: "环境",
+        failureConfidence: "high",
+        blockedPage: { ruleId: "perm-dialog", kind: "permission", summary: "权限弹窗" },
+        stalled: null,
+        skippedCaseIds: ["case-s1", "case-s2"]
+      }
+    },
+    cases: [{ ...caseRow, caseId: "case-iso", name: "阻塞", status: "failed" }]
+  });
+  await store.recordSuiteRun({
+    rootPath: projectDir,
+    createdAt: "2026-10-17T00:00:00.000Z",
+    run: { ...runBase, firstCause: null, total: 0, failed: 0 },
+    cases: []
+  });
+
+  const html = await handlePanelRequest(
+    new URL(`http://x/panel?project=${encodeURIComponent(projectDir)}&task=${encodeURIComponent(task.id)}`),
+    deps
+  );
+  assert.equal(html.status, 200);
+  assert.match(html.body, /首因线索 · 隔离触发/);
+  assert.match(html.body, /不是已证实根因；其他失败须独立复核；未执行不计通过\/失败。/);
+  assert.match(html.body, /隔离跳过（未执行 2）/);
+  assert.match(html.body, /perm-dialog/);
+  assert.match(html.body, /未记录首因线索/, "旧批次不推断首因");
+  assert.match(
+    html.body,
+    new RegExp(`data-task-action="rerun-first-cause"[^>]*data-run-id="${isoRun.id}"`),
+    "首因验证按钮绑定批次"
+  );
+  assert.match(html.body, /验证首因（1）/);
+  assert.match(
+    html.body,
+    new RegExp(`data-task-action="rerun-affected"[^>]*data-run-id="${isoRun.id}"`),
+    "受影响重跑按钮绑定批次"
+  );
+  assert.match(html.body, /重跑受影响用例（3）/);
+
+  const json = JSON.parse(
+    (
+      await handlePanelRequest(
+        new URL(
+          `http://x/panel.json?project=${encodeURIComponent(projectDir)}&task=${encodeURIComponent(task.id)}`
+        ),
+        deps
+      )
+    ).body
+  );
+  const runView = json.runs.find((entry) => entry.runId === isoRun.id);
+  assert.equal(runView.caseSetId, "cs-1");
+  assert.equal(runView.featureKey, "f-1");
+  assert.equal(runView.firstCause.kind, "isolation");
+  assert.deepEqual(runView.firstCause.skippedCaseIds, ["case-s1", "case-s2"]);
+  assert.deepEqual(runView.failedCaseIds, ["case-iso"], "超时/提交错误也计入失败用例");
+
+  const readOnly = await handlePanelRequest(
+    new URL(`http://x/panel?project=${encodeURIComponent(projectDir)}&task=${encodeURIComponent(task.id)}`),
+    { ...deps, capabilities: { actions: false, usage: false, mode: "standalone" } }
+  );
+  assert.equal(readOnly.status, 200);
+  assert.match(readOnly.body, /首因线索 · 隔离触发/, "只读态仍展示首因线索");
+  assert.ok(
+    !readOnly.body.includes('data-task-action="rerun-first-cause"'),
+    "只读态不渲染定向重跑按钮"
+  );
 });
 
 test("panel web: 定时回归区块 + 任务页来源显示", async () => {
@@ -3120,7 +3311,7 @@ test("panel web: sessions 列表读取本机会话快照（HTML/JSON 同源）",
   const payload = JSON.parse(json.body);
   assert.equal(payload.view, "sessions");
   assert.equal(payload.sessions[0].id, "s-list");
-  assert.equal(payload.sessions[0].status, "ready");
+  assert.equal(payload.sessions[0].status, "needs-input", "无源计划应如实显示未就绪");
   assert.equal(payload.total, 1);
   assert.equal(payload.truncated, false);
 

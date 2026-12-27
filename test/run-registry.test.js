@@ -95,6 +95,54 @@ test("buildSuiteRunInput: 逐例映射（name、failure 域/置信/理由、quar
   assert.equal(built.cases[1].traceId, "trace-2");
 });
 
+test("buildSuiteRunInput: 首因按执行顺序冻结，隔离优先且不把跳过算失败", async () => {
+  const { runtime, store } = await setupProject();
+  const input = {
+    report: makeReport({
+      total: 5, executed: 3, passed: 0, failed: 3, skipped: 2,
+      cases: [
+        caseResult({ caseId: "case-z", traceId: "trace-z", status: "submit-error" }),
+        caseResult({ caseId: "case-a", traceId: "trace-a" }),
+        caseResult({
+          caseId: "case-blocked", status: "timeout", traceId: "trace-blocked",
+          stalled: { kind: "screen-unchanged", probes: 5 },
+          retry: { attempts: 1, finalStatus: "passed", finalTraceId: "retry-trace", flaky: true }
+        })
+      ]
+    }),
+    trigger: "cli", platform: "android", device: "emulator-5554", exitCode: 1,
+    startedAtMs: 0, finishedAtMs: 1000
+  };
+  const ordinary = buildSuiteRunInput(input);
+  assert.equal(ordinary.run.firstCause.kind, "first-failure");
+  assert.equal(ordinary.run.firstCause.caseId, "case-z", "不按 caseId 排序猜首因");
+  assert.equal(ordinary.run.firstCause.status, "submit-error");
+  assert.deepEqual(ordinary.run.firstCause.skippedCaseIds, []);
+  input.report.isolation = {
+    caseId: "case-blocked", ruleId: "login", kind: "login-wall", summary: "登录墙",
+    deviceSerial: "emulator-5554", skippedCaseIds: ["case-4", "case-5"]
+  };
+  const built = buildSuiteRunInput(input);
+  assert.deepEqual(built.run.firstCause, {
+    kind: "isolation", caseId: "case-blocked", name: "Case 1", status: "timeout", traceId: "trace-blocked",
+    reason: "断言未命中", failureDomain: "用例缺陷", failureConfidence: "medium",
+    blockedPage: { ruleId: "login", kind: "login-wall", summary: "登录墙" },
+    stalled: { kind: "screen-unchanged", probes: 5 }, skippedCaseIds: ["case-4", "case-5"]
+  });
+  const id = await registerSuiteRun(runtime, input);
+  const saved = await store.getSuiteRun(runtime.project.rootDir, id);
+  assert.deepEqual(saved.firstCause, built.run.firstCause);
+  assert.equal(saved.failed, 3);
+  assert.equal(saved.total, 5);
+  assert.equal(saved.cases.length, 3);
+  assert.equal(saved.gateResult, "fail");
+  assert.equal(saved.exitCode, 1);
+  input.report.isolation.skippedCaseIds.push("later-mutation");
+  assert.deepEqual(saved.firstCause.skippedCaseIds, ["case-4", "case-5"]);
+  input.report = makeReport({ cases: [caseResult({ status: "passed", failure: null })] });
+  assert.equal(buildSuiteRunInput(input).run.firstCause, null);
+});
+
 test("buildSuiteRunInput: artifactPath 覆盖登记用 manifestPath", () => {
   const built = buildSuiteRunInput({
     report: makeReport(),

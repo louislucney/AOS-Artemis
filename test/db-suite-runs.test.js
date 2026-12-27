@@ -84,6 +84,74 @@ function runInput(overrides = {}) {
   };
 }
 
+const FIRST_CAUSE = {
+  kind: "isolation",
+  caseId: CASES[0].caseId,
+  name: CASES[0].name,
+  status: "failed",
+  traceId: "trace-1",
+  reason: "网络阻塞，需人工复核",
+  failureDomain: "environment",
+  failureConfidence: "medium",
+  blockedPage: { ruleId: "offline-page", kind: "offline", summary: "网络不可用" },
+  stalled: { kind: "screen-unchanged", probes: 5 },
+  skippedCaseIds: ["case-not-executed"]
+};
+
+test("suite_runs: firstCause 往返、深拷贝、缺失/损坏为 null（memory + pg-mem）", async () => {
+  for (const store of [new MemoryStore(), await makePgStore()]) {
+    await store.upsertProject({ rootPath: "/w/p1", name: "p1" });
+    const input = runInput();
+    const cause = structuredClone(FIRST_CAUSE);
+    const saved = await store.recordSuiteRun({
+      ...input,
+      run: { ...input.run, manifestPath: "/m/cause.json", firstCause: cause }
+    });
+    assert.deepEqual(saved.firstCause, FIRST_CAUSE);
+    cause.skippedCaseIds.push("not-saved");
+    saved.firstCause.blockedPage.summary = "mutated";
+    saved.firstCause.stalled.probes = 99;
+    saved.firstCause.skippedCaseIds.push("also-not-saved");
+    assert.deepEqual((await store.getSuiteRun("/w/p1", saved.id)).firstCause, FIRST_CAUSE);
+    assert.deepEqual((await store.getSuiteRunByManifestPath("/w/p1", "/m/cause.json")).firstCause, FIRST_CAUSE);
+    assert.deepEqual((await store.listSuiteRuns("/w/p1"))[0].firstCause, FIRST_CAUSE);
+    const firstFailure = { ...FIRST_CAUSE, kind: "first-failure", blockedPage: null, stalled: null, skippedCaseIds: [] };
+    const ordinary = await store.recordSuiteRun({ ...input, run: { ...input.run, firstCause: firstFailure } });
+    assert.deepEqual((await store.getSuiteRun("/w/p1", ordinary.id)).firstCause, firstFailure);
+    const legacy = await store.recordSuiteRun(input);
+    assert.equal(legacy.firstCause, null);
+    assert.equal((await store.getSuiteRun("/w/p1", legacy.id)).firstCause, null);
+    const invalid = await store.recordSuiteRun({ ...input, run: { ...input.run, firstCause: { kind: "isolation" } } });
+    assert.equal(invalid.firstCause, null);
+    assert.equal((await store.getSuiteRun("/w/p1", invalid.id)).firstCause, null);
+    assert.equal((await store.getSuiteRun("/w/p1", saved.id)).gateResult, "fail");
+    await store.close();
+  }
+});
+
+test("suite_runs: PG 读取边界拒绝坏 JSON/坏结构，Memory 快照重载同样解析", async () => {
+  const mem = newDb();
+  const { Pool } = mem.adapters.createPg();
+  const pool = new Pool();
+  const pg = new PostgresStore(pool);
+  await pg.init();
+  await pg.upsertProject({ rootPath: "/w/p1", name: "p1" });
+  const saved = await pg.recordSuiteRun(runInput());
+  for (const raw of ["{broken", JSON.stringify({ ...FIRST_CAUSE, skippedCaseIds: "case-x" }), "null"]) {
+    await pool.query("UPDATE suite_runs SET first_cause=$1 WHERE id=$2", [raw, saved.id]);
+    assert.equal((await pg.getSuiteRun("/w/p1", saved.id)).firstCause, null);
+    assert.equal((await pg.listSuiteRuns("/w/p1"))[0].firstCause, null);
+  }
+  await pg.close();
+  const memory = new MemoryStore();
+  await memory.upsertProject({ rootPath: "/w/p1", name: "p1" });
+  const record = await memory.recordSuiteRun(runInput());
+  const snapshot = memory.exportState();
+  snapshot.suiteRuns[0].firstCause = { ...FIRST_CAUSE, stalled: { probes: -1 } };
+  memory.importState(snapshot);
+  assert.equal((await memory.getSuiteRun("/w/p1", record.id)).firstCause, null);
+});
+
 function caseInput(caseId, overrides = {}) {
   return {
     caseId,
@@ -458,10 +526,11 @@ test("suite_runs: 存量库迁移——旧表缺 runner 列时 init 补列", asy
   const input = runInput();
   const record = await store.recordSuiteRun({
     ...input,
-    run: { ...input.run, runner: "legacy-fix" }
+    run: { ...input.run, runner: "legacy-fix", firstCause: FIRST_CAUSE }
   });
   const runs = await store.listSuiteRuns("/w/p1");
   assert.equal(runs.find((entry) => entry.id === record.id).runner, "legacy-fix");
+  assert.deepEqual(runs.find((entry) => entry.id === record.id).firstCause, FIRST_CAUSE);
 });
 
 test("updateCaseVerdict: 跨项目 runId → false 且不误写（memory + pg-mem）", async () => {

@@ -10,7 +10,7 @@ export function selectTaskDevices(
 ): RunnerDevice[] {
   const serial = (task.deviceSerial ?? "").trim();
   if (serial !== "") {
-    const target = devices.find((device) => device.serial === serial);
+    const target = devices.find((device) => device.serial === serial && task.platforms.includes(device.platform));
     return target === undefined ? [] : [target];
   }
   const selected: RunnerDevice[] = [];

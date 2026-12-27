@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { SessionService, getSessionService } from "../dist/figma/session-service.js";
+import { SessionService, getSessionService, readSessionReadiness } from "../dist/figma/session-service.js";
 import { manualInstructionHash } from "../dist/figma/session-preconditions.js";
 import { executeSuiteBatch } from "../dist/figma/suite-batch.js";
 import { loadLatestRunManifest } from "../dist/figma/run-manifest.js";
@@ -219,6 +219,37 @@ test("SessionService: needs-input 不执行；native 编译失败不自动 proxy
   assert.equal((await service.readSnapshot("sess-1")).status, "needs-input");
 });
 
+test("SessionService: goal 会话创建即提示缺少执行产物，不冒充启动就绪", async (t) => {
+  let runCalls = 0;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aos-session-readiness-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const service = new SessionService(root, {
+    runtime: { configDirAbs: path.join(root, ".artemis"), project: { rootDir: root } },
+    ownerId: "owner-readiness",
+    newId: () => "sess-readiness",
+    secrets: [],
+    chat: async () => JSON.stringify({ steps: [{ kind: "action", instruction: "点击登录" }] }),
+    hostChecks: async () => ({ checks: [], devicePresent: true }),
+    runTests: async () => {
+      runCalls += 1;
+      return makeReport();
+    }
+  });
+  const created = await service.createSession({
+    goal: "登录",
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "auto"
+  });
+  assert.equal(created.status, "needs-input", "缺少源用例时不能显示已就绪");
+  assert.equal(runCalls, 0);
+  await assert.rejects(
+    () => service.start(created.id, { commandId: "start-without-source" }),
+    /artifact-gate.*源 tests\.json/
+  );
+  assert.equal(runCalls, 0);
+});
+
 test("SessionService: Guided Session 不豁免三件套/真实数据门禁", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "aos-session-gate-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -282,6 +313,250 @@ test("SessionService: Guided Session 不豁免三件套/真实数据门禁", asy
     () => second.start("sess-gate-2", { commandId: "start-no-marker" }),
     /artifact-gate.*真实数据/
   );
+});
+
+test("SessionService: 就绪检查复核真实产物，启动不信任缓存", async (t) => {
+  let runCalls = 0;
+  let hostCalls = 0;
+  const { root } = makeService(t);
+  const designDir = path.join(root, ".artemis", "design");
+  fs.mkdirSync(designDir, { recursive: true });
+  const testsPath = path.join(designDir, "tests.json");
+  const excelPath = path.join(designDir, "tests.xlsx");
+  const document = {
+    ok: true, schemaVersion: 2, meta: { source: "imported:excel" },
+    flows: [{ id: "TC_READY", name: "登录", taskDesc: "【真实数据】通过真实请求准备数据，点击登录", steps: ["点击登录"], actions: [], engine: "artemis" }]
+  };
+  fs.writeFileSync(testsPath, JSON.stringify(document));
+  fs.writeFileSync(path.join(designDir, "tests.md"), "登录");
+  const actual = new SessionService(root, {
+    runtime: { configDirAbs: path.join(root, ".artemis"), project: { rootDir: root } },
+    secrets: [],
+    hostChecks: async () => { hostCalls += 1; return { checks: [], devicePresent: true }; },
+    runTests: async () => { runCalls += 1; return makeReport(); }
+  });
+  const created = await actual.createSession({ testsPath, caseId: "TC_READY", platform: "android", deviceSerial: "emulator-1", engine: "proxy" });
+  assert.equal(created.status, "needs-input");
+  assert.match(readSessionReadiness(created).issues[0].message, /tests.xlsx/);
+  assert.equal(hostCalls, 0);
+  fs.writeFileSync(excelPath, "xlsx");
+  fs.utimesSync(excelPath, new Date(Date.now() + 10000), new Date(Date.now() + 10000));
+  const ready = await actual.preflight(created.id, 1);
+  assert.equal(ready.readiness.status, "ready");
+  assert.equal((await actual.export(created.id)).preflight.devicePresent, true);
+  fs.utimesSync(excelPath, new Date(0), new Date(0));
+  await assert.rejects(() => actual.start(created.id, { commandId: "changed-after-check" }), /artifact-gate.*早于/);
+  assert.equal((await actual.preflight(created.id)).readiness.status, "blocked");
+  fs.utimesSync(excelPath, new Date(Date.now() + 10000), new Date(Date.now() + 10000));
+  document.flows[0].taskDesc = "缺少真实数据约束";
+  fs.writeFileSync(testsPath, JSON.stringify(document));
+  assert.match((await actual.preflight(created.id)).readiness.issues[0].message, /真实数据/);
+  assert.equal(runCalls, 0);
+  assert.deepEqual((await actual.readSnapshot(created.id)).attempts, []);
+  assert.equal(fs.existsSync(path.join(designDir, "session-attempts", created.id)), false);
+});
+
+test("SessionService: 编辑、重生成与人工确认不能洗掉产物阻断", async (t) => {
+  let generations = 0;
+  const { service } = makeService(t, {
+    gateCheck: async () => "artifact-gate: 请先准备源 tests.json 与配套产物",
+    chat: async () => JSON.stringify(++generations === 1 ? { instruction: "点击登录" } : { steps: [{ kind: "action", instruction: "点击登录" }] })
+  });
+  const created = await service.createSession({
+    plan: proxyPlan(), platform: "android", deviceSerial: "emulator-1", engine: "proxy",
+    intent: { goal: "登录", platforms: ["android"], dataNeeds: [{ kind: "manual", instruction: "准备账号" }] }
+  });
+  const confirmed = await service.resolvePrecondition(created.id, { instruction: "准备账号", actor: "tester", expectedPlanRevision: 1 });
+  assert.equal(confirmed.status, "needs-input");
+  assert.deepEqual(readSessionReadiness(confirmed).issues.map((issue) => issue.code), ["artifact-gate"]);
+  await service.updatePlan(created.id, { expectedRevision: 1, steps: created.plan.steps });
+  await service.regenerateStep(created.id, { expectedRevision: 2, stepId: "s1", instruction: "点击登录" });
+  const regenerated = await service.regeneratePlan(created.id, { expectedRevision: 3 });
+  assert.equal(regenerated.status, "needs-input");
+  assert.equal(readSessionReadiness(regenerated).planRevision, 4);
+  assert.ok(readSessionReadiness(regenerated).issues.some((issue) => issue.code === "artifact-gate"));
+});
+
+test("SessionService: 重新检查刷新账号、捕获异常并脱敏，不接受未知设备", async (t) => {
+  const secret = "readiness-private-value";
+  let secrets = [];
+  let hostMode = "unknown";
+  let gateThrows = false;
+  const { service } = makeService(t, {
+    secrets: async () => secrets,
+    gateCheck: async () => { if (gateThrows) throw new Error(`broken ${secret}`); return null; },
+    hostChecks: async () => {
+      if (hostMode === "error") throw new Error(secret);
+      return { checks: [], devicePresent: hostMode === "ready" ? true : null };
+    }
+  });
+  const created = await service.createSession({ plan: proxyPlan(), platform: "android", deviceSerial: "emulator-1", intent: { goal: "登录", platforms: ["android"], dataNeeds: [{ kind: "account", alias: "buyer" }] } });
+  assert.equal(created.status, "needs-input");
+  secrets = [{ alias: "buyer", kind: "password", value: secret }];
+  const unknown = await service.preflight(created.id);
+  assert.equal(unknown.readiness.status, "ready");
+  assert.ok(unknown.checks.some((check) => !check.ok && check.reason === null));
+  await assert.rejects(() => service.start(created.id, { commandId: "unknown-device", acceptedWarnings: ["unavailable"] }), /host-preflight-blocked:unknown-failure/);
+  hostMode = "error";
+  gateThrows = true;
+  const failed = await service.preflight(created.id);
+  assert.equal(failed.readiness.status, "blocked");
+  assert.equal(failed.devicePresent, null);
+  assert.ok(failed.checks.some((check) => !check.ok && check.reason === null));
+  assert.equal(JSON.stringify(failed).includes(secret), false);
+  hostMode = "ready";
+  gateThrows = false;
+  assert.equal((await service.preflight(created.id)).readiness.status, "ready");
+  assert.deepEqual((await service.readSnapshot(created.id)).attempts, []);
+});
+
+test("SessionService: 旧版或损坏就绪记录 fail closed，编辑使宿主检查过期", async (t) => {
+  const { service } = makeService(t);
+  const created = await service.createSession({ plan: proxyPlan(), platform: "android", deviceSerial: "emulator-1" });
+  assert.equal(readSessionReadiness({ ...created, events: [] }), null);
+  assert.equal(readSessionReadiness({ ...created, planRevision: 2 }), null);
+  assert.equal(readSessionReadiness({ ...created, events: [...created.events, { type: "session.readiness", payload: {} }] }), null);
+  await service.preflight(created.id, 1);
+  assert.notEqual((await service.export(created.id)).preflight, null);
+  await service.updatePlan(created.id, { expectedRevision: 1, steps: created.plan.steps });
+  const exported = await service.export(created.id);
+  assert.equal(exported.preflight, null);
+  assert.equal(exported.readiness.planRevision, 2);
+  await assert.rejects(() => service.preflight(created.id, 1), /stale-plan/);
+});
+
+test("SessionService: 慢检查不能覆盖新计划或并发启动的状态", async (t) => {
+  const { root, service } = makeService(t);
+  const created = await service.createSession({ plan: proxyPlan(), platform: "android", deviceSerial: "emulator-1" });
+  let entered;
+  let release;
+  const enteredHost = new Promise((resolve) => { entered = resolve; });
+  const hostGate = new Promise((resolve) => { release = resolve; });
+  const other = makeServiceAt(t, root, { ownerId: "owner-b", hostChecks: async () => { entered(); await hostGate; return { checks: [], devicePresent: true }; } });
+  const checking = other.preflight(created.id, 1);
+  await enteredHost;
+  await service.updatePlan(created.id, { expectedRevision: 1, steps: unstructuredNativePlan().steps });
+  release();
+  await assert.rejects(() => checking, /stale-plan/);
+  assert.equal(readSessionReadiness(await service.readSnapshot(created.id)).planRevision, 2);
+  await assert.rejects(() => other.store.updateSession(created.id, { status: "ready" }, { expectedPlanRevision: 1 }), /stale-plan/);
+  let finish;
+  const running = new Promise((resolve) => { finish = resolve; });
+  const runner = makeServiceAt(t, root, { runTests: async () => { await running; return makeReport(); } });
+  await runner.start(created.id, { commandId: "run-now" });
+  await assert.rejects(() => other.preflight(created.id), /session-running/);
+  finish();
+  await runner.wait(created.id);
+  await assert.rejects(() => other.preflight(created.id), /session-terminal/);
+});
+
+test("SessionService: 迟到检查不能遮住新 revision 的就绪与宿主阻断记录", async (t) => {
+  const { root, service } = makeService(t);
+  const created = await service.createSession({ plan: proxyPlan(), platform: "android", deviceSerial: "emulator-1" });
+  let entered;
+  let resume;
+  const enteredPromise = new Promise((resolve) => { entered = resolve; });
+  const resumePromise = new Promise((resolve) => { resume = resolve; });
+  const update = service.store.updateSession.bind(service.store);
+  service.store.updateSession = async (...args) => {
+    const result = await update(...args);
+    entered();
+    await resumePromise;
+    return result;
+  };
+  const checking = service.preflight(created.id, 1);
+  await enteredPromise;
+  const other = makeServiceAt(t, root, {
+    ownerId: "owner-b",
+    gateCheck: async () => "artifact-gate:新版源产物缺失",
+    hostChecks: async () => ({ checks: [], devicePresent: false })
+  });
+  try {
+    await other.updatePlan(created.id, { expectedRevision: 1, steps: created.plan.steps });
+    const latest = await other.preflight(created.id, 2);
+    assert.equal(latest.readiness.status, "blocked");
+  } finally {
+    resume();
+  }
+  await checking;
+  const snapshot = await other.readSnapshot(created.id);
+  assert.equal(snapshot.status, "needs-input");
+  const exported = await other.export(created.id);
+  assert.equal(exported.readiness?.planRevision, 2, "旧检查不得迟到追加事件并遮住新版阻断原因");
+  assert.match(exported.readiness.issues[0].message, /新版源产物缺失/);
+  assert.equal(exported.preflight?.devicePresent, false, "旧宿主记录不得覆盖新版缺设备阻断");
+  assert.deepEqual(snapshot.attempts, []);
+});
+
+test("SessionService: 慢启动的宿主记录不能遮住已检查的新计划", async (t) => {
+  const { root, service } = makeService(t);
+  const created = await service.createSession({ plan: proxyPlan(), platform: "android", deviceSerial: "emulator-1" });
+  let entered;
+  let resume;
+  const enteredPromise = new Promise((resolve) => { entered = resolve; });
+  const resumePromise = new Promise((resolve) => { resume = resolve; });
+  const runner = makeServiceAt(t, root, {
+    ownerId: "owner-b",
+    hostChecks: async () => {
+      entered();
+      await resumePromise;
+      return { checks: [], devicePresent: true };
+    }
+  });
+  const starting = runner.start(created.id, { commandId: "slow-start" });
+  await enteredPromise;
+  try {
+    await service.updatePlan(created.id, { expectedRevision: 1, steps: created.plan.steps });
+    await service.preflight(created.id, 2);
+  } finally {
+    resume();
+  }
+  await assert.rejects(() => starting, /stale-plan/);
+  const snapshot = await service.readSnapshot(created.id);
+  assert.equal(snapshot.events.filter((event) => event.type === "host.preflight").at(-1).payload.planRevision, 2);
+  assert.equal((await service.export(created.id)).preflight?.devicePresent, true);
+  assert.deepEqual(snapshot.attempts, []);
+});
+
+test("SessionService: 检查回写与启动竞争时不改状态也不留下半套检查记录", async (t) => {
+  for (const status of ["running", "completed"]) {
+    await t.test(status, async (t) => {
+      let entered;
+      let resume;
+      let finish;
+      const enteredPromise = new Promise((resolve) => { entered = resolve; });
+      const resumePromise = new Promise((resolve) => { resume = resolve; });
+      const runPromise = new Promise((resolve) => { finish = resolve; });
+      const { root, service } = makeService(t, {
+        runTests: async () => { await runPromise; return makeReport(); }
+      });
+      const created = await service.createSession({ plan: proxyPlan(), platform: "android", deviceSerial: "emulator-1" });
+      const checker = makeServiceAt(t, root, {
+        ownerId: "owner-checker",
+        gateCheck: async () => { entered(); await resumePromise; return null; }
+      });
+      const checking = checker.preflight(created.id, 1);
+      await enteredPromise;
+      try {
+        await service.start(created.id, { commandId: "competing-start" });
+        if (status === "completed") {
+          finish();
+          await service.wait(created.id);
+        }
+        const before = await service.readSnapshot(created.id);
+        resume();
+        await assert.rejects(() => checking, /session-running:concurrent-start|session-terminal-immutable/);
+        const after = await service.readSnapshot(created.id);
+        assert.equal(after.status, status);
+        const isCheck = (event) => ["session.readiness", "precondition.evaluated", "host.preflight"].includes(event.type);
+        assert.deepEqual(after.events.filter(isCheck), before.events.filter(isCheck));
+      } finally {
+        resume();
+        finish();
+        await service.wait(created.id);
+      }
+    });
+  }
 });
 
 test("SessionService: start 后台执行、commandId 幂等", async (t) => {
@@ -2170,13 +2445,217 @@ test("SessionService: live trace/evidence 只取活动 attempt 的 trace，重�
   );
 });
 
+test("SessionService: native 最低校验不可用贯通步骤、attempt、持久化、门禁和 triage", async (t) => {
+  for (const platform of ["ios", "android"]) {
+    for (const error of [
+      "foreground-unavailable",
+      "foreground-unsupported",
+      "foreground-app-unspecified",
+      "observation-empty"
+    ]) {
+      await t.test(`${platform}: ${error}`, async (t) => {
+        let live;
+        const { root, service } = makeService(t, {
+          runTests: async (request) => {
+            await request.onCaseEvent({
+              phase: "start",
+              caseId: "plan-native",
+              traceId: "trace-minimum",
+              status: "running",
+              index: 1,
+              total: 1
+            });
+            await request.onStepEvent({
+              caseId: "plan-native",
+              traceId: "trace-minimum",
+              phase: "start",
+              stepIndex: 0,
+              action: "tap"
+            });
+            await request.onStepEvent({
+              caseId: "plan-native",
+              traceId: "trace-minimum",
+              phase: "finish",
+              stepIndex: 0,
+              action: "tap",
+              status: "unverified"
+            });
+            live = (await service.export(request.sessionId)).live;
+            await request.onCaseEvent({
+              phase: "finish",
+              caseId: "plan-native",
+              traceId: "trace-minimum",
+              status: "failed",
+              error: `step 0: ${error}`,
+              index: 1,
+              total: 1
+            });
+            return makeReport({}, {
+              status: "failed",
+              engine: `native-${platform}`,
+              traceId: "trace-minimum",
+              executionVerdict: "unverified",
+              assertionFailures: { hard: 0, soft: 0 },
+              error: `step 0: ${error}`,
+              testSummary: {
+                taskStatus: "unverified",
+                passed: 0,
+                failed: 0,
+                inconclusive: 0,
+                unchecked: 1,
+                synthesized: true,
+                failedItems: []
+              },
+              failure: {
+                domain: "environment",
+                confidence: "medium",
+                reason: error,
+                evidence: [error]
+              }
+            });
+          }
+        });
+        await service.createSession({
+          plan: nativePlan(),
+          platform,
+          deviceSerial: platform === "ios" ? "SIM-1" : "emulator-1",
+          engine: "native"
+        });
+        await service.start("sess-1", { commandId: "start-minimum" });
+        const snapshot = await service.wait("sess-1");
+        const attempt = snapshot.attempts[0];
+        assert.equal(snapshot.status, "completed");
+        assert.equal(attempt.status, "completed");
+        assert.equal(attempt.verdict, "unverified");
+        assert.equal(attempt.unverifiedCause, "native-minimum-check-unavailable");
+        assert.equal(attempt.reason, `step 0: ${error}`);
+        assert.deepEqual(attempt.assertionFailures, { hard: 0, soft: 0 });
+        assert.deepEqual(attempt.steps, [
+          { stepId: "s2", index: 0, status: "unverified" }
+        ]);
+        assert.equal(live.steps[0].status, "unverified");
+        assert.equal(snapshot.result.verdict, "unverified");
+        assert.deepEqual(snapshot.result.gate, {
+          attemptId: attempt.attemptId,
+          result: "fail",
+          reasons: ["native-minimum-check-unavailable"]
+        });
+        const stepEvent = snapshot.events.find((event) => event.type === "step.finish");
+        assert.equal(stepEvent.payload.status, "unverified");
+        assert.equal(stepEvent.payload.stepId, "s2");
+        const resultEvent = snapshot.events.find((event) => event.type === "attempt.result");
+        assert.equal(resultEvent.payload.status, "completed");
+        assert.equal(resultEvent.payload.verdict, "unverified");
+        assert.equal(resultEvent.payload.unverifiedCause, "native-minimum-check-unavailable");
+        assert.deepEqual(resultEvent.payload.assertionFailures, { hard: 0, soft: 0 });
+        assert.equal(resultEvent.payload.failure.domain, "environment");
+        assert.equal(resultEvent.payload.failure.confidence, "medium");
+        assert.equal(resultEvent.payload.unresolvedAssertions, 0);
+
+        const reloaded = makeServiceAt(t, root, { ownerId: "owner-reloaded" });
+        const exported = await reloaded.export("sess-1");
+        assert.deepEqual(exported.attempts, snapshot.attempts);
+        assert.deepEqual(exported.events, snapshot.events);
+        assert.deepEqual(exported.result, snapshot.result);
+        assert.equal(exported.triage.verdict, "unverified");
+        assert.equal(exported.triage.domain, null);
+        assert.equal(exported.triage.confidence, null);
+        assert.equal(exported.triage.gate.result, "fail");
+        assert.match(exported.triage.summary, /最低校验不可用/);
+        assert.match(exported.triage.summary, /无法确认.*前台.*稳定态/);
+        assert.doesNotMatch(JSON.stringify(exported), /native-execution-error|proxy-assertions-unresolved/);
+      });
+    }
+  }
+});
+
+test("SessionService: proxy 未核对断言即使 unchecked 非零也保持原有 cause 和门禁", async (t) => {
+  const { root, service } = makeService(t, {
+    runTests: async () => makeReport({}, {
+      engine: "proxy",
+      executionVerdict: "unverified",
+      testSummary: {
+        taskStatus: "completed",
+        passed: 0,
+        failed: 0,
+        inconclusive: 0,
+        unchecked: 2,
+        synthesized: false,
+        failedItems: [],
+        adherence: { unresolved: 2, deferredTotal: 0, deferredReached: 0 }
+      }
+    })
+  });
+  await service.createSession({
+    plan: proxyPlan(),
+    platform: "android",
+    deviceSerial: "emulator-1",
+    engine: "proxy"
+  });
+  await service.start("sess-1", { commandId: "start-proxy-unverified" });
+  const snapshot = await service.wait("sess-1");
+  assert.equal(snapshot.status, "completed");
+  assert.equal(snapshot.result.verdict, "unverified");
+  assert.deepEqual(snapshot.result.assertionFailures, { hard: 0, soft: 0 });
+  assert.deepEqual(snapshot.result.gate, {
+    attemptId: snapshot.attempts[0].attemptId,
+    result: "pass",
+    reasons: []
+  });
+  assert.equal(snapshot.attempts[0].unverifiedCause, "proxy-assertions-unresolved");
+  const resultEvent = snapshot.events.find((event) => event.type === "attempt.result");
+  assert.equal(resultEvent.payload.unverifiedCause, "proxy-assertions-unresolved");
+  assert.equal(resultEvent.payload.unresolvedAssertions, 2);
+  const reloaded = makeServiceAt(t, root, { ownerId: "owner-reloaded" });
+  const exported = await reloaded.export("sess-1");
+  assert.deepEqual(exported.attempts, snapshot.attempts);
+  assert.equal(exported.triage.gate.result, "pass");
+  assert.equal(exported.triage.domain, null);
+  assert.match(exported.triage.summary, /代理执行无法核对已声明断言/);
+  assert.doesNotMatch(exported.triage.summary, /最低校验不可用|执行器异常/);
+});
+
+test("SessionService: native 未验证仅凭 summary 顶层 unchecked 标记最低校验不可用", async (t) => {
+  for (const unchecked of [0, null]) {
+    const { service } = makeService(t, {
+      runTests: async () => makeReport({}, {
+        status: "failed",
+        executionVerdict: "unverified",
+        testSummary: {
+          taskStatus: "unverified",
+          passed: 0,
+          failed: 0,
+          inconclusive: 0,
+          unchecked,
+          synthesized: true,
+          failedItems: [],
+          adherence: { unchecked: 1, unresolved: 1, deferredTotal: 0, deferredReached: 0 }
+        }
+      })
+    });
+    await service.createSession({
+      plan: nativePlan(),
+      platform: "ios",
+      deviceSerial: "SIM-1",
+      engine: "native"
+    });
+    await service.start("sess-1", { commandId: "start-unknown-unverified" });
+    const snapshot = await service.wait("sess-1");
+    assert.equal(snapshot.attempts[0].status, "completed");
+    assert.equal(snapshot.attempts[0].verdict, "unverified");
+    assert.equal(snapshot.attempts[0].unverifiedCause, undefined);
+    assert.equal(snapshot.result.gate.result, "fail");
+    assert.deepEqual(snapshot.result.gate.reasons, ["unverified-cause-missing"]);
+  }
+});
+
 test("SessionService: native 执行器错误映射 error/unverified 并保留原因", async (t) => {
   for (const [status, error, signal] of [
     ["failed", "step 0: unsupported-action", { signal: "native-execution-error" }],
     ["submit-error", "native-ios 设备不可用：SIM-1", { signal: "native-execution-error" }],
     ["failed", "step 0: secret-unresolved:buyer", { signal: "native-execution-error" }]
   ]) {
-    const { service } = makeService(t, {
+    const { root, service } = makeService(t, {
       newId: () => `sess-${status}-${Math.random().toString(16).slice(2)}`,
       runTests: async () =>
         makeReport(
@@ -2187,7 +2666,16 @@ test("SessionService: native 执行器错误映射 error/unverified 并保留原
             status,
             error,
             executionVerdict: "unverified",
-            executionError: signal
+            executionError: signal,
+            testSummary: {
+              taskStatus: "error",
+              passed: 0,
+              failed: 0,
+              inconclusive: 0,
+              unchecked: 1,
+              synthesized: true,
+              failedItems: []
+            }
           }
         )
     });
@@ -2203,8 +2691,20 @@ test("SessionService: native 执行器错误映射 error/unverified 并保留原
     assert.equal(snapshot.result.verdict, "unverified");
     assert.equal(snapshot.result.gate.result, "fail");
     assert.ok(snapshot.result.gate.reasons.includes("native-execution-error"));
+    assert.equal(snapshot.attempts[0].status, "error");
     assert.equal(snapshot.attempts[0].unverifiedCause, "native-execution-error");
     assert.match(snapshot.attempts[0].reason, new RegExp(error.split(":")[0]));
+    assert.deepEqual(snapshot.result.assertionFailures, { hard: 0, soft: 0 });
+    const resultEvent = snapshot.events.find((event) => event.type === "attempt.result");
+    assert.equal(resultEvent.payload.status, "error");
+    assert.equal(resultEvent.payload.unverifiedCause, "native-execution-error");
+    const reloaded = makeServiceAt(t, root, { ownerId: "owner-reloaded" });
+    const exported = await reloaded.export(created.id);
+    assert.deepEqual(exported.attempts, snapshot.attempts);
+    assert.match(exported.triage.summary, /原生执行器异常/);
+    assert.doesNotMatch(exported.triage.summary, /最低校验不可用|代理执行/);
+    assert.equal(exported.triage.domain, null);
+    assert.equal(exported.triage.gate.result, "fail");
   }
 });
 

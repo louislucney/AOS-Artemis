@@ -1471,8 +1471,13 @@ function fakeSessionService() {
     async readSnapshot() {
       return snapshot;
     },
-    async preflight() {
-      return { checks: [], devicePresent: true };
+    async preflight(sessionId, expectedPlanRevision) {
+      state.preflights = (state.preflights ?? 0) + 1;
+      if (expectedPlanRevision === 99) throw new Error("stale-plan: 期望 revision 99，当前 1");
+      if (sessionId === "running") throw new Error("session-running:running");
+      const readiness = { at: "2026-12-09T10:00:00.000Z", planRevision: 1, status: "blocked", issues: [{ code: "artifact-gate", message: "请准备源用例三件套" }], lossCodes: [] };
+      snapshot.events.push({ type: "session.readiness", payload: readiness });
+      return { checks: [], devicePresent: true, readiness };
     },
     async recoverInterrupted() {
       state.recovered = (state.recovered ?? 0) + 1;
@@ -1735,6 +1740,38 @@ test("session API: 角色/跨站/陈旧 revision/能力失败与幂等", async (
   });
   assert.equal(resolved.status, 200);
 
+  const beforeChecks = service.state.preflights;
+  for (const overrides of [
+    { identity: { name: "viewer", role: "viewer", source: "user" } },
+    { headers: { "sec-fetch-site": "cross-site" } }
+  ]) {
+    const denied = await post({ action: "preflight", sessionId: "s1", expectedPlanRevision: 1 }, overrides);
+    assert.equal(denied.status, 403);
+  }
+  assert.equal(service.state.preflights, beforeChecks);
+  const missingRevision = await post({ action: "preflight", sessionId: "s1" });
+  assert.equal(missingRevision.status, 400);
+  const staleCheck = await post({ action: "preflight", sessionId: "s1", expectedPlanRevision: 99 });
+  assert.equal(staleCheck.status, 409);
+  const runningCheck = await post({ action: "preflight", sessionId: "running", expectedPlanRevision: 1 });
+  assert.equal(runningCheck.status, 409);
+  const attemptsBeforeCheck = service.state.attemptsCreated;
+  const checked = await post({ action: "preflight", sessionId: "s1", expectedPlanRevision: 1 });
+  assert.equal(checked.status, 200);
+  const checkedPayload = JSON.parse(checked.body);
+  assert.equal(checkedPayload.action, "preflight");
+  assert.equal(checkedPayload.readiness.status, "blocked");
+  assert.equal(checkedPayload.preflight.devicePresent, true);
+  assert.equal(service.state.attemptsCreated, attemptsBeforeCheck);
+  for (const source of [
+    { goal: "登录", testsPath: ".artemis/design/tests.json", caseId: "TC_1" },
+    { testsPath: ".artemis/design/tests.json" },
+    { caseId: "TC_1" }
+  ]) {
+    const invalidSource = await post({ action: "create", platform: "android", deviceSerial: "emulator-1", ...source });
+    assert.equal(invalidSource.status, 400);
+  }
+
   const invalid = await post({ action: "start", sessionId: "s1" });
   assert.equal(invalid.status, 400);
   const invalidPayload = JSON.parse(invalid.body);
@@ -1746,6 +1783,7 @@ test("session API: 角色/跨站/陈旧 revision/能力失败与幂等", async (
   );
 
   const audit = await store.listAudit(rootPath, { domain: "panel" });
+  assert.ok(audit.some((event) => event.action === "session.preflight" && event.result === "ok" && event.refs.sessionId === "s1"));
   const startAudit = audit.find((event) => event.action === "session.start" && event.result === "ok");
   assert.ok(startAudit);
   assert.equal(startAudit.refs.sessionId, "s1");

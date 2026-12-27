@@ -14,7 +14,7 @@
 - `type`：点击目标后 `inputText`（模拟器非 ASCII 走 `idb set-value --api ax`）；`input.kind=secretRef` 时执行期按 ref 解析项目 secret（`suite run` 与独立脚本同源：项目 secret materials + `AOS_WEB_SECRET_*`；alias 大小写不敏感，缺失显式失败 `secret-unresolved:<ref>`，证据文本以 `***` 脱敏，含 iOS 逐字分隔回显）
 - `wait`：等待后观测
 - 每步动作后读取 AX 树，过滤屏外/零尺寸节点，校验 `expect.screen/hints/absent`
-- **无 expect 步骤的最低断言**（`AOS_STRUCTURED_MIN_CHECK`，默认开）：观测含加载指示器（ActivityIndicator/ProgressBar 或 Loading/加载中/请稍候文本）时不把"两次 AX 签名相同"当作稳定——静态 spinner 继续轮询到超时，仍加载则硬失败 `loading-state:still-loading`；case 带被测应用包名时比较 `foregroundApp()`（iOS Appium/WDA `mobile: activeAppInfo`、Android `dumpsys activity`），不符硬失败 `foreground-lost:<包名>`（idb 模拟器路径与读取失败按不可用跳过）。两类错误归 `environment`/medium，不按行为缺陷计。
+- **无 expect 步骤的最低断言**（`AOS_STRUCTURED_MIN_CHECK`，默认开）：观测含加载指示器（ActivityIndicator/ProgressBar 或 Loading/加载中/请稍候文本）时不把"两次 AX 签名相同"当作稳定——静态 spinner 继续轮询到超时，仍加载则硬失败 `loading-state:still-loading`；case 带被测应用包名时比较 `foregroundApp()`（iOS Appium/WDA `mobile: activeAppInfo`、Android `dumpsys activity`），不符硬失败 `foreground-lost:<包名>`。两类错误归 `environment`/medium，不按行为缺陷计。缺被测包名、idb 未实现前台读取、读取失败/空值或观察树为空时，步骤与运行标为 `unverified` 并停止后续动作，断言失败数不增加；suite/Session 门禁不通过，工作台显示「未验证」。显式 `expect` 不叠加最低校验；`AOS_STRUCTURED_MIN_CHECK=0` 仅在 suite 中显式关闭最低校验。
 
 明确不支持（Phase 2 原型）：
 
@@ -35,7 +35,7 @@ node scripts/ios-structured-runner.mjs \
   --json
 ```
 
-输出逐 step `passed/failed/error`，退出码 0/1/2。
+输出逐 step 状态（含 `warning/skipped/unverified`），通过退出码 0，断言失败为 1，执行错误或未验证为 2。独立脚本未提供被测包名参数，无 `expect` 的步骤会标为未验证；需要前台校验时使用 `suite run --app <bundleId>`，或在用例中声明业务 `expect`。
 
 ### suite run
 

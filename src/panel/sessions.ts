@@ -7,6 +7,7 @@ import type { Runtime } from "../runtime.js";
 import { errorMessage, log } from "../util.js";
 import {
   getSessionService,
+  readSessionReadiness,
   type CreateSessionInput,
   type RegeneratePlanInput,
   type RegenerateStepInput,
@@ -114,6 +115,7 @@ const SESSION_ACTIONS = [
   "update-plan",
   "regenerate-step",
   "regenerate-plan",
+  "preflight",
   "start",
   "control",
   "resolve-precondition",
@@ -400,6 +402,12 @@ const regeneratePlanActionSchema = z.strictObject({
   taskDesc: z.string().trim().min(1).optional()
 });
 
+const preflightActionSchema = z.strictObject({
+  action: z.literal("preflight"),
+  ...targetFields,
+  expectedPlanRevision: positiveRevision
+});
+
 const startActionSchema = z.strictObject({
   action: z.literal("start"),
   ...targetFields,
@@ -437,6 +445,7 @@ const sessionActionSchema = z.discriminatedUnion("action", [
   updatePlanActionSchema,
   regenerateStepActionSchema,
   regeneratePlanActionSchema,
+  preflightActionSchema,
   startActionSchema,
   controlActionSchema,
   resolvePreconditionActionSchema,
@@ -473,6 +482,12 @@ function targetSessionId(parsed: SessionActionPayload): string {
 }
 
 function createInputFrom(parsed: z.infer<typeof createActionSchema>): CreateSessionInput {
+  if (parsed.goal !== undefined && (parsed.testsPath !== undefined || parsed.caseId !== undefined)) {
+    throw new PanelSessionPayloadError("目标草稿与已有用例必须二选一，请勿同时填写 goal 和 testsPath/caseId");
+  }
+  if ((parsed.testsPath === undefined) !== (parsed.caseId === undefined)) {
+    throw new PanelSessionPayloadError("testsPath 与 caseId 必须同时提供");
+  }
   return {
     ...(parsed.id === undefined ? {} : { id: parsed.id }),
     ...(parsed.sessionGroupId === undefined ? {} : { sessionGroupId: parsed.sessionGroupId }),
@@ -579,7 +594,11 @@ async function snapshotPayload(
     const warnings = Array.isArray(snapshot.warnings) ? snapshot.warnings : [];
     payload.session = snapshot;
     payload.warnings = warnings;
-    payload.lossCodes = sessionLossCodes(warnings);
+    payload.readiness = readSessionReadiness(snapshot);
+    payload.lossCodes = [...new Set([
+      ...sessionLossCodes(warnings),
+      ...(readSessionReadiness(snapshot)?.lossCodes ?? [])
+    ])];
   } catch (error) {
     log(`面板会话快照读取失败：${sessionId} · ${errorMessage(error)}`);
   }
@@ -813,6 +832,16 @@ export async function runPanelSessionAction(
         return {
           status: 200,
           body: await snapshotPayload(service, sessionId, "regenerate-plan"),
+          auditAction,
+          refs: { sessionId }
+        };
+      }
+      case "preflight": {
+        const sessionId = targetSessionId(parsed);
+        const preflight = await service.preflight(sessionId, parsed.expectedPlanRevision);
+        return {
+          status: 200,
+          body: { ...(await snapshotPayload(service, sessionId, "preflight")), preflight },
           auditAction,
           refs: { sessionId }
         };

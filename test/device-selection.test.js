@@ -30,6 +30,14 @@ test("device selection: 每个平台一台，优先真实设备", () => {
   );
 });
 
+test("device selection: 指定设备平台不符时拒绝，不回退其它同平台设备", () => {
+  const devices = [device("ios-1", "ios", "device"), device("android-1", "android", "device")];
+  assert.deepEqual(
+    selectTaskDevices(devices, { platforms: ["android"], deviceSerial: "ios-1" }),
+    []
+  );
+});
+
 test("device selection: deviceSerial 显式指定时只选该设备", () => {
   const devices = [
     device("sim-1", "ios", "simulator"),

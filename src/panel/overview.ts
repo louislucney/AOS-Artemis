@@ -24,6 +24,7 @@ import { clientTtlFrom, isClientOnline } from "../host/online.js";
 import { resolveAndroidAdbSocket, resolveIosHost } from "../device/device-hosts.js";
 import { resolveDesignWarnings, type WarningSummary } from "../design/warnings.js";
 import { designDir } from "../figma/design-store.js";
+import { parseRunFirstCause, type RunFirstCause } from "../figma/first-cause.js";
 import {
   compareExecutionParity,
   type ExecutionParityRecord,
@@ -332,6 +333,9 @@ export function taskProgressLabel(progress: TaskProgress | null | undefined): st
 
 export interface PanelTaskRunView {
   runId: string;
+  caseSetId: string | null;
+  featureKey: string | null;
+  firstCause: RunFirstCause | null;
   platform: string;
   device: string | null;
   status: string;
@@ -631,6 +635,7 @@ export interface PanelBatchCaseView {
 }
 
 export interface PanelBatchDetail {
+  firstCause: RunFirstCause | null;
   file: string;
   read: "ok" | "newer" | "invalid" | "missing";
   note: string | null;
@@ -1744,6 +1749,9 @@ export async function buildPanelTaskDetail(
   const base = runner?.artifactBaseUrl ?? null;
   const runViews: PanelTaskRunView[] = runs.map((run) => ({
     runId: run.id,
+    caseSetId: run.caseSetId ?? null,
+    featureKey: run.featureKey ?? null,
+    firstCause: parseRunFirstCause(run.firstCause),
     platform: run.platform,
     device: run.device,
     status: run.status,
@@ -1751,7 +1759,7 @@ export async function buildPanelTaskDetail(
     passed: run.passed,
     failed: run.failed,
     failedCaseIds: run.cases
-      .filter((entry) => entry.status === "failed")
+      .filter((entry) => ["failed", "timeout", "submit-error"].includes(entry.status))
       .map((entry) => entry.caseId),
     ui: taskRunUi(rootPath, run.manifestPath),
     failureDomains: run.failureDomains,
@@ -1976,6 +1984,7 @@ function emptyBatchDetail(file: string, read: "missing" | "invalid", note: strin
     read,
     note,
     runId: null,
+    firstCause: null,
     source: null,
     startedAt: null,
     finishedAt: null,
@@ -2033,6 +2042,7 @@ function batchDetailFromLedger(
     read,
     note,
     runId: run.runId ?? run.id,
+    firstCause: parseRunFirstCause(run.firstCause),
     source: run.trigger,
     startedAt: run.startedAt,
     finishedAt: run.finishedAt,
@@ -2097,6 +2107,7 @@ export async function buildPanelBatchDetail(
       read: "newer",
       note: `清单版本 ${read.version} 高于当前面板（仅展示公共字段）`,
       runId: base.runId,
+      firstCause: parseRunFirstCause(ledger?.firstCause),
       source: null,
       startedAt: base.startedAt,
       finishedAt: base.finishedAt,
@@ -2137,6 +2148,7 @@ export async function buildPanelBatchDetail(
     read: "ok",
     note: null,
     runId: manifest.runId,
+    firstCause: parseRunFirstCause(manifest.firstCause) ?? parseRunFirstCause(ledger?.firstCause),
     source: manifest.source,
     startedAt: manifest.startedAt,
     finishedAt: manifest.finishedAt,

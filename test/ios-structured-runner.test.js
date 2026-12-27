@@ -198,6 +198,9 @@ test("ios structured runner: secretRef 证据脱敏覆盖逐字分隔回显", as
     async inputText() {
       nodes = [{ ...nodes[0], value: spaced }];
     },
+    async foregroundApp() {
+      return "com.demo.app";
+    },
     async swipe() {},
     async launch() {},
     async terminate() {
@@ -215,6 +218,7 @@ test("ios structured runner: secretRef 证据脱敏覆盖逐字分隔回显", as
     device,
     sleep: async () => {},
     resolveSecret: () => secret,
+    appPackage: "com.demo.app",
     actions: [
       {
         stepIndex: 0,
@@ -443,8 +447,10 @@ test("ios structured runner: 加载清除后才算稳定（静态 spinner 不作
     [node("home_title", "首页", "首页", 20, 40), spinner()],
     () => ready
   );
+  device.foregroundApp = async () => "com.demo.app";
   const result = await runStructuredIosCase({
     device,
+    appPackage: "com.demo.app",
     sleep: async () => {},
     stepTimeoutMs: 200,
     pollMs: 1,
@@ -492,7 +498,45 @@ test("ios structured runner: 无 expect 时前台应用不符 → foreground-los
     appPackage: "com.demo.app",
     actions
   });
-  assert.equal(degraded.status, "passed", "前台读取失败按不可用跳过，不制造失败");
+  assert.equal(degraded.status, "unverified", "前台读取失败不冒充已验证通过，也不制造断言失败");
+  assert.equal(degraded.hardFailures, 0);
+  assert.equal(degraded.steps[0].status, "unverified");
+  assert.equal(degraded.steps[0].error, "foreground-unavailable");
+});
+
+test("ios structured runner: 最低校验不可用明确未验证，停止后续动作且不增加失败计数", async (t) => {
+  for (const [name, configure, appPackage, reason] of [
+    ["未实现", () => {}, "com.demo.app", "foreground-unsupported"],
+    ["返回 null", (device) => { device.foregroundApp = async () => null; }, "com.demo.app", "foreground-unavailable"],
+    ["返回空白", (device) => { device.foregroundApp = async () => "  "; }, "com.demo.app", "foreground-unavailable"],
+    ["未配置应用", () => {}, null, "foreground-app-unspecified"],
+    ["观察树为空", (device) => { device.nodes = async () => []; }, "com.demo.app", "observation-empty"]
+  ]) {
+    await t.test(name, async () => {
+      const device = fakeDevice([node("go", "去首页", "", 20, 200)]);
+      configure(device);
+      const events = [];
+      const result = await runStructuredIosCase({
+        device,
+        appPackage,
+        sleep: async () => {},
+        onStepEvent: (event) => events.push(event),
+        actions: [
+          { stepIndex: 0, action: "wait", timeoutMs: 1 },
+          { stepIndex: 1, action: "tap", target: { kind: "resource-id", value: "go" } }
+        ]
+      });
+      assert.equal(result.status, "unverified");
+      assert.equal(result.steps.length, 1);
+      assert.equal(result.steps[0].status, "unverified");
+      assert.equal(result.steps[0].error, reason);
+      assert.equal(result.steps[0].severity, undefined);
+      assert.equal(result.hardFailures, 0);
+      assert.equal(result.softFailures, 0);
+      assert.deepEqual(device.calls, []);
+      assert.equal(events.at(-1).status, "unverified");
+    });
+  }
 });
 
 test("ios structured runner: expect 在场时不叠加最低断言；minCheck=false 关闭", async () => {

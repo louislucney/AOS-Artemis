@@ -363,6 +363,10 @@ test("blocked page: 权限弹窗自动恢复只点系统包内的安全按钮", 
   assert.equal(observed.recovery?.x, 770);
   assert.equal(observed.recovery?.y, 1250);
   assert.equal(observed.recovery?.error, null);
+  assert.equal(observed.recovery?.verification, "blocked", "点击成功不代表阻塞页已清除");
+  assert.equal(observed.recovery?.verificationReason, "blocked:android-permission");
+  assert.equal(calls.filter((line) => line.includes("uiautomator dump")).length, 2);
+  assert.equal(calls.filter((line) => line.includes("input tap")).length, 1);
   assert.ok(calls.some((line) => line.includes("input tap 770 1250")));
 });
 
@@ -382,6 +386,167 @@ test("blocked page: 开屏广告自动恢复点击跳过", async () => {
   assert.equal(observed.recovery?.targetText, "跳过");
   assert.equal(observed.recovery?.x, 950);
   assert.equal(observed.recovery?.y, 150);
+});
+
+const RECOVERY_PERMISSION_XML =
+  '<hierarchy><node package="com.google.android.permissioncontroller" class="android.app.AlertDialog" text="允许获取位置信息" content-desc="" clickable="false" bounds="[0,800][1080,1600]"/><node package="com.google.android.permissioncontroller" class="android.widget.Button" text="允许" content-desc="" clickable="true" bounds="[700,1200][840,1300]"/></hierarchy>';
+const RECOVERY_APP_XML =
+  '<hierarchy><node package="com.example.app" class="android.widget.TextView" text="商品列表" content-desc="" clickable="false" bounds="[0,0][1080,1600]"/></hierarchy>';
+
+function recoveryScenario({
+  appPackage = "com.example.app",
+  afterXml = RECOVERY_APP_XML,
+  tapResult = {},
+  dumpResult = {},
+  readResult = { stdout: afterXml }
+} = {}) {
+  const calls = [];
+  const responses = [{}, { stdout: RECOVERY_PERMISSION_XML }, tapResult, dumpResult, readResult];
+  const probe = createAndroidBlockedPageProbe({
+    rootDir: "/nonexistent-aos-project",
+    appPackage,
+    env: {},
+    exec: async (file, args, options) => {
+      calls.push({ command: args.join(" "), timeoutMs: options?.timeoutMs });
+      assert.ok(responses.length > 0, "不应额外点击或重试复查");
+      const response = responses.shift();
+      if (response instanceof Error) throw response;
+      return { code: 0, stdout: "", stderr: "", error: null, ...response };
+    }
+  });
+  return { probe, calls };
+}
+
+const RECOVERY_PROBE_INPUT = { serial: "emulator-5554", nowMs: NOW, autoRecover: true };
+
+test("blocked page: 一次有界复查确认已知阻塞清除，保留动作前证据", async () => {
+  const beforeProbe = createAndroidBlockedPageProbe({
+    rootDir: "/nonexistent-aos-project",
+    appPackage: "com.example.app",
+    env: {},
+    exec: dumpExec(RECOVERY_PERMISSION_XML)
+  });
+  const before = await beforeProbe({ serial: "emulator-5554", nowMs: NOW });
+  const { probe, calls } = recoveryScenario();
+  const observed = await probe(RECOVERY_PROBE_INPUT);
+  assert.equal(observed.status, "observed");
+  assert.equal(observed.recovery?.ok, true);
+  assert.equal(observed.recovery?.error, null);
+  assert.equal(observed.recovery?.verification, "confirmed");
+  assert.equal(observed.recovery?.verificationReason, null);
+  assert.deepEqual(observed.observation, before.observation);
+  assert.equal(observed.signature, before.signature);
+  assert.deepEqual(calls, [
+    { command: "-s emulator-5554 shell uiautomator dump /sdcard/mobile-testing-window.xml", timeoutMs: 15_000 },
+    { command: "-s emulator-5554 shell cat /sdcard/mobile-testing-window.xml", timeoutMs: 10_000 },
+    { command: "-s emulator-5554 shell input tap 770 1250", timeoutMs: 10_000 },
+    { command: "-s emulator-5554 shell uiautomator dump /sdcard/mobile-testing-window.xml", timeoutMs: 15_000 },
+    { command: "-s emulator-5554 shell cat /sdcard/mobile-testing-window.xml", timeoutMs: 10_000 }
+  ]);
+});
+
+test("blocked page: 复查出现不同阻塞规则仍为 blocked，不追加安全点击", async (t) => {
+  for (const { ruleId, xml } of [
+    {
+      ruleId: "offline-error",
+      xml: '<hierarchy><node package="com.example.app" class="android.widget.TextView" text="网络连接失败"/></hierarchy>'
+    },
+    {
+      ruleId: "interstitial-ad",
+      xml: '<hierarchy><node package="com.example.app" class="android.widget.Button" text="跳过" clickable="true" bounds="[900,100][1000,200]"/></hierarchy>'
+    },
+    {
+      ruleId: "app-foreground-lost",
+      xml: '<hierarchy><node package="com.miui.home" class="android.widget.TextView" text="桌面"/></hierarchy>'
+    }
+  ]) {
+    await t.test(ruleId, async () => {
+      const { probe, calls } = recoveryScenario({ afterXml: xml });
+      const observed = await probe(RECOVERY_PROBE_INPUT);
+      assert.equal(observed.observation?.ruleId, "android-permission");
+      assert.equal(observed.recovery?.ruleId, "android-permission");
+      assert.equal(observed.recovery?.ok, true);
+      assert.equal(observed.recovery?.verification, "blocked");
+      assert.equal(observed.recovery?.verificationReason, `blocked:${ruleId}`);
+      assert.equal(calls.length, 5);
+      assert.equal(calls.filter(({ command }) => command.includes("input tap")).length, 1);
+    });
+  }
+});
+
+test("blocked page: 无可靠应用节点证据的复查只能 unverified", async (t) => {
+  for (const { name, reason, ...scenario } of [
+    { name: "appPackage 未知", appPackage: null, reason: "app-package-unknown" },
+    { name: "appPackage 为空", appPackage: "", reason: "app-package-unknown" },
+    { name: "appPackage 仅空白", appPackage: "  ", reason: "app-package-unknown" },
+    {
+      name: "只有其它应用可见",
+      afterXml: '<hierarchy><node package="com.other.app" class="android.widget.TextView" text="商品列表"/></hierarchy>',
+      reason: "app-not-visible"
+    },
+    { name: "空节点树", afterXml: "<hierarchy/>", reason: "empty-nodes" },
+    { name: "不可读节点", afterXml: "<hierarchy><node/></hierarchy>", reason: "empty-nodes" },
+    { name: "损坏 XML", afterXml: "not xml", reason: "empty-nodes" },
+    { name: "截断节点", afterXml: '<hierarchy><node package="com.example.app"', reason: "empty-nodes" },
+    { name: "空 XML", afterXml: "", reason: "dump-unavailable:cat exit 0" },
+    { name: "仅空白 XML", afterXml: " \n ", reason: "dump-unavailable:cat exit 0" }
+  ]) {
+    await t.test(name, async () => {
+      const { probe, calls } = recoveryScenario(scenario);
+      const observed = await probe(RECOVERY_PROBE_INPUT);
+      assert.equal(observed.status, "observed");
+      assert.equal(observed.observation?.ruleId, "android-permission");
+      assert.equal(observed.recovery?.ok, true);
+      assert.equal(observed.recovery?.error, null);
+      assert.equal(observed.recovery?.verification, "unverified");
+      assert.equal(observed.recovery?.verificationReason, reason);
+      assert.equal(calls.length, 5);
+    });
+  }
+});
+
+test("blocked page: 复查失败或抛错保留点击成功与动作前证据，不重试", async (t) => {
+  for (const { name, reason, callCount, ...scenario } of [
+    { name: "dump 非零退出", dumpResult: { code: 1 }, reason: "uiautomator exit 1", callCount: 4 },
+    { name: "dump 超时", dumpResult: { error: "timeout" }, reason: "timeout", callCount: 4 },
+    { name: "dump 抛错", dumpResult: new Error("dump threw"), reason: "dump threw", callCount: 4 },
+    { name: "读取失败", readResult: { code: 1 }, reason: "cat exit 1", callCount: 5 },
+    { name: "读取抛错", readResult: new Error("read threw"), reason: "read threw", callCount: 5 }
+  ]) {
+    await t.test(name, async () => {
+      const { probe, calls } = recoveryScenario(scenario);
+      const observed = await probe(RECOVERY_PROBE_INPUT);
+      assert.equal(observed.status, "observed");
+      assert.equal(observed.observation?.ruleId, "android-permission");
+      assert.equal(observed.recovery?.ok, true);
+      assert.equal(observed.recovery?.error, null);
+      assert.equal(observed.recovery?.verification, "unverified");
+      assert.equal(observed.recovery?.verificationReason, `dump-unavailable:${reason}`);
+      assert.equal(calls.length, callCount);
+    });
+  }
+});
+
+test("blocked page: 点击失败或抛错时不复查，verificationReason 为 tap-failed", async (t) => {
+  for (const { name, tapResult, error } of [
+    { name: "非零退出", tapResult: { code: 1 }, error: "adb exit 1" },
+    { name: "code 0 但带错误", tapResult: { error: "timeout" }, error: "timeout" },
+    { name: "点击抛错", tapResult: new Error("tap threw"), error: "tap threw" }
+  ]) {
+    await t.test(name, async () => {
+      const { probe, calls } = recoveryScenario({ tapResult });
+      const observed = await probe(RECOVERY_PROBE_INPUT);
+      assert.equal(observed.status, "observed");
+      assert.equal(observed.observation?.ruleId, "android-permission");
+      assert.equal(observed.recovery?.ok, false);
+      assert.equal(observed.recovery?.error, error);
+      assert.equal(observed.recovery?.verification, "unverified");
+      assert.equal(observed.recovery?.verificationReason, "tap-failed");
+      assert.equal(calls.length, 3);
+      assert.equal(calls.filter(({ command }) => command.includes("uiautomator dump")).length, 1);
+      assert.equal(calls.filter(({ command }) => command.includes("input tap")).length, 1);
+    });
+  }
 });
 
 test("blocked page: 未请求 autoRecover 时不点击，登录墙永不自动处置", async () => {

@@ -180,6 +180,23 @@ function snapshotStub(overrides = {}) {
   };
 }
 
+test("session CLI: help 说明 check 范围与退出码，不启动 runtime", async () => {
+  let builds = 0;
+  for (const argv of [["help"], ["check", "--help"]]) {
+    const io = makeIo();
+    assert.equal(await runSessionCommand(argv, io, {
+      buildRuntime: async () => {
+        builds += 1;
+        throw new Error("must not build runtime");
+      }
+    }), 0);
+    assert.match(io.text(), /session check --id <id> \[--project <dir>\] \[--json\]/);
+    assert.match(io.text(), /只检查、不提交任务或物化 attempt/);
+    assert.match(io.text(), /2 检查阻断、待接受风险\/损失/);
+  }
+  assert.equal(builds, 0);
+});
+
 test("session CLI: create/run/show/export 复用 SessionService，软警告默认 0 严格 1", async (t) => {
   const { root, service, deps } = makeService(t, {
     ids: ["s-created"]
@@ -197,6 +214,8 @@ test("session CLI: create/run/show/export 复用 SessionService，软警告默�
   const createJson = lastJson(io);
   assert.equal(createJson.session.id, "s-created");
   assert.equal(createJson.session.status, "ready");
+  assert.equal(createJson.readiness.status, "ready");
+  assert.equal(createJson.readiness.planRevision, createJson.session.planRevision);
 
   const defaultRun = await runSessionCommand(["run", "--id", "s-soft-default", "--json"], io, deps);
   assert.equal(defaultRun, 0, io.text());
@@ -231,6 +250,311 @@ test("session CLI: create/run/show/export 复用 SessionService，软警告默�
   assert.equal(document.session.id, "s-soft-default");
   assert.equal(document.result.verdict, "passed-with-warnings");
   assert.ok(fs.readFileSync(out, "utf8").includes("passed-with-warnings"));
+});
+
+test("session CLI: goal 创建缺产物仍成功，提示真实阻断与 check 而非人工确认/run", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aos-session-cli-goal-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let hostCalls = 0;
+  let runCalls = 0;
+  let id = 0;
+  const service = new SessionService(root, {
+    runtime: { configDirAbs: path.join(root, ".artemis"), project: { rootDir: root } },
+    newId: () => `s-goal-${++id}`,
+    secrets: [],
+    chat: async () => '{"steps":[{"kind":"action","instruction":"点击登录"}]}',
+    hostChecks: async () => {
+      hostCalls += 1;
+      return { checks: [], devicePresent: true };
+    },
+    runTests: async (request) => {
+      runCalls += 1;
+      return makeReport(request);
+    }
+  });
+  const argv = ["create", "--goal", "登录", "--device", "emulator-1", "--project", root];
+  const io = makeIo();
+  assert.equal(await runSessionCommand(argv, io, { service }), 0, io.text());
+  assert.match(io.text(), /needs-input/);
+  assert.match(io.text(), /artifact-gate/);
+  assert.match(io.text(), /源 tests\.json/);
+  assert.match(io.text(), /三件套.*【真实数据】/);
+  assert.match(io.text(), /--tests.*--case/);
+  assert.match(io.text(), /创建成功不代表就绪/);
+  assert.match(io.text(), /下一步: mobile-testing-mcp session check --id s-goal-1/);
+  assert.ok(io.text().includes(`--project ${JSON.stringify(root)}`));
+  assert.doesNotMatch(io.text(), /人工确认|下一步:.*session run/);
+
+  const jsonIo = makeIo();
+  assert.equal(await runSessionCommand([...argv, "--json"], jsonIo, { service }), 0, jsonIo.text());
+  const output = lastJson(jsonIo);
+  assert.equal(output.ok, true, "创建成功与就绪状态分开报告");
+  assert.equal(output.session.status, "needs-input");
+  assert.equal(output.readiness.status, "blocked");
+  assert.ok(output.readiness.issues.some((issue) => issue.code === "artifact-gate"));
+  assert.equal(output.readiness.planRevision, output.session.planRevision);
+  assert.equal(hostCalls, 0, "create 只做静态检查，不跑宿主检查");
+  assert.equal(runCalls, 0);
+});
+
+test("session CLI: show 显示当前就绪摘要，历史/旧 revision 未检查且不自动预检", async (t) => {
+  let hostCalls = 0;
+  const { service, deps } = makeService(t, {
+    options: {
+      hostChecks: async () => {
+        hostCalls += 1;
+        return { checks: [], devicePresent: true };
+      }
+    }
+  });
+  await createProxy(service, "s-show-checked");
+  const checked = await service.preflight("s-show-checked");
+  const snapshot = await service.readSnapshot("s-show-checked");
+  const io = makeIo();
+  assert.equal(await runSessionCommand(["show", "--id", snapshot.id], io, deps), 0, io.text());
+  assert.match(io.text(), /静态就绪: ready/);
+  assert.ok(io.text().includes(checked.readiness.at));
+  assert.match(io.text(), /计划编译.*三件套.*前置条件/);
+  assert.match(io.text(), /不代表宿主就绪或执行通过/);
+
+  const jsonIo = makeIo();
+  assert.equal(await runSessionCommand(["show", "--id", snapshot.id, "--json"], jsonIo, deps), 0);
+  assert.deepEqual(lastJson(jsonIo).readiness, checked.readiness);
+  assert.deepEqual(lastJson(jsonIo).session, snapshot);
+  assert.equal(hostCalls, 1, "show 不重新运行宿主检查");
+
+  for (const historical of [
+    snapshotStub(),
+    { ...snapshot, planRevision: snapshot.planRevision + 1 }
+  ]) {
+    const legacyService = { readSnapshot: async () => historical };
+    const legacyIo = makeIo();
+    assert.equal(await runSessionCommand(["show", "--id", historical.id], legacyIo, { service: legacyService }), 0);
+    assert.match(legacyIo.text(), /当前计划未检查.*session check/);
+    assert.equal(await runSessionCommand(["show", "--id", historical.id, "--json"], legacyIo, { service: legacyService }), 0);
+    assert.equal(lastJson(legacyIo).readiness, null);
+    assert.equal(lastJson(legacyIo).session.status, "ready", "不改写历史 session 基本形态");
+  }
+});
+
+test("session CLI: check 就绪返回 0，复核但不调用 runTests/创建任务/物化 attempt", async (t) => {
+  let hostCalls = 0;
+  let gateCalls = 0;
+  let runCalls = 0;
+  const { root, service, deps } = makeService(t, {
+    options: {
+      hostChecks: async () => {
+        hostCalls += 1;
+        return { checks: [], devicePresent: true };
+      },
+      gateCheck: async () => {
+        gateCalls += 1;
+        return null;
+      },
+      runTests: async (request) => {
+        runCalls += 1;
+        return makeReport(request);
+      }
+    }
+  });
+  await createProxy(service, "s-check-ready");
+  const initialGateCalls = gateCalls;
+  const io = makeIo();
+  assert.equal(await runSessionCommand(["check", "--id", "s-check-ready"], io, deps), 0, io.text());
+  assert.match(io.text(), /启动前就绪检查: 就绪/);
+  assert.match(io.text(), /检查时间: 2026-/);
+  assert.match(io.text(), /静态检查范围:.*三件套.*【真实数据】/);
+  assert.match(io.text(), /宿主只读检查: 就绪/);
+  assert.match(io.text(), /未执行测试.*未提交任务.*未物化 attempt/);
+  assert.match(io.text(), /run 启动仍独立重检/);
+  assert.doesNotMatch(io.text(), /检查通过|测试通过|执行结果: passed/);
+
+  const jsonIo = makeIo();
+  assert.equal(await runSessionCommand(["check", "--id", "s-check-ready", "--project", root, "--json"], jsonIo, deps), 0, jsonIo.text());
+  const output = lastJson(jsonIo);
+  assert.equal(output.ok, true);
+  assert.equal(output.action, "check");
+  assert.equal(output.sessionId, "s-check-ready");
+  assert.equal(output.readiness.status, "ready");
+  assert.deepEqual(output.readiness.issues, []);
+  assert.deepEqual(output.readiness.lossCodes, []);
+  assert.deepEqual(output.host, {
+    checks: [],
+    devicePresent: true,
+    gate: { ok: true, blocked: [], riskEvents: [] }
+  });
+  assert.equal(hostCalls, 2);
+  assert.equal(gateCalls, initialGateCalls + 2, "check 必须重新复核产物");
+  assert.equal(runCalls, 0);
+  const snapshot = await service.readSnapshot("s-check-ready");
+  assert.equal(snapshot.taskId, null);
+  assert.deepEqual(snapshot.attempts, []);
+  assert.equal(fs.existsSync(path.join(root, ".artemis", "design", "session-attempts", snapshot.id)), false);
+});
+
+test("session CLI: check 产物变化后阻断，给出可操作 issue 且仍报告宿主", async (t) => {
+  let gateIssue = null;
+  let runCalls = 0;
+  let hostCalls = 0;
+  const { service, deps } = makeService(t, {
+    options: {
+      gateCheck: async () => gateIssue,
+      hostChecks: async () => {
+        hostCalls += 1;
+        return { checks: [], devicePresent: true };
+      },
+      runTests: async (request) => {
+        runCalls += 1;
+        return makeReport(request);
+      }
+    }
+  });
+  const created = await createProxy(service, "s-check-artifact");
+  assert.equal(created.status, "ready");
+  gateIssue = "artifact-gate: tests.xlsx 缺失；请重新运行 figma_generate_tests 生成三件套，并保留【真实数据】约束";
+  const io = makeIo();
+  assert.equal(await runSessionCommand(["check", "--id", created.id], io, deps), 2, io.text());
+  assert.match(io.text(), /静态阻断/);
+  assert.match(io.text(), /artifact-gate:.*tests\.xlsx 缺失/);
+  assert.match(io.text(), /figma_generate_tests.*三件套.*【真实数据】/);
+  assert.doesNotMatch(io.text(), /人工确认/);
+
+  const jsonIo = makeIo();
+  assert.equal(await runSessionCommand(["check", "--id", created.id, "--json"], jsonIo, deps), 2, jsonIo.text());
+  const output = lastJson(jsonIo);
+  assert.equal(output.ok, false);
+  assert.equal(output.readiness.status, "blocked");
+  assert.ok(output.readiness.issues.some((issue) => issue.code === "artifact-gate"));
+  assert.equal(output.host.gate.ok, true);
+  assert.equal(hostCalls, 2);
+  assert.equal(runCalls, 0);
+  assert.deepEqual((await service.readSnapshot(created.id)).attempts, []);
+});
+
+test("session CLI: check 缺设备硬阻断，不推荐接受 device-missing", async (t) => {
+  let runCalls = 0;
+  const { service, deps } = makeService(t, {
+    options: {
+      hostChecks: async () => ({ checks: [], devicePresent: false }),
+      runTests: async (request) => {
+        runCalls += 1;
+        return makeReport(request);
+      }
+    }
+  });
+  await createProxy(service, "s-check-missing");
+  const io = makeIo();
+  assert.equal(await runSessionCommand(["check", "--id", "s-check-missing"], io, deps), 2, io.text());
+  assert.match(io.text(), /宿主硬阻断.*不能通过 --accept-risk 绕过/);
+  assert.match(io.text(), /device-missing: 没有可用设备/);
+  assert.doesNotMatch(io.text(), /--accept-risk device-missing/);
+  const jsonIo = makeIo();
+  assert.equal(await runSessionCommand(["check", "--id", "s-check-missing", "--json"], jsonIo, deps), 2);
+  const output = lastJson(jsonIo);
+  assert.equal(output.readiness.status, "ready", "静态就绪不能掩盖宿主阻断");
+  assert.equal(output.host.devicePresent, false);
+  assert.equal(output.host.gate.ok, false);
+  assert.deepEqual(output.host.gate.blocked.map((issue) => issue.code), ["device-missing"]);
+  assert.deepEqual(output.host.gate.riskEvents, []);
+  assert.equal(runCalls, 0);
+});
+
+test("session CLI: check 可豁免风险仍返回 2，不沿用接受记录，仅提示 run 显式接受", async (t) => {
+  let runCalls = 0;
+  const checks = [
+    { ok: false, reason: "insufficient-disk", message: "执行机磁盘不足，请清理磁盘" },
+    { ok: true, reason: "unavailable", message: "设备存储无法读取，请确认环境" },
+    { ok: false, reason: "system-dialog", message: "请先在设备上关闭系统弹窗" }
+  ];
+  const { service, deps } = makeService(t, {
+    options: {
+      hostChecks: async () => ({ checks, devicePresent: true }),
+      runTests: async (request) => {
+        runCalls += 1;
+        return makeReport(request);
+      }
+    }
+  });
+  await createProxy(service, "s-check-risk");
+  await service.store.appendEvent("s-check-risk", {
+    type: "host.preflight",
+    payload: { checks, devicePresent: true, acceptedWarnings: ["insufficient-disk", "unavailable"] }
+  });
+  const io = makeIo();
+  assert.equal(await runSessionCommand(["check", "--id", "s-check-risk"], io, deps), 2, io.text());
+  assert.match(io.text(), /宿主风险（尚未接受）/);
+  assert.match(io.text(), /insufficient-disk: 执行机磁盘不足/);
+  assert.match(io.text(), /unavailable: 设备存储无法读取/);
+  assert.match(io.text(), /session run 显式传入 --accept-risk insufficient-disk,unavailable/);
+  assert.match(io.text(), /宿主硬阻断/);
+  assert.match(io.text(), /system-dialog: 请先在设备上关闭系统弹窗/);
+  checks.pop();
+  const jsonIo = makeIo();
+  assert.equal(await runSessionCommand(["check", "--id", "s-check-risk", "--json"], jsonIo, deps), 2);
+  const output = lastJson(jsonIo);
+  assert.equal(output.ok, false, "只剩可接受风险仍不能判为就绪");
+  assert.equal(output.readiness.status, "ready");
+  assert.equal(output.host.gate.ok, false);
+  assert.deepEqual(output.host.gate.blocked.map((issue) => issue.code), ["insufficient-disk", "unavailable"]);
+  assert.deepEqual(output.host.gate.riskEvents, []);
+  assert.equal(runCalls, 0);
+  assert.equal((await service.readSnapshot("s-check-risk")).events.some((event) => event.type === "host.risk-accepted"), false);
+});
+
+test("session CLI: check 设计能力损失待确认返回 2，不调用执行器", async (t) => {
+  let runCalls = 0;
+  const { service, deps } = makeService(t, {
+    options: {
+      runTests: async (request) => {
+        runCalls += 1;
+        return makeReport(request);
+      }
+    }
+  });
+  await createProxy(service, "s-check-loss", { plan: nativePlan() });
+  const io = makeIo();
+  assert.equal(await runSessionCommand(["check", "--id", "s-check-loss"], io, deps), 2, io.text());
+  assert.match(io.text(), /待确认设计能力损失/);
+  assert.match(io.text(), /session run 显式传入 --accept-loss structured-action-flattened/);
+  const jsonIo = makeIo();
+  assert.equal(await runSessionCommand(["check", "--id", "s-check-loss", "--json"], jsonIo, deps), 2);
+  const output = lastJson(jsonIo);
+  assert.equal(output.ok, false);
+  assert.equal(output.readiness.status, "ready");
+  assert.deepEqual(output.readiness.issues, []);
+  assert.deepEqual(new Set(output.readiness.lossCodes), new Set([
+    "structured-action-flattened", "assertion-severity-flattened", "dependency-flattened"
+  ]));
+  assert.equal(output.host.gate.ok, true);
+  assert.equal(runCalls, 0);
+  assert.equal((await service.readSnapshot("s-check-loss")).events.some((event) => event.type === "session.warning-accepted"), false);
+});
+
+test("session CLI: check 前置阻断只输出安全摘要，不泄露 secret 或完整计划", async (t) => {
+  const secret = "private-cli-readiness-password";
+  const { service, deps } = makeService(t, {
+    options: { secrets: [{ alias: "buyer", kind: "password", value: secret }] }
+  });
+  await createProxy(service, "s-check-secret", {
+    intent: {
+      goal: "登录",
+      platforms: ["android"],
+      dataNeeds: [{ kind: "manual", instruction: `先使用 ${secret} 完成登录` }]
+    }
+  });
+  for (const jsonArgs of [[], ["--json"]]) {
+    const io = makeIo();
+    assert.equal(await runSessionCommand(["check", "--id", "s-check-secret", ...jsonArgs], io, deps), 2, io.text());
+    assert.equal(io.text().includes(secret), false);
+    if (jsonArgs.length > 0) {
+      const output = lastJson(io);
+      assert.equal(output.readiness.status, "blocked");
+      assert.equal(output.session, undefined);
+      assert.equal(output.secrets, undefined);
+    } else {
+      assert.match(io.text(), /人工前置|人工确认/);
+    }
+  }
 });
 
 test("session CLI: control 只暴露 stop/retry-case，retry-case 等待终态", async (t) => {
@@ -388,6 +712,13 @@ test("session CLI: 用法错误 exit 2，非法参数不启动 runtime/service",
     ["create", "--goal", "登录", "--device", "emulator-1", "--engine", "maestro"],
     ["create", "--goal", "登录", "--device", "emulator-1", "--tests", "tests.json"],
     ["create", "--goal", "登录", "--device", "emulator-1", "--tests", "tests.json", "--case", "c1"],
+    ["check"],
+    ["check", "--id"],
+    ["check", "--id", "s1", "--unknown"],
+    ["check", "--id", "s1", "--project"],
+    ["check", "--id", "s1", "--accept-risk", "unavailable"],
+    ["check", "--id", "s1", "--accept-loss", "structured-action-flattened"],
+    ["check", "--id", "s1", "--strict-soft-assertions"],
     ["run"],
     ["run", "--id", "s1", "--unknown"],
     ["control", "--id", "s1", "--kind", "stop", "--command-id", "c1", "--unknown"],
@@ -516,7 +847,13 @@ test("session CLI: 布尔旗标不吞后续 token；重复/非法值在构建 ru
     ["run", "--id", "s1", "--json", "--json"],
     ["run", "--id", "s1", "--id", "s2"],
     ["show", "--id", "s1", "--json", "extra"],
-    ["show", "--id", "s1", "--id", "s2"]
+    ["show", "--id", "s1", "--id", "s2"],
+    ["check", "--id", "s1", "--json", "extra"],
+    ["check", "--id", "s1", "--json=maybe"],
+    ["check", "--id", "s1", "--json", "--json"],
+    ["check", "--id", "s1", "--id", "s2"],
+    ["check", "--id", "s1", "--accept-risk", "insufficient-disk"],
+    ["check", "--id", "s1", "--accept-loss", "dependency-flattened"]
   ];
 
   let builds = 0;
@@ -533,9 +870,13 @@ test("session CLI: 布尔旗标不吞后续 token；重复/非法值在构建 ru
   assert.equal(builds, 0, "校验失败不得构建 runtime");
 
   let starts = 0;
+  let checks = 0;
   const service = {
     start: async () => {
       starts += 1;
+    },
+    preflight: async () => {
+      checks += 1;
     }
   };
   for (const argv of invalid) {
@@ -544,6 +885,7 @@ test("session CLI: 布尔旗标不吞后续 token；重复/非法值在构建 ru
     assert.equal(code, 2, `${argv.join(" ")}\n${io.text()}`);
   }
   assert.equal(starts, 0, "校验失败不得调用 start");
+  assert.equal(checks, 0, "校验失败不得调用 preflight");
 });
 
 test("session CLI: create --tests 相对项目根解析，iOS serial 推断平台", async (t) => {

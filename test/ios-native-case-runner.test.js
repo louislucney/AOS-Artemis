@@ -474,6 +474,47 @@ test("case-runner: 无 expect 步骤最低断言命中加载态/前台丢失 →
   }
 });
 
+test("case-runner: 最低校验未验证贯穿状态、计数与落盘证据，不冒充应用缺陷", async () => {
+  const device = fakeDevice([node("go", "去首页", "", 20, 200)]);
+  device.foregroundApp = async () => { throw new Error("wda unavailable"); };
+  const { runtime, root, submissions } = runtimeStub(device);
+  try {
+    const outcome = await executeCase(
+      nativeCase({
+        actions: [
+          { stepIndex: 0, action: "wait", timeoutMs: 1, expect: { hints: ["去首页"] } },
+          { stepIndex: 1, action: "wait", timeoutMs: 1 },
+          { stepIndex: 2, action: "tap", target: { kind: "resource-id", value: "go" } }
+        ]
+      }),
+      contextStub(runtime, { lockedAppPackage: "com.demo.app" })
+    );
+    assert.equal(outcome.result.status, "failed");
+    assert.equal(outcome.result.executionVerdict, "unverified");
+    assert.equal(outcome.result.executionError, undefined);
+    assert.deepEqual(outcome.result.assertionFailures, { hard: 0, soft: 0 });
+    assert.equal(outcome.result.failure.domain, "environment");
+    assert.match(outcome.result.failure.reason, /未验证/);
+    assert.equal(outcome.result.testSummary.passed, 1);
+    assert.equal(outcome.result.testSummary.failed, 0);
+    assert.equal(outcome.result.testSummary.unchecked, 2);
+    assert.deepEqual(device.calls, []);
+    assert.equal(submissions[0].status, "failed");
+    const traceDir = runtime.traceDir(outcome.result.traceId);
+    const native = JSON.parse(fs.readFileSync(path.join(traceDir, "native-ios.json"), "utf8"));
+    assert.equal(native.status, "unverified");
+    assert.equal(native.steps[1].error, "foreground-unavailable");
+    const evidence = JSON.parse(fs.readFileSync(path.join(traceDir, "execution-evidence.json"), "utf8"));
+    assert.equal(evidence.executionVerdict, "unverified");
+    assert.equal(evidence.steps[1].status, "unverified");
+    const status = JSON.parse(fs.readFileSync(path.join(traceDir, "status.json"), "utf8"));
+    assert.equal(status.test_summary.unchecked, 2);
+    assert.equal(status.test_summary.failed, 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("case-runner: AOS_STRUCTURED_MIN_CHECK=0 关闭无 expect 最低断言", async () => {
   const spinnerNode = {
     id: "spinner",

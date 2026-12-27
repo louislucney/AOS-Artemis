@@ -41,9 +41,9 @@ Usage:
                     Deterministic test loop over .artemis/design/tests.json:
                     run | check | calibrate | loop | flake | evidence <traceId> | baseline save|compare | report | feedback
                     (see "mobile-testing-mcp suite help" for options; exit codes: 0 ok / 1 test failure / 2 error)
-  mobile-testing-mcp session <create|run|control|show|export> [options]
-                    本机 Guided Session（P0）：create/run/control/show/export；run 等待终态
-                    (see "mobile-testing-mcp session help"；exit codes: 0 通过/默认软警告 / 1 测试失败/严格软门禁 / 2 用法或执行错误)
+  mobile-testing-mcp session <create|check|run|control|show|export|recover> [options]
+                    本机 Guided Session（P0）：check 启动前检查（不执行）；run 等待终态
+                    (see "mobile-testing-mcp session help"；exit codes: 0 命令成功 / 1 测试失败/严格软门禁 / 2 检查阻断/用法或执行错误)
   mobile-testing-mcp host <list|show|register|adopt-legacy> [options]
                     中心主机登记（只连 PostgreSQL，需 MOBILE_TESTING_DATABASE_URL）：
                     list | show <id|hostname> | register <id> | adopt-legacy --local|--host <id> --path <rootPath>

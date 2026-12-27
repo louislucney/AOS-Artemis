@@ -430,6 +430,47 @@ test("SessionStore: completed/error/cancelled/needs-input 的 verdict 与 gate �
   });
 });
 
+test("SessionStore: native 最低校验不可用保留未验证步骤，重试不洗绿门禁", async (t) => {
+  const { root, store } = makeStore(t);
+  const unverified = attempt({
+    verdict: "unverified",
+    assertionFailures: { hard: 0, soft: 0 },
+    unverifiedCause: "native-minimum-check-unavailable",
+    reason: "step 0: foreground-unavailable",
+    steps: [{ stepId: "s1", index: 0, status: "unverified" }]
+  });
+  const gate = {
+    attemptId: "a1",
+    result: "fail",
+    reasons: ["native-minimum-check-unavailable"]
+  };
+  assert.deepEqual(evaluateSessionGate(unverified), gate);
+  assert.deepEqual(
+    evaluateSessionGate(unverified, { failOnSoftAssertions: true }),
+    gate
+  );
+
+  await createSession(store);
+  await store.recordAttempt(unverified);
+  const reloaded = new SessionStore(root, { ownerId: "owner-b" });
+  const snapshot = await reloaded.readSnapshot("s1");
+  assert.equal(snapshot.status, "completed");
+  assert.equal(snapshot.result.verdict, "unverified");
+  assert.deepEqual(snapshot.result.assertionFailures, { hard: 0, soft: 0 });
+  assert.deepEqual(snapshot.attempts, [unverified]);
+  assert.deepEqual(snapshot.result.gate, gate);
+
+  await reloaded.recordAttempt(attempt({
+    attemptId: "a2",
+    kind: "retry-case",
+    verdict: "passed",
+    assertionFailures: { hard: 0, soft: 0 }
+  }));
+  const retried = await reloaded.readSnapshot("s1");
+  assert.equal(retried.result.verdict, "passed");
+  assert.deepEqual(retried.result.gate, gate);
+});
+
 test("SessionStore: running 只能保持 running，不可 demote 为可启动状态", async (t) => {
   const { store } = makeStore(t);
   await createSession(store);
