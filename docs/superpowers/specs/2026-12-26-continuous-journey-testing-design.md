@@ -1,6 +1,6 @@
 # 连续旅程测试设计（Excel + Figma 交互流转 + 网页下发）
 
-> 2026-12-26 · 状态：**按评审反馈修订定稿（用户确认 deep link / 连贯优先 / Related TC 依赖语义）**；下一步：同步实施计划并执行
+> 2026-12-26 · 状态：**v0.3.41 已实现（自动化测试覆盖）**；真实标注样本准确率、screenObserver 误认率、Figma 像素误报率与真实设备端到端验收仍待补，不能据此宣称验收指标全部达标。
 > 关联：`DESIGN.md` §3–§6、`docs/superpowers/specs/2026-11-09-design-assisted-excel-enrich.md`、`docs/superpowers/specs/2026-12-06-app-testing-collaboration-design.md`
 > 目标读者：执行器 / 网页面板 / 设计索引与回归编排开发者
 

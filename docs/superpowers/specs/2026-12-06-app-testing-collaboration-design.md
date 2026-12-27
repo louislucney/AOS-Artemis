@@ -1,6 +1,6 @@
 # App 测试协作化与策略设计
 
-> 2026-12-06 · 状态：**v0.2 已确认（含 D1–D18）；实施前仍需编写计划，本文不包含已实现承诺**
+> 2026-12-06 · 状态：**v0.2 已确认（含 D1–D18）；Guided Session P0 已落地（本机、单用例，自动化测试通过）；P1/P2 未实现**。真实设备/浏览器手工验收仍待补，本文其余内容为后续设计边界。
 >
 > 关联：`DESIGN.md` §3–§6、`docs/superpowers/specs/2026-11-15-cross-platform-execution-consistency.md`、`docs/superpowers/specs/2026-11-09-android-deterministic-executor-design.md`
 >
